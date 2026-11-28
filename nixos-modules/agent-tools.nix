@@ -148,6 +148,10 @@ in
       enable = lib.mkEnableOption "Claude Code CLI";
       createWheelUser = lib.mkEnableOption "a dedicated claude user with wheel access";
     };
+
+    agy = {
+      enable = lib.mkEnableOption "Antigravity CLI (agy)";
+    };
   };
 
   config = lib.mkMerge [
@@ -158,6 +162,7 @@ in
         primeAgent.enable = lib.mkDefault true;
         codexCli.enable = lib.mkDefault true;
         claudeCodeCli.enable = lib.mkDefault true;
+        agy.enable = lib.mkDefault true;
       };
 
       environment.systemPackages = [
@@ -211,6 +216,12 @@ in
         isNormalUser = true;
         extraGroups = [ "wheel" ];
       };
+    })
+    (lib.mkIf cfg.agy.enable {
+      environment.systemPackages = [ pkgs.dev.johnrinehart.agy ];
+      # Keep local and SSH sessions on the same token store. Without this,
+      # agy uses the OS keyring locally and switches to file storage over SSH.
+      environment.sessionVariables.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "true";
     })
     (lib.mkIf cfg."oh-my-codex".enable (
       let

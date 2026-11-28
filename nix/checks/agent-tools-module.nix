@@ -24,6 +24,7 @@ let
   primeAgentOnly = (evaluate { primeAgent.enable = true; }).config;
   codexOnly = (evaluate { codexCli.enable = true; }).config;
   claudeOnly = (evaluate { claudeCodeCli.enable = true; }).config;
+  agyOnly = (evaluate { agy.enable = true; }).config;
   omxProfile = (evaluate { "oh-my-codex".enable = true; }).config;
   invalidOmxProfile =
     (evaluate {
@@ -65,7 +66,9 @@ assert builtins.all (name: builtins.elem name (packageNames profile)) [
   "prime-agent"
   "codex-cli-nix"
   "claude-code-nix"
+  "agy"
 ];
+assert profile.environment.sessionVariables.AGY_CLI_FORCE_FILE_TOKEN_STORAGE == "true";
 assert profile.home-manager.users.john.home.activation ? ompConfig;
 assert lib.hasInfix "runtime-config.yml"
   profile.home-manager.users.john.home.activation.ompConfig.data;
@@ -91,6 +94,8 @@ assert builtins.elem "pi" (packageNames piOnly);
 assert !(builtins.elem "prime-agent" (packageNames piOnly));
 assert !(builtins.elem "codex-cli-nix" (packageNames piOnly));
 assert !(builtins.elem "claude-code-nix" (packageNames piOnly));
+assert !(builtins.elem "agy" (packageNames piOnly));
+assert !(piOnly.environment.sessionVariables ? AGY_CLI_FORCE_FILE_TOKEN_STORAGE);
 assert builtins.elem "omp" (packageNames ompOnly);
 assert builtins.elem "python3" (map lib.getName (findOmpPackage ompOnly).runtimeInputs);
 assert builtins.elem "context-mode" (map lib.getName (findOmpPackage ompOnly).plugins);
@@ -119,6 +124,18 @@ assert builtins.elem "claude-code-nix" (packageNames claudeOnly);
 assert !(builtins.elem "pi" (packageNames claudeOnly));
 assert !(builtins.elem "prime-agent" (packageNames claudeOnly));
 assert !(builtins.elem "codex-cli-nix" (packageNames claudeOnly));
+assert !(builtins.elem "agy" (packageNames claudeOnly));
+assert !(claudeOnly.environment.sessionVariables ? AGY_CLI_FORCE_FILE_TOKEN_STORAGE);
+assert builtins.elem "agy" (packageNames agyOnly);
+assert !(builtins.elem "pi" (packageNames agyOnly));
+assert !(builtins.elem "omp" (packageNames agyOnly));
+assert !(builtins.elem "prime-agent" (packageNames agyOnly));
+assert !(builtins.elem "codex-cli-nix" (packageNames agyOnly));
+assert !(builtins.elem "claude-code-nix" (packageNames agyOnly));
+assert agyOnly.environment.sessionVariables.AGY_CLI_FORCE_FILE_TOKEN_STORAGE == "true";
+assert agyOnly.environment.variables.AGY_CLI_FORCE_FILE_TOKEN_STORAGE == "true";
+assert lib.hasInfix "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
+  agyOnly.environment.etc."pam/environment".text;
 assert builtins.elem "codex-cli-nix" (packageNames omxProfile);
 assert builtins.elem "oh-my-codex" (packageNames omxProfile);
 assert omxProfile.environment.etc ? "codex/config.toml";
