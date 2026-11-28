@@ -83,17 +83,22 @@ pkgs.runCommand "mixos-mycelium-check" { } ''
   test ! -e ${cfg0.dev.johnrinehart.mycelium.package}/bin/nebula-cert
   grep -q 'nebula-ca' ${cfg0.sops.deployManifest}
   grep -q 'cloudflare-api-token' ${cfg0.sops.deployManifest}
+  grep -q 'root-password-hash' ${cfg0.sops.deployManifest}
+  grep -q '/state/secrets/root-password-hash' ${cfg0.init.uz801-accounts.process}
+  sh -n ${cfg0.init.uz801-accounts.process}
   grep -q 'uz801-0' ${cfg0.sops.stateManifest}
   grep -q '10.77.0.10' ${cfg0.sops.stateManifest}
   grep -q 'uz801-1' ${cfg1.sops.stateManifest}
   grep -q '10.77.0.12' ${cfg1.sops.stateManifest}
   grep -q '4243' ${cfg1.sops.stateManifest}
 
-  # Key-only SSH on LAN/USB, trusted Nebula peer SSH on nebula.mycelium,
-  # 6-bit LED mask, syntax checks, and zero bash in the shared closure
+  # Password SSH on LAN/USB (via /state/secrets/root-password-hash), trusted
+  # Nebula peer SSH on nebula.mycelium, 6-bit LED mask, syntax checks, and zero
+  # bash in the shared closure
   grep -q 'port: .*2222' ${nebulaCfg}
   grep -q 'port: .*8022' ${nebulaCfg}
   grep -q -- '-N nebula.mycelium' ${cfg0.services.dropbear.run}
+  ! grep -q -- ' -s ' ${cfg0.services.dropbear.run}
   grep -q 'rp_filter' ${nebulaRun}
   sh -n ${nebulaRun}
   sh -n ${lhRun}

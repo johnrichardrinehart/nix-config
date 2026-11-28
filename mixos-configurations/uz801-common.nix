@@ -20,6 +20,7 @@ in
     hostName = "uz801";
     lte.enable = false;
     rootPassword = null;
+    rootPasswordHashFile = "/state/secrets/root-password-hash";
     authorizedKeys = [ ];
     ntp.servers = [
       "time.cloudflare.com"
@@ -90,6 +91,12 @@ in
     zoneName = "johnrinehart.dev";
     ttl = 120;
     proxied = false;
+  };
+
+  sops.secrets.root-password-hash = {
+    sopsFile = ../secrets/uz801-common.yaml;
+    path = "/state/secrets/root-password-hash";
+    mode = "0400";
   };
 
   packages = [
