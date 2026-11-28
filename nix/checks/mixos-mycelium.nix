@@ -97,8 +97,11 @@ pkgs.runCommand "mixos-mycelium-check" { } ''
   # bash in the shared closure
   grep -q 'port: .*2222' ${nebulaCfg}
   grep -q 'port: .*8022' ${nebulaCfg}
+  grep -q -- '-T 3' ${cfg0.services.dropbear.run}
   grep -q -- '-N nebula.mycelium' ${cfg0.services.dropbear.run}
   ! grep -q -- ' -s ' ${cfg0.services.dropbear.run}
+  grep -q 'getty-ttyGS0.fails' ${cfg0.services.usb-console.run}
+  sh -n ${cfg0.services.usb-console.run}
   grep -q 'rp_filter' ${nebulaRun}
   sh -n ${nebulaRun}
   sh -n ${lhRun}
