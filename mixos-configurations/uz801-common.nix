@@ -5,7 +5,9 @@
   ...
 }:
 let
-  psiPkg = pkgs.callPackage ../packages/psi.nix { psiSrc = inputs.psi; };
+  psiPkg = (pkgs.callPackage ../packages/psi.nix { psiSrc = inputs.psi; }).withPlugins [
+    inputs.psi-plugins.packages.${pkgs.stdenv.buildPlatform.system}.claude-pro-max
+  ];
   rmuxDeckPkg = pkgs.callPackage ../packages/rmux-deck.nix {
     rmuxSrc = inputs.rmux;
     rmuxDeckSrc = inputs.rmux-deck;

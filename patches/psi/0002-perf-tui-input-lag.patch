@@ -1,4 +1,4 @@
-From 9bda73de6322a7cc13f01b0786f8ba1b7fc3334d Mon Sep 17 00:00:00 2001
+From 38406918a1538d04ad9f751f008988d56c5351d5 Mon Sep 17 00:00:00 2001
 From: John Rinehart <johnrichardrinehart@gmail.com>
 Date: Sun, 29 Nov 2026 06:45:14 -0500
 Subject: [PATCH] tui: coalesce input bursts and diff-render the model picker
@@ -22,12 +22,12 @@ keystroke (-97%) and 120-char bursts drop from 504.0 ms (28731 B) to
  lua/psi/tui_runtime.lua                    | 240 ++++++++++++++++-----
  tests/lua/tui/input_batch_boundary.lua     |  77 +++++++
  tests/lua/tui/model_cycle_auth_memoize.lua |  36 ++++
- 3 files changed, 298 insertions(+), 55 deletions(-)
+ 3 files changed, 301 insertions(+), 52 deletions(-)
  create mode 100644 tests/lua/tui/input_batch_boundary.lua
  create mode 100644 tests/lua/tui/model_cycle_auth_memoize.lua
 
 diff --git a/lua/psi/tui_runtime.lua b/lua/psi/tui_runtime.lua
-index db082b4..640becc 100644
+index db082b4..b7fed07 100644
 --- a/lua/psi/tui_runtime.lua
 +++ b/lua/psi/tui_runtime.lua
 @@ -5429,8 +5429,15 @@ local function apply_action(state, action, arg)
@@ -47,23 +47,32 @@ index db082b4..640becc 100644
          models[#models + 1] = model
        end
      end
-@@ -5890,29 +5897,21 @@ local function pad_right(text, width)
+@@ -5890,29 +5897,34 @@ local function pad_right(text, width)
    return text .. string.rep(" ", math.max(0, width - tui_text.visible_width(text)))
  end
  
 -local function model_matches(model, query)
 -  if query == "" then
 -    return true
--  end
++local function render_picker_lines(lines, cursor_row, cursor_col, cursor_visible, force_full)
++  if type(psi.tui_render_lines) == "function" then
++    psi.tui_render_lines(lines, cursor_row, cursor_col, cursor_visible, force_full == true, 1)
++    return
+   end
 -  local haystack = (tostring(model.id or "") .. " " .. tostring(model.name or "")):lower()
 -  for word in query:lower():gmatch("%S+") do
 -    if not haystack:find(word, 1, true) then
 -      return false
 -    end
--  end
++  psi.tui_clear(force_full == true)
++  for row = 1, #lines do
++    psi.tui_draw_line(row, lines[row])
+   end
 -  return true
--end
--
++  psi.tui_set_cursor(cursor_row, cursor_col, cursor_visible)
++  psi.tui_refresh()
+ end
+ 
 -local function draw_model_picker(models, selected, offset, query)
 +local function draw_model_picker(models, selected, offset, query, force_full, list_rows)
    local width, height = current_size()
@@ -89,7 +98,7 @@ index db082b4..640becc 100644
    else
      for row = 0, list_rows - 1 do
        local model = models[offset + row]
-@@ -5930,17 +5929,32 @@ local function draw_model_picker(models, selected, offset, query)
+@@ -5930,17 +5942,23 @@ local function draw_model_picker(models, selected, offset, query)
          else
            label = ansi.dim(label)
          end
@@ -101,16 +110,8 @@ index db082b4..640becc 100644
      end
    end
 -  psi.tui_set_cursor(2, math.min(width, 9 + tui_text.visible_width(query)), true)
-+  if type(psi.tui_render_lines) == "function" then
-+    psi.tui_render_lines(lines, 2, cursor_col, true, force_full == true, 1)
-+    return
-+  end
-+  psi.tui_clear(force_full == true)
-+  for row = 1, #lines do
-+    psi.tui_draw_line(row, lines[row])
-+  end
-+  psi.tui_set_cursor(2, cursor_col, true)
-   psi.tui_refresh()
+-  psi.tui_refresh()
++  render_picker_lines(lines, 2, cursor_col, true, force_full)
  end
  
  choose_model_tui = function(current_model)
@@ -124,7 +125,7 @@ index db082b4..640becc 100644
    local query = ""
    local models = all
    local selected = 1
-@@ -5953,40 +5967,68 @@ choose_model_tui = function(current_model)
+@@ -5953,40 +5971,68 @@ choose_model_tui = function(current_model)
    end
    local drawn_width, drawn_height
    local needs_draw = true
@@ -216,7 +217,7 @@ index db082b4..640becc 100644
      elseif (key == "up" or key == "ctrl-p") and selected > 1 then
        selected = selected - 1
      elseif (key == "down" or key == "ctrl-n") and selected < #models then
-@@ -5996,15 +6038,46 @@ choose_model_tui = function(current_model)
+@@ -5996,15 +6042,46 @@ choose_model_tui = function(current_model)
      elseif key == "page-down" then
        selected = math.min(#models, selected + list_rows)
      end
@@ -257,11 +258,11 @@ index db082b4..640becc 100644
 +        local done, result = apply_picker_event(event, list_rows)
 +        if done then
 +          return result
-         end
++        end
 +        batch = batch + 1
 +        if batch >= 64 then
 +          break
-+        end
+         end
 +        event = psi.tui_poll_key(0)
        end
 -      selected = #models > 0 and 1 or 0
@@ -270,7 +271,7 @@ index db082b4..640becc 100644
      end
    end
  end
-@@ -6257,11 +6330,68 @@ function M.run(opts)
+@@ -6257,11 +6334,70 @@ function M.run(opts)
      end)
      redraw(state)
  
@@ -282,6 +283,17 @@ index db082b4..640becc 100644
 +      ["ctrl-l"] = true,
 +      tab = true,
 +    }
++    local function can_coalesce_text(event)
++      return event.key == "text"
++        and type(event.text) == "string"
++        and state.paste_chunks == nil
++        and state.editor_mode == "insert"
++        and not state.history_search_active
++        and not state.clipboard_reading
++        and not state.busy
++        and not (state.ui and state.ui.focused)
++    end
++
 +    local pending_event = nil
      while state.running do
 -      local event = psi.tui_poll_key(TUI_CONST.resize_poll_interval_ms)
@@ -293,16 +305,7 @@ index db082b4..640becc 100644
 +        local batch = 0
 +        while event ~= nil and state.running do
 +          local key = event.key
-+          if
-+            key == "text"
-+            and type(event.text) == "string"
-+            and state.paste_chunks == nil
-+            and state.editor_mode == "insert"
-+            and not state.history_search_active
-+            and not state.clipboard_reading
-+            and not state.busy
-+            and not (state.ui and state.ui.focused)
-+          then
++          if can_coalesce_text(event) then
 +            local parts = { event.text }
 +            local next_event = psi.tui_poll_key(0)
 +            while

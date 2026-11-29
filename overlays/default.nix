@@ -11,7 +11,6 @@ inputs: {
         "mbp-apple-silicon-qemu-vm.nix"
         "nixos-installer-boot.nix"
         "provision-mac.nix"
-        "psi.nix"
         "rmux-deck.nix"
         "secretspec"
         "serial-provisioner.nix"
@@ -140,6 +139,9 @@ inputs: {
         };
         on-idle.idleTimeoutSeconds = 5 * 60;
         onnxruntime-openvino.openvino = johnPkgs.openvino;
+        psi = {
+          psiSrc = inputs.psi;
+        };
         repo-manager = {
           inherit (inputs) repo-manager;
           system = final.stdenv.hostPlatform.system;
@@ -170,7 +172,9 @@ inputs: {
     in
     {
       dev = (prev.dev or { }) // {
-        johnrinehart = johnPkgs;
+        johnrinehart = johnPkgs // {
+          psi-plugins = inputs.psi-plugins.packages.${final.stdenv.buildPlatform.system};
+        };
       };
     };
 }

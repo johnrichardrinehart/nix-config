@@ -1,4 +1,4 @@
-From 51158e830e7ae31473068d47200fc419f4ea85fc Mon Sep 17 00:00:00 2001
+From 9bf6dc5a96b769672b1f8b810802e699cfb7f07f Mon Sep 17 00:00:00 2001
 From: John Rinehart <johnrichardrinehart@gmail.com>
 Date: Sun, 29 Nov 2026 07:03:50 -0500
 Subject: [PATCH] tui: buffer stdin and chunk bracketed pastes in C
@@ -23,13 +23,13 @@ faster), 10 KB from 25.6 ms to 1.3 ms, and 1 KB from 2.9 ms to 1.0 ms.
  lua/psi/tui_text.lua                     |   6 +-
  src/lua/vm.c                             | 114 ++++++++++++++++++---
  tests/lua/tui/large_paste_fast_paths.lua |  39 +++++++
- tests/test_large_paste_pty.py            | 123 +++++++++++++++++++++++
- 6 files changed, 291 insertions(+), 24 deletions(-)
+ tests/test_large_paste_pty.py            | 125 +++++++++++++++++++++++
+ 6 files changed, 293 insertions(+), 24 deletions(-)
  create mode 100644 tests/lua/tui/large_paste_fast_paths.lua
  create mode 100644 tests/test_large_paste_pty.py
 
 diff --git a/lua/psi/tui_editor_paste.lua b/lua/psi/tui_editor_paste.lua
-index 3e26337..653ac32 100644
+index 9a4a179..c3fab61 100644
 --- a/lua/psi/tui_editor_paste.lua
 +++ b/lua/psi/tui_editor_paste.lua
 @@ -22,6 +22,9 @@ local function valid_suffix(suffix)
@@ -100,7 +100,7 @@ index db082b4..cbe3514 100644
  
  local function handle_key_event(state, event)
 diff --git a/lua/psi/tui_text.lua b/lua/psi/tui_text.lua
-index 933611f..0c75a69 100644
+index 93568e6..aa117e8 100644
 --- a/lua/psi/tui_text.lua
 +++ b/lua/psi/tui_text.lua
 @@ -33,7 +33,11 @@ local BYTE_CR = 13
@@ -117,7 +117,7 @@ index 933611f..0c75a69 100644
  
  local function read_escape(text, i)
 diff --git a/src/lua/vm.c b/src/lua/vm.c
-index 5cc06cf..76722c8 100644
+index 5cc06cf..57803cd 100644
 --- a/src/lua/vm.c
 +++ b/src/lua/vm.c
 @@ -802,6 +802,17 @@ static long psi_vm_tui_previous_cursor_row = 0;
@@ -224,7 +224,42 @@ index 5cc06cf..76722c8 100644
      out[0] = (char)lead;
      for (i = 1u; i <= expected; i++) {
          int ch;
-@@ -4444,6 +4475,54 @@ static int lfn_tui_poll_key(lua_State *L) {
+@@ -4431,6 +4462,34 @@ static int lfn_tui_size(lua_State *L) {
+     return 1;
+ }
+ 
++static size_t psi_vm_tui_scan_paste_chunk(size_t start) {
++    size_t cursor = start;
++
++    while (cursor < psi_vm_tui_input_len) {
++        unsigned char b = psi_vm_tui_input_buf[cursor];
++        if ((b >= 0x20u && b <= 0x7eu) || b == '\r' || b == '\n' || b == '\t') {
++            cursor++;
++        } else if (b >= (unsigned char)PSI_VM_TUI_UTF8_LEAD_TWO_MIN) {
++            size_t tail = psi_vm_tui_utf8_tail_len((unsigned int)b);
++            size_t k;
++
++            if (tail == 0u || cursor + 1u + tail > psi_vm_tui_input_len) {
++                break;
++            }
++            for (k = 1u; k <= tail; k++) {
++                if ((((unsigned int)psi_vm_tui_input_buf[cursor + k]) &
++                        PSI_VM_TUI_UTF8_CONTINUATION_MASK) != PSI_VM_TUI_UTF8_CONTINUATION_TAG) {
++                    return cursor;
++                }
++            }
++            cursor += 1u + tail;
++        } else {
++            break;
++        }
++    }
++    return cursor;
++}
++
+ static int lfn_tui_poll_key(lua_State *L) {
+     lua_Integer timeout_ms;
+     int ch;
+@@ -4444,6 +4503,26 @@ static int lfn_tui_poll_key(lua_State *L) {
      if (timeout_ms > PSI_VM_TUI_POLL_MAX_MS) {
          timeout_ms = PSI_VM_TUI_POLL_MAX_MS;
      }
@@ -237,35 +272,7 @@ index 5cc06cf..76722c8 100644
 +            return 1;
 +        }
 +        start = psi_vm_tui_input_pos;
-+        cursor = start;
-+        while (cursor < psi_vm_tui_input_len) {
-+            unsigned char b = psi_vm_tui_input_buf[cursor];
-+            if ((b >= 0x20u && b <= 0x7eu) || b == '\r' || b == '\n' || b == '\t') {
-+                cursor++;
-+            } else if (b >= (unsigned char)PSI_VM_TUI_UTF8_LEAD_TWO_MIN) {
-+                size_t tail = psi_vm_tui_utf8_tail_len((unsigned int)b);
-+                size_t k;
-+                int valid = 1;
-+
-+                if (tail == 0u || cursor + 1u + tail > psi_vm_tui_input_len) {
-+                    break;
-+                }
-+                for (k = 1u; k <= tail; k++) {
-+                    if ((((unsigned int)psi_vm_tui_input_buf[cursor + k]) &
-+                            PSI_VM_TUI_UTF8_CONTINUATION_MASK) !=
-+                        PSI_VM_TUI_UTF8_CONTINUATION_TAG) {
-+                        valid = 0;
-+                        break;
-+                    }
-+                }
-+                if (!valid) {
-+                    break;
-+                }
-+                cursor += 1u + tail;
-+            } else {
-+                break;
-+            }
-+        }
++        cursor = psi_vm_tui_scan_paste_chunk(start);
 +        if (cursor > start) {
 +            psi_vm_tui_input_pos = cursor;
 +            lua_newtable(L);
@@ -354,10 +361,10 @@ index 0000000..9d9904a
 +return "ok"
 diff --git a/tests/test_large_paste_pty.py b/tests/test_large_paste_pty.py
 new file mode 100644
-index 0000000..474d9ba
+index 0000000..5eeaa6d
 --- /dev/null
 +++ b/tests/test_large_paste_pty.py
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,125 @@
 +"""PTY regression tests for chunked bracketed paste across 4 KiB read boundaries."""
 +
 +from __future__ import annotations
@@ -375,6 +382,8 @@ index 0000000..474d9ba
 +
 +import pytest
 +from test_support import smoke_env
++
++pytestmark = pytest.mark.requires("tui")
 +
 +
 +def _drain(fd: int, timeout: float, quiet: float = 0.25) -> bytes:

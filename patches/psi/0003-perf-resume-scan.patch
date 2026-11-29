@@ -1,4 +1,4 @@
-From 1ade462b30b43b359cbe3d205081d52b45febfdd Mon Sep 17 00:00:00 2001
+From 590598350bd5aa00ba96406c9d0530d1c5004816 Mon Sep 17 00:00:00 2001
 From: John Rinehart <johnrichardrinehart@gmail.com>
 Date: Sun, 29 Nov 2026 06:45:15 -0500
 Subject: [PATCH] session: skip JSON decoding for large lines when listing
@@ -18,16 +18,47 @@ Across 20 sessions with 500-block tool outputs, list_sessions() drops
 from 108.7 ms to 21.0 ms median (5.2x faster); across 40 MB of flat
 200 KB tool-output lines, it drops from 183.3 ms to 94.6 ms.
 ---
- lua/psi/session_manager.lua                   | 65 +++++++++-----
+ lua/psi/session_manager.lua                   | 77 ++++++++++++-----
  .../lua/session/list_sessions_large_line.lua  | 86 +++++++++++++++++++
- 2 files changed, 131 insertions(+), 20 deletions(-)
+ 2 files changed, 143 insertions(+), 20 deletions(-)
  create mode 100644 tests/lua/session/list_sessions_large_line.lua
 
 diff --git a/lua/psi/session_manager.lua b/lua/psi/session_manager.lua
-index 7457616..048b14b 100644
+index 7457616..83d5f7b 100644
 --- a/lua/psi/session_manager.lua
 +++ b/lua/psi/session_manager.lua
-@@ -725,28 +725,53 @@ local function build_session_info(path)
+@@ -711,6 +711,30 @@ local function add_preview_line(preview, role, text)
+   preview[#preview + 1] = line
+ end
+ 
++local BYTE_LBRACE = 123
++local BYTE_RBRACE = 125
++local LARGE_LINE_BYTES = 1024
++local TS_VALUE_OFFSET = #',"timestamp":"' - 1
++
++local function fast_scan_large_line(line)
++  if
++    #line <= LARGE_LINE_BYTES
++    or line:byte(1) ~= BYTE_LBRACE
++    or line:byte(-1) ~= BYTE_RBRACE
++    or line:find('"session_info"', 1, true)
++    or line:find('"type":"custom"', 1, true)
++  then
++    return false, false, nil
++  end
++  local is_message = line:find('{"type":"message"', 1, true) ~= nil
++    or line:find(',"type":"message"', 1, true) ~= nil
++    or line:find('[{,]%s*"type"%s*:%s*"message"') ~= nil
++  local ts_pos = line:find('{"timestamp":"', 1, true) or line:find(',"timestamp":"', 1, true)
++  local ts = ts_pos and line:match('^"([^"]+)"', ts_pos + TS_VALUE_OFFSET)
++    or line:match('[{,]%s*"timestamp"%s*:%s*"([^"]+)"')
++  return true, is_message, ts
++end
++
+ local function build_session_info(path)
+   local f <close> = io.open(path, "r")
+   if not f then
+@@ -725,28 +749,41 @@ local function build_session_info(path)
    local name = nil
  
    for line in f:lines() do
@@ -40,21 +71,12 @@ index 7457616..048b14b 100644
 -        header = parsed
 -        modified_key = math.max(modified_key, parse_time_key(parsed.timestamp))
 -      elseif parsed.type == "message" then
-+    if
-+      header
-+      and first_message
-+      and #preview >= 6
-+      and #line > 1024
-+      and line:byte(1) == 123
-+      and line:byte(-1) == 125
-+      and not line:find('"session_info"', 1, true)
-+      and not line:find('"type":"custom"', 1, true)
-+    then
-+      if
-+        line:find('{"type":"message"', 1, true)
-+        or line:find(',"type":"message"', 1, true)
-+        or line:find('[{,]%s*"type"%s*:%s*"message"')
-+      then
++    local handled, is_message, ts
++    if header and first_message and #preview >= 6 then
++      handled, is_message, ts = fast_scan_large_line(line)
++    end
++    if handled then
++      if is_message then
          message_count = message_count + 1
 -        modified_key = math.max(modified_key, parse_time_key(parsed.timestamp))
 -        local text = entry_text(parsed)
@@ -64,9 +86,6 @@ index 7457616..048b14b 100644
 -        if text and text ~= "" then
 -          add_preview_line(preview, parsed.message.role, text)
 +      end
-+      local ts_pos = line:find('{"timestamp":"', 1, true) or line:find(',"timestamp":"', 1, true)
-+      local ts = ts_pos and line:match('^"([^"]+)"', ts_pos + 13)
-+        or line:match('[{,]%s*"timestamp"%s*:%s*"([^"]+)"')
 +      if ts then
 +        modified_key = math.max(modified_key, parse_time_key(ts))
 +      end

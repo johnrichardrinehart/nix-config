@@ -1,4 +1,4 @@
-From 1a86cef8c88c0c3126b9bf1990dff46c7c4d56f6 Mon Sep 17 00:00:00 2001
+From 6bc7678364e346d9a5f5045bceacd30c875bbe7c Mon Sep 17 00:00:00 2001
 From: John Rinehart <johnrichardrinehart@gmail.com>
 Date: Sun, 29 Nov 2026 06:45:13 -0500
 Subject: [PATCH] providers: cache OpenRouter model list and avoid blocking
@@ -18,14 +18,14 @@ OpenRouter table replacement.
 On an aarch64 board over SSH, first /model open drops from 1411.7 ms to
 60.0 ms and second open drops from 98.6 ms to 44.0 ms.
 ---
- lua/psi/api_registry.lua                      | 53 ++++++++++++-------
+ lua/psi/api_registry.lua                      | 51 ++++++++++--------
  lua/psi/providers/openrouter_models.lua       |  9 +++-
  .../openrouter_all_cache_no_http.lua          | 53 +++++++++++++++++++
- 3 files changed, 93 insertions(+), 22 deletions(-)
+ 3 files changed, 90 insertions(+), 23 deletions(-)
  create mode 100644 tests/lua/providers/openrouter_all_cache_no_http.lua
 
 diff --git a/lua/psi/api_registry.lua b/lua/psi/api_registry.lua
-index f75f12b..68a2cf0 100644
+index f75f12b..2eac6d0 100644
 --- a/lua/psi/api_registry.lua
 +++ b/lua/psi/api_registry.lua
 @@ -10,6 +10,8 @@ local M = {}
@@ -45,7 +45,7 @@ index f75f12b..68a2cf0 100644
    return true
  end
  
-@@ -112,31 +115,41 @@ function M.all_apis()
+@@ -112,32 +115,38 @@ function M.all_apis()
  end
  
  function M.all_models()
@@ -95,18 +95,16 @@ index f75f12b..68a2cf0 100644
 +    end)
 +    all_models_cache = built
 +    all_models_cache_or = openrouter_all
-+  end
-+
-+  local out = {}
-+  for i = 1, #all_models_cache do
-+    out[i] = all_models_cache[i]
    end
 -  table.sort(out, function(a, b)
 -    return a.id < b.id
 -  end)
-   return out
+-  return out
++
++  return table.move(all_models_cache, 1, #all_models_cache, 1, {})
  end
  
+ local function env(name, fallback)
 diff --git a/lua/psi/providers/openrouter_models.lua b/lua/psi/providers/openrouter_models.lua
 index d9b5726..ff355d4 100644
 --- a/lua/psi/providers/openrouter_models.lua

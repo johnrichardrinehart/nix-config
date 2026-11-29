@@ -76,6 +76,11 @@
       flake = false;
     };
 
+    psi-plugins = {
+      url = "github:johnrichardrinehart/psi-plugins";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+
     rmux = {
       url = "git+ssh://forgejo@desktop.tail5ca7.ts.net/jrestivo/rmux?rev=69497e361989ef4f7760978d94c99abad1aa2610";
       flake = false;

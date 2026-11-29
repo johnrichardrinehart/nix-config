@@ -1,4 +1,4 @@
-From a2792e5ddc20d359422f00382a8beb3634ccd62f Mon Sep 17 00:00:00 2001
+From c671d0bc278bf9ff1f69ab576e4adcbbb2875cca Mon Sep 17 00:00:00 2001
 From: John Rinehart <johnrichardrinehart@gmail.com>
 Date: Sun, 29 Nov 2026 09:58:37 -0500
 Subject: [PATCH] tui: diff-render and coalesce navigation in the /resume
@@ -12,25 +12,38 @@ Render the /resume picker through psi.tui_render_lines() with a fixed
 height-sized frame so the C line diff updates only changed rows, and
 drain queued navigation events before redrawing.
 ---
- lua/psi/tui_runtime.lua                     | 147 ++++++++++++--------
+ lua/psi/tui_runtime.lua                     | 153 +++++++++++++-------
  tests/lua/tui/resume_picker_diff_render.lua | 108 ++++++++++++++
- 2 files changed, 200 insertions(+), 55 deletions(-)
+ 2 files changed, 205 insertions(+), 56 deletions(-)
  create mode 100644 tests/lua/tui/resume_picker_diff_render.lua
 
 diff --git a/lua/psi/tui_runtime.lua b/lua/psi/tui_runtime.lua
-index db082b4..36a665c 100644
+index db082b4..cc75a22 100644
 --- a/lua/psi/tui_runtime.lua
 +++ b/lua/psi/tui_runtime.lua
-@@ -6027,7 +6027,7 @@ local function resume_preview_line(info, row, width)
+@@ -6027,7 +6027,20 @@ local function resume_preview_line(info, row, width)
    return ""
  end
  
 -local function draw_resume_picker(infos, selected, offset, scope)
++local function render_picker_lines(lines, cursor_row, cursor_col, cursor_visible, force_full)
++  if type(psi.tui_render_lines) == "function" then
++    psi.tui_render_lines(lines, cursor_row, cursor_col, cursor_visible, force_full == true, 1)
++    return
++  end
++  psi.tui_clear(force_full == true)
++  for row = 1, #lines do
++    psi.tui_draw_line(row, lines[row])
++  end
++  psi.tui_set_cursor(cursor_row, cursor_col, cursor_visible)
++  psi.tui_refresh()
++end
++
 +local function draw_resume_picker(infos, selected, offset, scope, force_full)
    local width, height = current_size()
    local list_start = 3
    local list_rows = math.max(1, height - 4)
-@@ -6045,12 +6045,11 @@ local function draw_resume_picker(infos, selected, offset, scope)
+@@ -6045,12 +6058,11 @@ local function draw_resume_picker(infos, selected, offset, scope)
        .. ansi.dim(" | " .. chat.glyphs.radio_off .. " All")
    end
  
@@ -48,7 +61,7 @@ index db082b4..36a665c 100644
    if #infos == 0 then
      local hint
      if scope == "all" then
-@@ -6058,29 +6057,44 @@ local function draw_resume_picker(infos, selected, offset, scope)
+@@ -6058,30 +6070,36 @@ local function draw_resume_picker(infos, selected, offset, scope)
      else
        hint = "  No sessions in current folder. Press Tab to view all."
      end
@@ -97,22 +110,15 @@ index db082b4..36a665c 100644
      end
 -    psi.tui_draw_line(list_start + row, text)
 +    cursor_row = math.min(height, list_start + selected - offset)
-+  end
-+
-+  if type(psi.tui_render_lines) == "function" then
-+    psi.tui_render_lines(lines, cursor_row, 1, false, force_full == true, 1)
-+    return
    end
 -  psi.tui_set_cursor(math.min(height, list_start + selected - offset), 1, false)
-+  psi.tui_clear(force_full == true)
-+  for row = 1, #lines do
-+    psi.tui_draw_line(row, lines[row])
-+  end
-+  psi.tui_set_cursor(cursor_row, 1, false)
-   psi.tui_refresh()
+-  psi.tui_refresh()
++
++  render_picker_lines(lines, cursor_row, 1, false, force_full)
  end
  
-@@ -6097,6 +6111,42 @@ choose_session_tui = function(current_infos)
+ -- Open the resume picker. `current_infos` is the cwd-scoped list (may
+@@ -6097,6 +6115,42 @@ choose_session_tui = function(current_infos)
    local offset = 1
    local drawn_width, drawn_height
    local needs_draw = true
@@ -155,7 +161,7 @@ index db082b4..36a665c 100644
    while true do
      local infos = scopes[scope] or {}
      local width, height = current_size()
-@@ -6116,42 +6166,29 @@ choose_session_tui = function(current_infos)
+@@ -6116,42 +6170,29 @@ choose_session_tui = function(current_infos)
          offset = selected - list_rows + 1
        end
      end

@@ -106,6 +106,19 @@ in
       };
     };
 
+    psi = {
+      enable = lib.mkEnableOption "Psi coding agent";
+
+      package = lib.mkOption {
+        type = lib.types.package;
+        default = pkgs.dev.johnrinehart.psi.withPlugins [
+          pkgs.dev.johnrinehart.psi-plugins.claude-pro-max
+        ];
+        defaultText = lib.literalExpression "pkgs.dev.johnrinehart.psi.withPlugins [ pkgs.dev.johnrinehart.psi-plugins.claude-pro-max ]";
+        description = "Psi package installed system-wide.";
+      };
+    };
+
     primeAgent = {
       enable = lib.mkEnableOption "Prime Agent";
       createWheelUser = lib.mkEnableOption "a dedicated prime-agent user with wheel access";
@@ -159,6 +172,7 @@ in
       dev.johnrinehart.agentTools = {
         pi.enable = lib.mkDefault true;
         omp.enable = lib.mkDefault true;
+        psi.enable = lib.mkDefault true;
         primeAgent.enable = lib.mkDefault true;
         codexCli.enable = lib.mkDefault true;
         claudeCodeCli.enable = lib.mkDefault true;
@@ -176,6 +190,9 @@ in
     (lib.mkIf cfg.omp.enable {
       dev.johnrinehart.nix.allowedUnfreePackages = lib.mkAfter [ "context-mode" ];
       environment.systemPackages = [ cfg.omp.package ];
+    })
+    (lib.mkIf cfg.psi.enable {
+      environment.systemPackages = [ cfg.psi.package ];
     })
     (lib.mkIf (cfg.pi.enable && cfg.pi.createWheelUser) {
       users.users.pi = {

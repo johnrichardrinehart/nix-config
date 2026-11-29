@@ -1,4 +1,4 @@
-From fa91fb370028c0b31ac8304fe9019b37e78e28d0 Mon Sep 17 00:00:00 2001
+From f6c901f4f27b052587408ed8b085a9e102eb5008 Mon Sep 17 00:00:00 2001
 From: John Rinehart <johnrichardrinehart@gmail.com>
 Date: Sun, 29 Nov 2026 06:45:16 -0500
 Subject: [PATCH] model: persist selected model to global settings
@@ -12,30 +12,32 @@ modes (respecting state.persist_ui_settings in TUI tests).
 
 Closes #115
 ---
- lua/psi/agent_session.lua                | 11 +++++
+ lua/psi/agent_session.lua                | 13 ++++++
  lua/psi/modes.lua                        |  2 +
- lua/psi/tui_runtime.lua                  |  6 +++
+ lua/psi/tui_runtime.lua                  | 17 +++++---
  tests/lua/tui/model_remember_default.lua | 54 ++++++++++++++++++++++++
- 4 files changed, 73 insertions(+)
+ 4 files changed, 80 insertions(+), 6 deletions(-)
  create mode 100644 tests/lua/tui/model_remember_default.lua
 
 diff --git a/lua/psi/agent_session.lua b/lua/psi/agent_session.lua
-index e725216..fbd1190 100644
+index e725216..2d43326 100644
 --- a/lua/psi/agent_session.lua
 +++ b/lua/psi/agent_session.lua
-@@ -100,6 +100,17 @@ function M.set_model(name)
+@@ -100,6 +100,19 @@ function M.set_model(name)
    end
  end
  
 +function M.remember_model(name, descriptor)
-+  local desc = descriptor
-+    or (type(name) == "string" and name ~= "" and providers.resolve_descriptor(name) or nil)
-+  local ref = (type(desc) == "table" and type(desc.ref) == "string" and desc.ref ~= "") and desc.ref
-+    or name
-+  if type(ref) == "string" and ref ~= "" then
-+    return settings.set_global("defaults.model", ref)
++  local has_name = type(name) == "string" and name ~= ""
++  local desc = descriptor or (has_name and providers.resolve_descriptor(name) or nil)
++  local ref = type(desc) == "table" and desc.ref or nil
++  if type(ref) ~= "string" or ref == "" then
++    ref = has_name and name or nil
 +  end
-+  return false, "model name is required"
++  if not ref then
++    return false, "model name is required"
++  end
++  return settings.set_global("defaults.model", ref)
 +end
 +
  function M.current_model(fallback)
@@ -55,26 +57,44 @@ index ce547a0..c7de381 100644
      return true, false
    end
 diff --git a/lua/psi/tui_runtime.lua b/lua/psi/tui_runtime.lua
-index db082b4..213a02c 100644
+index db082b4..911cf64 100644
 --- a/lua/psi/tui_runtime.lua
 +++ b/lua/psi/tui_runtime.lua
-@@ -4907,6 +4907,9 @@ local function handle_command(state, line, opts)
-     agent.set_model(action.payload)
-     state.opts.model = action.payload
-     state.model = agent.model_descriptor(action.payload)
-+    if state.persist_ui_settings ~= false then
-+      agent.remember_model(action.payload, state.model)
-+    end
+@@ -4752,6 +4752,15 @@ end
+ local choose_session_tui
+ local choose_model_tui
+ 
++local function apply_selected_model(state, name)
++  agent.set_model(name)
++  state.opts.model = name
++  state.model = agent.model_descriptor(name)
++  if state.persist_ui_settings ~= false then
++    agent.remember_model(name, state.model)
++  end
++end
++
+ local function handle_command(state, line, opts)
+   opts = type(opts) == "table" and opts or {}
+   if line == "/quit" or line == "/q" or line == ":quit" or line == ":q" then
+@@ -4904,9 +4913,7 @@ local function handle_command(state, line, opts)
+   end
+ 
+   if action.kind == "set-model" then
+-    agent.set_model(action.payload)
+-    state.opts.model = action.payload
+-    state.model = agent.model_descriptor(action.payload)
++    apply_selected_model(state, action.payload)
      add_entry(state, "info", "model set to " .. tostring(action.payload))
      set_status(state, "", false)
      return true
-@@ -5450,6 +5453,9 @@ local function apply_action(state, action, arg)
-     agent.set_model(selected)
-     state.opts.model = selected
-     state.model = agent.model_descriptor(selected)
-+    if state.persist_ui_settings ~= false then
-+      agent.remember_model(selected, state.model)
-+    end
+@@ -5447,9 +5454,7 @@ local function apply_action(state, action, arg)
+     end
+     index = arg == "backward" and ((index - 2) % #models + 1) or (index % #models + 1)
+     local selected = models[index].id
+-    agent.set_model(selected)
+-    state.opts.model = selected
+-    state.model = agent.model_descriptor(selected)
++    apply_selected_model(state, selected)
      state.footer_bar_cache = nil
      set_status(state, "Model: " .. tostring(selected), false)
      state.dirty = true

@@ -21,6 +21,7 @@ let
   profile = (evaluate { enable = true; }).config;
   piOnly = (evaluate { pi.enable = true; }).config;
   ompOnly = (evaluate { omp.enable = true; }).config;
+  psiOnly = (evaluate { psi.enable = true; }).config;
   primeAgentOnly = (evaluate { primeAgent.enable = true; }).config;
   codexOnly = (evaluate { codexCli.enable = true; }).config;
   claudeOnly = (evaluate { claudeCodeCli.enable = true; }).config;
@@ -54,6 +55,11 @@ let
   findOmpPackage =
     config:
     lib.findFirst (package: lib.getName package == "omp") null config.environment.systemPackages;
+  findPsiPackage =
+    config:
+    lib.findFirst (
+      package: lib.getName package == "psi-with-plugins"
+    ) null config.environment.systemPackages;
   failedAssertions = config: builtins.filter (entry: !entry.assertion) config.assertions;
   hasWheelUser =
     name: config:
@@ -63,6 +69,7 @@ in
 assert builtins.all (name: builtins.elem name (packageNames profile)) [
   "pi"
   "omp"
+  "psi-with-plugins"
   "prime-agent"
   "codex-cli-nix"
   "claude-code-nix"
@@ -108,9 +115,15 @@ assert
   ];
 assert builtins.elem "context-mode" ompOnly.dev.johnrinehart.nix.allowedUnfreePackages;
 assert !(builtins.elem "pi" (packageNames ompOnly));
+assert !(builtins.elem "psi-with-plugins" (packageNames ompOnly));
 assert !(builtins.elem "prime-agent" (packageNames ompOnly));
 assert !(builtins.elem "codex-cli-nix" (packageNames ompOnly));
 assert !(builtins.elem "claude-code-nix" (packageNames ompOnly));
+assert builtins.elem "psi-with-plugins" (packageNames psiOnly);
+assert builtins.elem "psi-plugin-claude-pro-max" (map lib.getName (findPsiPackage psiOnly).plugins);
+assert !(builtins.elem "pi" (packageNames psiOnly));
+assert !(builtins.elem "omp" (packageNames psiOnly));
+assert !(builtins.elem "agy" (packageNames psiOnly));
 assert builtins.elem "prime-agent" (packageNames primeAgentOnly);
 assert !(builtins.elem "pi" (packageNames primeAgentOnly));
 assert !(builtins.elem "codex-cli-nix" (packageNames primeAgentOnly));
