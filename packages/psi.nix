@@ -20,9 +20,7 @@
 let
   isCross = stdenv.buildPlatform != stdenv.hostPlatform;
 
-  # Backported from https://github.com/siraben/psi/pull/124 until merged
-  # upstream; replace with "${psiSrc}/nix/with-plugins.nix" once landed.
-  psiWrapper = callPackage ../nix/psi/with-plugins.nix { };
+  psiWrapper = callPackage "${psiSrc}/nix/with-plugins.nix" { };
 
   mbedtlsLibOnly = mbedtls.overrideAttrs (old: {
     cmakeFlags = (old.cmakeFlags or [ ]) ++ [
@@ -60,25 +58,8 @@ in
 psiWrapper.addWithPlugins (
   stdenv.mkDerivation {
     pname = "psi";
-    version = "0.3.0";
+    version = "0.4.0";
     src = psiSrc;
-
-    patches = [
-      # https://github.com/siraben/psi/pull/117
-      ../patches/psi/0001-perf-openrouter-cache.patch
-      # https://github.com/siraben/psi/pull/118
-      ../patches/psi/0002-perf-tui-input-lag.patch
-      # https://github.com/siraben/psi/pull/119
-      ../patches/psi/0003-perf-resume-scan.patch
-      # https://github.com/siraben/psi/pull/120
-      ../patches/psi/0004-feat-remember-model.patch
-      # https://github.com/siraben/psi/pull/121
-      ../patches/psi/0005-perf-large-paste.patch
-      # https://github.com/siraben/psi/pull/123
-      ../patches/psi/0006-perf-resume-picker-diff.patch
-      # https://github.com/siraben/psi/pull/124
-      ../patches/psi/0007-nix-with-plugins.patch
-    ];
 
     nativeBuildInputs = [
       gnumake

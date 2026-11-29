@@ -617,11 +617,11 @@
     "psi": {
       "flake": false,
       "locked": {
-        "lastModified": 1795965660,
-        "narHash": "sha256-gkBBjBlrLi8ElqnYsJJlrvJ3BtUmNpFhv9KDtnQ9NZM=",
+        "lastModified": 1795981415,
+        "narHash": "sha256-RKyOnc/OeDhq2yHvYmAqn+dSICa3qPtKBGDGf955i8s=",
         "owner": "siraben",
         "repo": "psi",
-        "rev": "4ea8fe30c5412a646f0a9cc3a8177867edfcd011",
+        "rev": "1b57de8821f747238ea1c2962208004fa5be141f",
         "type": "github"
       },
       "original": {
