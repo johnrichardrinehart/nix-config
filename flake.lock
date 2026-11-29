@@ -480,11 +480,11 @@
         "nixpkgs": "nixpkgs_2"
       },
       "locked": {
-        "lastModified": 1795975858,
-        "narHash": "sha256-04+dFcTtHGTV0DB30ihtw+rSzYR8iOoFtUPH2wzpZIw=",
+        "lastModified": 1795977082,
+        "narHash": "sha256-c9e9BXw+g3Fhtsr7zm4ZEFIJ3Rn/gasmL6N73yK/OMo=",
         "ref": "refs/heads/main",
-        "rev": "60c5c8b80e69f1332b57d39a317d118ed9d57e88",
-        "revCount": 39,
+        "rev": "963e42bccb961864b0f49fd6b099086dedb7c719",
+        "revCount": 40,
         "type": "git",
         "url": "ssh://git@git.sr.ht/~fuzzybear3965/nixos-uz801"
       },
@@ -638,11 +638,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795971568,
-        "narHash": "sha256-WLv4W3nIbff7aKCyltfdbM5QF0h9sMU2bCgsG2yG7Rk=",
+        "lastModified": 1795977070,
+        "narHash": "sha256-YTETJW6MLVav3YwAgF7O896AMvZ/rBb9t1Ig8DzfZGg=",
         "owner": "johnrichardrinehart",
         "repo": "psi-plugins",
-        "rev": "bf3d2e52c396526af6373893f35cd7cd3ced89d1",
+        "rev": "6abdf1347eb2b17ab5de53620732726a125ad778",
         "type": "github"
       },
       "original": {
