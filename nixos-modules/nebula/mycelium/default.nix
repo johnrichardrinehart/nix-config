@@ -445,6 +445,12 @@ in
             ];
           }) (builtins.filter (lh: lh.name != null) cfg.extraLighthouses)
         );
+        # Overlay peers already ride an encrypted Nebula tunnel; skip OpenSSH's
+        # 20 ms keystroke-timing quantization for interactive responsiveness.
+        programs.ssh.extraConfig = lib.mkAfter ''
+          Host *.mycelium.internal
+            ObscureKeystrokeTiming no
+        '';
       })
       (lib.mkIf (cfg.role == "lighthouse") {
         services.nebula.networks.${network} = {
