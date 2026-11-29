@@ -1,0 +1,143 @@
+From fa91fb370028c0b31ac8304fe9019b37e78e28d0 Mon Sep 17 00:00:00 2001
+From: John Rinehart <johnrichardrinehart@gmail.com>
+Date: Sun, 29 Nov 2026 06:45:16 -0500
+Subject: [PATCH] model: persist selected model to global settings
+
+Switching models via /model or Ctrl-P updates only the active session,
+so restarting psi reverts to the built-in default.
+
+Add agent_session.remember_model() to write defaults.model in global
+settings and call it from interactive model switches in tui_runtime and
+modes (respecting state.persist_ui_settings in TUI tests).
+
+Closes #115
+---
+ lua/psi/agent_session.lua                | 11 +++++
+ lua/psi/modes.lua                        |  2 +
+ lua/psi/tui_runtime.lua                  |  6 +++
+ tests/lua/tui/model_remember_default.lua | 54 ++++++++++++++++++++++++
+ 4 files changed, 73 insertions(+)
+ create mode 100644 tests/lua/tui/model_remember_default.lua
+
+diff --git a/lua/psi/agent_session.lua b/lua/psi/agent_session.lua
+index e725216..fbd1190 100644
+--- a/lua/psi/agent_session.lua
++++ b/lua/psi/agent_session.lua
+@@ -100,6 +100,17 @@ function M.set_model(name)
+   end
+ end
+ 
++function M.remember_model(name, descriptor)
++  local desc = descriptor
++    or (type(name) == "string" and name ~= "" and providers.resolve_descriptor(name) or nil)
++  local ref = (type(desc) == "table" and type(desc.ref) == "string" and desc.ref ~= "") and desc.ref
++    or name
++  if type(ref) == "string" and ref ~= "" then
++    return settings.set_global("defaults.model", ref)
++  end
++  return false, "model name is required"
++end
++
+ function M.current_model(fallback)
+   if override_model ~= nil then
+     return override_model
+diff --git a/lua/psi/modes.lua b/lua/psi/modes.lua
+index ce547a0..c7de381 100644
+--- a/lua/psi/modes.lua
++++ b/lua/psi/modes.lua
+@@ -285,6 +285,8 @@ local function handle_slash_command(runtime, line)
+   end
+   if kind == "set-model" then
+     opts.model = action.payload
++    agent.set_model(action.payload)
++    agent.remember_model(action.payload)
+     print("model set to " .. tostring(opts.model))
+     return true, false
+   end
+diff --git a/lua/psi/tui_runtime.lua b/lua/psi/tui_runtime.lua
+index db082b4..213a02c 100644
+--- a/lua/psi/tui_runtime.lua
++++ b/lua/psi/tui_runtime.lua
+@@ -4907,6 +4907,9 @@ local function handle_command(state, line, opts)
+     agent.set_model(action.payload)
+     state.opts.model = action.payload
+     state.model = agent.model_descriptor(action.payload)
++    if state.persist_ui_settings ~= false then
++      agent.remember_model(action.payload, state.model)
++    end
+     add_entry(state, "info", "model set to " .. tostring(action.payload))
+     set_status(state, "", false)
+     return true
+@@ -5450,6 +5453,9 @@ local function apply_action(state, action, arg)
+     agent.set_model(selected)
+     state.opts.model = selected
+     state.model = agent.model_descriptor(selected)
++    if state.persist_ui_settings ~= false then
++      agent.remember_model(selected, state.model)
++    end
+     state.footer_bar_cache = nil
+     set_status(state, "Model: " .. tostring(selected), false)
+     state.dirty = true
+diff --git a/tests/lua/tui/model_remember_default.lua b/tests/lua/tui/model_remember_default.lua
+new file mode 100644
+index 0000000..6aa2621
+--- /dev/null
++++ b/tests/lua/tui/model_remember_default.lua
+@@ -0,0 +1,54 @@
++--[==[psi-test
++expect = "ok"
++env = { XDG_CONFIG_HOME = "{TMP}/xdg", HOME = "{TMP}/home", PSI_AUTH_FILE = "{TMP}/auth.json", PSI_OPENROUTER_MODELS_CACHE = "{TMP}/or.json" }
++[[files]]
++path = "auth.json"
++json = { "openai-codex" = { type = "oauth", access = "tok", refresh = "ref", expires = 9999999999999, accountId = "acct" } }
++[[files]]
++path = "or.json"
++json = {}
++]==]
++local tui_runtime = require("psi.tui_runtime")
++local settings = require("psi.settings_manager")
++local registry = require("psi.api_registry")
++local agent = require("psi.agent_session")
++
++-- First Enter accepts inline completion; second submits.
++tui_runtime._debug_edit_keys(
++  "/model openai-codex/gpt-5.4-mini",
++  nil,
++  { { key = "enter" }, { key = "enter" } },
++  false,
++  { persist_settings = true }
++)
++
++settings.reload()
++assert(
++  settings.get("defaults.model", nil) == "openai-codex/gpt-5.4-mini",
++  "expected defaults.model persisted, got " .. tostring(settings.get("defaults.model", nil))
++)
++
++agent.set_model(nil)
++agent.configure({})
++local desc = registry.resolve_descriptor(nil)
++assert(desc ~= nil and desc.ref == "openai-codex/gpt-5.4-mini", "expected remembered model")
++
++tui_runtime._debug_edit_keys("", 0, { { key = "ctrl-p" } }, false, { persist_settings = true })
++settings.reload()
++local cycled = settings.get("defaults.model", nil)
++assert(
++  type(cycled) == "string" and cycled ~= "" and cycled ~= "openai-codex/gpt-5.4-mini",
++  "expected cycled model persisted, got " .. tostring(cycled)
++)
++
++-- remember_model(name) must resolve `name` directly even when override_model differs.
++agent.set_model("openai-codex/gpt-5.4-mini")
++assert(agent.remember_model("openai-codex/gpt-5.4"))
++settings.reload()
++assert(
++  settings.get("defaults.model", nil) == "openai-codex/gpt-5.4",
++  "expected remember_model to ignore prior override, got "
++    .. tostring(settings.get("defaults.model", nil))
++)
++
++return "ok"
+-- 
+2.56.1
+

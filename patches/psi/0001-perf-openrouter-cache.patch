@@ -1,0 +1,198 @@
+From 1a86cef8c88c0c3126b9bf1990dff46c7c4d56f6 Mon Sep 17 00:00:00 2001
+From: John Rinehart <johnrichardrinehart@gmail.com>
+Date: Sun, 29 Nov 2026 06:45:13 -0500
+Subject: [PATCH] providers: cache OpenRouter model list and avoid blocking
+ fetches
+
+Opening /model calls api_registry.all_models(), which calls
+openrouter_models.all(). On the first call in a session,
+openrouter_models.all() always runs a synchronous HTTP GET to OpenRouter
+even when the disk cache is populated or no OpenRouter key is configured.
+Each call also copies and sorts the full model table again.
+
+Use the disk cache when non-empty, fetch on a cold cache only when
+OpenRouter credentials exist, and cache the sorted list in
+api_registry.all_models() with invalidation on local registration or
+OpenRouter table replacement.
+
+On an aarch64 board over SSH, first /model open drops from 1411.7 ms to
+60.0 ms and second open drops from 98.6 ms to 44.0 ms.
+---
+ lua/psi/api_registry.lua                      | 53 ++++++++++++-------
+ lua/psi/providers/openrouter_models.lua       |  9 +++-
+ .../openrouter_all_cache_no_http.lua          | 53 +++++++++++++++++++
+ 3 files changed, 93 insertions(+), 22 deletions(-)
+ create mode 100644 tests/lua/providers/openrouter_all_cache_no_http.lua
+
+diff --git a/lua/psi/api_registry.lua b/lua/psi/api_registry.lua
+index f75f12b..68a2cf0 100644
+--- a/lua/psi/api_registry.lua
++++ b/lua/psi/api_registry.lua
+@@ -10,6 +10,8 @@ local M = {}
+ local providers = {}
+ local apis = {}
+ local models = {}
++local all_models_cache = nil
++local all_models_cache_or = nil
+ 
+ local function copy_table(t)
+   local out = {}
+@@ -50,6 +52,7 @@ function M.register_model(id, spec)
+   spec = copy_table(spec or {})
+   spec.id = id
+   models[id] = spec
++  all_models_cache = nil
+   return true
+ end
+ 
+@@ -112,31 +115,41 @@ function M.all_apis()
+ end
+ 
+ function M.all_models()
+-  local out = {}
+-  local seen = {}
+-  for id, spec in pairs(models) do
+-    local item = copy_table(spec)
+-    item.id = id
+-    seen[id] = true
+-    out[#out + 1] = item
+-  end
+   local ok, openrouter_models = pcall(require, "psi.providers.openrouter_models")
+   local openrouter_all = ok and openrouter_models and openrouter_models.all()
+-  if type(openrouter_all) == "table" then
+-    for slug, spec in pairs(openrouter_all) do
+-      local id = "openrouter/" .. slug
+-      if not seen[id] then
+-        local item = copy_table(spec)
+-        item.id = id
+-        item.provider = "openrouter"
+-        item.api = "openrouter-chat-completions"
+-        out[#out + 1] = item
++
++  if all_models_cache == nil or all_models_cache_or ~= openrouter_all then
++    local built = {}
++    local seen = {}
++    for id, spec in pairs(models) do
++      local item = copy_table(spec)
++      item.id = id
++      seen[id] = true
++      built[#built + 1] = item
++    end
++    if type(openrouter_all) == "table" then
++      for slug, spec in pairs(openrouter_all) do
++        local id = "openrouter/" .. slug
++        if not seen[id] then
++          local item = copy_table(spec)
++          item.id = id
++          item.provider = "openrouter"
++          item.api = "openrouter-chat-completions"
++          built[#built + 1] = item
++        end
+       end
+     end
++    table.sort(built, function(a, b)
++      return a.id < b.id
++    end)
++    all_models_cache = built
++    all_models_cache_or = openrouter_all
++  end
++
++  local out = {}
++  for i = 1, #all_models_cache do
++    out[i] = all_models_cache[i]
+   end
+-  table.sort(out, function(a, b)
+-    return a.id < b.id
+-  end)
+   return out
+ end
+ 
+diff --git a/lua/psi/providers/openrouter_models.lua b/lua/psi/providers/openrouter_models.lua
+index d9b5726..ff355d4 100644
+--- a/lua/psi/providers/openrouter_models.lua
++++ b/lua/psi/providers/openrouter_models.lua
+@@ -5,6 +5,7 @@
+ -- and written back as JSON for future sessions.
+ 
+ local prelude = require("psi.prelude")
++local auth_storage = require("psi.auth_storage")
+ 
+ local M = {}
+ 
+@@ -149,8 +150,12 @@ function M.model(slug)
+ end
+ 
+ function M.all()
+-  load_cache()
+-  if not fetched then
++  local models = load_cache()
++  if
++    not fetched
++    and next(models) == nil
++    and auth_storage.has_api_key("openrouter", "OPENROUTER_API_KEY")
++  then
+     refresh()
+   end
+   return cache or {}
+diff --git a/tests/lua/providers/openrouter_all_cache_no_http.lua b/tests/lua/providers/openrouter_all_cache_no_http.lua
+new file mode 100644
+index 0000000..3ab9386
+--- /dev/null
++++ b/tests/lua/providers/openrouter_all_cache_no_http.lua
+@@ -0,0 +1,53 @@
++--[==[psi-test
++expect = "ok"
++env = { PSI_OPENROUTER_MODELS_CACHE = "{TMP}/openrouter_models_all.json", OPENROUTER_API_KEY = "" }
++[[files]]
++path = "openrouter_models_all.json"
++json = { "openai/gpt-5.1-codex" = { context_window = 400000, max_output_tokens = 128000, reasoning = true, supports_tool_use = true, input = ["text"] } }
++]==]
++local openrouter_models = require("psi.providers.openrouter_models")
++local registry = require("psi.api_registry")
++local http_calls = 0
++psi.http_get = function()
++  http_calls = http_calls + 1
++  return 200,
++    '{"data":[{"id":"acme/new-model","context_length":65536,"supported_parameters":["tools"],"architecture":{"modality":"text->text"}}]}'
++end
++
++local all = openrouter_models.all()
++assert(http_calls == 0, "expected 0 HTTP calls with warm cache, got " .. tostring(http_calls))
++assert(all["openai/gpt-5.1-codex"] ~= nil)
++
++local function has_model(list, id)
++  for _, m in ipairs(list) do
++    if m.id == id then
++      return true
++    end
++  end
++  return false
++end
++
++assert(has_model(registry.all_models(), "openrouter/openai/gpt-5.1-codex"))
++assert(http_calls == 0)
++
++-- Registering a local model invalidates the cached list.
++registry.register_model("anthropic/test-cache-model", { provider = "anthropic" })
++assert(has_model(registry.all_models(), "anthropic/test-cache-model"))
++
++-- Missing-slug lookup refreshes OpenRouter and invalidates the registry cache.
++assert(openrouter_models.model("acme/new-model") ~= nil)
++assert(http_calls == 1)
++assert(has_model(registry.all_models(), "openrouter/acme/new-model"))
++
++-- Cold empty cache without an OpenRouter key must not fetch in all(),
++-- yet must still refresh on demand in model().
++assert(psi.file_write(openrouter_models.cache_path(), "{}"))
++openrouter_models._reset_for_tests()
++assert(next(openrouter_models.all()) == nil)
++assert(http_calls == 1)
++assert(not has_model(registry.all_models(), "openrouter/acme/new-model"))
++assert(openrouter_models.model("acme/new-model") ~= nil)
++assert(http_calls == 2)
++assert(has_model(registry.all_models(), "openrouter/acme/new-model"))
++
++return "ok"
+-- 
+2.56.1
+
