@@ -480,11 +480,11 @@
         "nixpkgs": "nixpkgs_2"
       },
       "locked": {
-        "lastModified": 1795957588,
-        "narHash": "sha256-8GXTl/rXnntu497Kqnv4NIlxrevic22lAOSOgJNc6zo=",
+        "lastModified": 1795975858,
+        "narHash": "sha256-04+dFcTtHGTV0DB30ihtw+rSzYR8iOoFtUPH2wzpZIw=",
         "ref": "refs/heads/main",
-        "rev": "745a8852c6727e4345c6b5e0ced452922298cb8a",
-        "revCount": 38,
+        "rev": "60c5c8b80e69f1332b57d39a317d118ed9d57e88",
+        "revCount": 39,
         "type": "git",
         "url": "ssh://git@git.sr.ht/~fuzzybear3965/nixos-uz801"
       },
