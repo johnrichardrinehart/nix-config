@@ -68,6 +68,10 @@ stdenv.mkDerivation {
     ../patches/psi/0004-feat-remember-model.patch
     # https://github.com/siraben/psi/pull/121
     ../patches/psi/0005-perf-large-paste.patch
+    # https://github.com/siraben/psi/pull/122
+    ../patches/psi/0006-perf-editor-draft-scaling.patch
+    # https://github.com/siraben/psi/pull/123
+    ../patches/psi/0007-perf-resume-picker-diff.patch
   ];
 
   nativeBuildInputs = [

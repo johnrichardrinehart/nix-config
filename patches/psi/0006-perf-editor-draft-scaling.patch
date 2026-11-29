@@ -1,0 +1,334 @@
+From 19fe128d36079f14d316a05ef49027e3aee5c8cd Mon Sep 17 00:00:00 2001
+From: John Rinehart <johnrichardrinehart@gmail.com>
+Date: Sun, 29 Nov 2026 09:57:35 -0500
+Subject: [PATCH] tui: fix O(N^2) editing lag on long drafts
+
+Editing a 5 KB live draft took ~3 s per keystroke on aarch64 (~384 ms
+on x86_64) due to three quadratic hot spots:
+
+1. input_wrap_break() calls tui_editor_paste.starting_at() per byte,
+   which scanned the entire buffer via markers() even when the paste
+   registry was empty.
+2. slash_commands.input_completions() ran unanchored (%S*)$ matches
+   across the full draft on every keystroke.
+3. tui_text grapheme index helpers walked from byte 1 to cursor on
+   every Backspace, Left, or Right keypress.
+
+Short-circuit empty paste registries, match starting_at() directly at
+cursor, scan backwards from the end of the string in
+trailing_nonspace(), and add O(1) ASCII fast paths to
+next_grapheme_index(), previous_grapheme_index(), and
+grapheme_index_at_or_before().
+
+On x86_64, 5 KB live-draft edits drop from 383.6 ms to 5.3 ms (72x),
+5 KB edits with an active paste marker drop from 858.5 ms to 11.3 ms
+(76x), and 200x previous_grapheme_index(5k, 5000) drops from 1289.3 ms
+to 0.11 ms.
+---
+ lua/psi/slash_commands.lua                | 16 ++++-
+ lua/psi/tui_editor_paste.lua              | 46 +++++++++++--
+ lua/psi/tui_text.lua                      | 51 ++++++++++++---
+ tests/lua/tui/editor_large_draft_perf.lua | 78 +++++++++++++++++++++++
+ 4 files changed, 174 insertions(+), 17 deletions(-)
+ create mode 100644 tests/lua/tui/editor_large_draft_perf.lua
+
+diff --git a/lua/psi/slash_commands.lua b/lua/psi/slash_commands.lua
+index 64023f9..e07f5ae 100644
+--- a/lua/psi/slash_commands.lua
++++ b/lua/psi/slash_commands.lua
+@@ -1718,6 +1718,18 @@ local ENUM_ARG_COMPLETERS = {
+   logout = logout_arg_completions,
+ }
+ 
++local function trailing_nonspace(text)
++  local i = #text
++  while i > 0 do
++    local b = text:byte(i)
++    if b == 32 or (b >= 9 and b <= 13) then
++      break
++    end
++    i = i - 1
++  end
++  return text:sub(i + 1)
++end
++
+ function M.input_completions(input, cursor, limit, force)
+   if type(input) ~= "string" then
+     return nil
+@@ -1761,7 +1773,7 @@ function M.input_completions(input, cursor, limit, force)
+   if cmd_name then
+     local arg = before:sub(#("/" .. cmd_name .. sep) + 1)
+     if PATH_ARG_COMMANDS[cmd_name] then
+-      local token = unwrap_path_token(arg:match("(%S*)$") or "")
++      local token = unwrap_path_token(trailing_nonspace(arg))
+       local items = path_completions(token, limit)
+       if type(items) ~= "table" or #items == 0 then
+         return nil
+@@ -1790,7 +1802,7 @@ function M.input_completions(input, cursor, limit, force)
+     }
+   end
+ 
+-  local token = unwrap_path_token(before:match("(%S*)$") or "")
++  local token = unwrap_path_token(trailing_nonspace(before))
+   local path_like = token:find("/", 1, true) ~= nil
+     or token:sub(1, 1) == "."
+     or token:sub(1, 2) == "~/"
+diff --git a/lua/psi/tui_editor_paste.lua b/lua/psi/tui_editor_paste.lua
+index 3e26337..9a4a179 100644
+--- a/lua/psi/tui_editor_paste.lua
++++ b/lua/psi/tui_editor_paste.lua
+@@ -84,9 +84,30 @@ function M.compact(state, text)
+   return "[paste #" .. id .. " " .. chars .. " chars]", true
+ end
+ 
++local function match_marker_at(valid, text, pos)
++  local first, last, id_text, suffix = text:find("^" .. MARKER_PATTERN, pos)
++  if first == nil then
++    return nil
++  end
++  local id = tonumber(id_text)
++  if id ~= nil and valid[id] ~= nil and valid_suffix(suffix) then
++    return {
++      start = first - 1,
++      finish = last,
++      id = id,
++      suffix = suffix,
++      text = text:sub(first, last),
++    }
++  end
++  return nil
++end
++
+ function M.markers(state, text)
+-  text = tostring(text or "")
+   local valid = registry(state)
++  if next(valid) == nil then
++    return {}
++  end
++  text = tostring(text or "")
+   local out = {}
+   local pos = 1
+   while pos <= #text do
+@@ -110,6 +131,9 @@ function M.markers(state, text)
+ end
+ 
+ function M.containing(state, text, cursor)
++  if next(registry(state)) == nil then
++    return nil
++  end
+   cursor = math.max(0, math.min(#tostring(text or ""), tonumber(cursor) or 0))
+   for _, marker in ipairs(M.markers(state, text)) do
+     if cursor >= marker.start and cursor < marker.finish then
+@@ -120,15 +144,25 @@ function M.containing(state, text, cursor)
+ end
+ 
+ function M.starting_at(state, text, cursor)
+-  for _, marker in ipairs(M.markers(state, text)) do
+-    if marker.start == cursor then
+-      return marker
+-    end
++  local valid = registry(state)
++  if next(valid) == nil then
++    return nil
+   end
+-  return nil
++  text = tostring(text or "")
++  if cursor < 0 or text:byte(cursor + 1) ~= 91 then
++    return nil
++  end
++  return match_marker_at(valid, text, cursor + 1)
+ end
+ 
+ function M.ending_at(state, text, cursor)
++  if next(registry(state)) == nil then
++    return nil
++  end
++  text = tostring(text or "")
++  if cursor <= 0 or text:byte(cursor) ~= 93 then
++    return nil
++  end
+   for _, marker in ipairs(M.markers(state, text)) do
+     if marker.finish == cursor then
+       return marker
+diff --git a/lua/psi/tui_text.lua b/lua/psi/tui_text.lua
+index 933611f..93568e6 100644
+--- a/lua/psi/tui_text.lua
++++ b/lua/psi/tui_text.lua
+@@ -435,9 +435,20 @@ end
+ -- width/wrapping, including combining marks, ZWJ emoji, and flags.
+ function M.next_grapheme_index(text, cursor)
+   text = tostring(text or EMPTY)
+-  cursor = math.max(0, math.min(#text, tonumber(cursor) or 0))
++  local len = #text
++  cursor = math.max(0, math.min(len, tonumber(cursor) or 0))
++  if cursor >= len then
++    return len
++  end
++  if
++    text:byte(cursor + 1) < 0x80
++    and (cursor == 0 or text:byte(cursor) < 0x80)
++    and (cursor + 1 == len or text:byte(cursor + 2) < 0x80)
++  then
++    return cursor + 1
++  end
+   local i = 1
+-  while i <= #text do
++  while i <= len do
+     local _, _, after = next_cluster(text, i)
+     local boundary = after - 1
+     if boundary > cursor then
+@@ -445,14 +456,25 @@ function M.next_grapheme_index(text, cursor)
+     end
+     i = after
+   end
+-  return #text
++  return len
+ end
+ 
+ function M.previous_grapheme_index(text, cursor)
+   text = tostring(text or EMPTY)
+-  cursor = math.max(0, math.min(#text, tonumber(cursor) or 0))
++  local len = #text
++  cursor = math.max(0, math.min(len, tonumber(cursor) or 0))
++  if cursor == 0 then
++    return 0
++  end
++  if
++    text:byte(cursor) < 0x80
++    and (cursor == 1 or text:byte(cursor - 1) < 0x80)
++    and (cursor == len or text:byte(cursor + 1) < 0x80)
++  then
++    return cursor - 1
++  end
+   local i = 1
+-  while i <= #text do
++  while i <= len do
+     local start = i - 1
+     local _, _, after = next_cluster(text, i)
+     if after - 1 >= cursor then
+@@ -460,15 +482,26 @@ function M.previous_grapheme_index(text, cursor)
+     end
+     i = after
+   end
+-  return #text
++  return len
+ end
+ 
+ function M.grapheme_index_at_or_before(text, cursor)
+   text = tostring(text or EMPTY)
+-  cursor = math.max(0, math.min(#text, tonumber(cursor) or 0))
++  local len = #text
++  cursor = math.max(0, math.min(len, tonumber(cursor) or 0))
++  if cursor == 0 or cursor == len then
++    return cursor
++  end
++  if
++    text:byte(cursor) < 0x80
++    and text:byte(cursor + 1) < 0x80
++    and (cursor == 1 or text:byte(cursor - 1) < 0x80)
++  then
++    return cursor
++  end
+   local boundary = 0
+   local i = 1
+-  while i <= #text do
++  while i <= len do
+     local _, _, after = next_cluster(text, i)
+     local next_boundary = after - 1
+     if next_boundary > cursor then
+@@ -477,7 +510,7 @@ function M.grapheme_index_at_or_before(text, cursor)
+     boundary = next_boundary
+     i = after
+   end
+-  return #text
++  return len
+ end
+ 
+ local function fallback_visible_width(text)
+diff --git a/tests/lua/tui/editor_large_draft_perf.lua b/tests/lua/tui/editor_large_draft_perf.lua
+new file mode 100644
+index 0000000..7ed8814
+--- /dev/null
++++ b/tests/lua/tui/editor_large_draft_perf.lua
+@@ -0,0 +1,78 @@
++--[==[psi-test
++expect = "ok"
++]==]
++local tui_runtime = require("psi.tui_runtime")
++local tui_text = require("psi.tui_text")
++local paste = require("psi.tui_editor_paste")
++
++-- Grapheme movement parity on ASCII, combining marks, ZWJ, and flags.
++assert(tui_text.next_grapheme_index("abc", 0) == 1)
++assert(tui_text.previous_grapheme_index("abc", 3) == 2)
++assert(tui_text.grapheme_index_at_or_before("abc", 2) == 2)
++
++local accent = "ae\204\129b" -- "a", "e + combining acute", "b"
++assert(tui_text.next_grapheme_index(accent, 1) == 4)
++assert(tui_text.previous_grapheme_index(accent, 4) == 1)
++assert(tui_text.grapheme_index_at_or_before(accent, 2) == 1)
++assert(tui_text.grapheme_index_at_or_before(accent, 4) == 4)
++
++local zwj_ascii = "x\226\128\141ab" -- "x" + ZWJ + "a" is 5 bytes, then "b"
++assert(tui_text.next_grapheme_index(zwj_ascii, 0) == 5)
++assert(tui_text.previous_grapheme_index(zwj_ascii, 5) == 0)
++assert(tui_text.grapheme_index_at_or_before(zwj_ascii, 4) == 0)
++assert(tui_text.grapheme_index_at_or_before(zwj_ascii, 5) == 5)
++
++local flag = "\240\159\135\186\240\159\135\184x"
++assert(tui_text.next_grapheme_index(flag, 0) == 8)
++assert(tui_text.previous_grapheme_index(flag, 8) == 0)
++
++-- Paste marker lookup parity and O(1) starting_at with active registry.
++local st = {}
++local marker, compacted = paste.compact(st, string.rep("line\n", 15))
++assert(compacted and marker == "[paste #1 +16 lines]")
++local draft_with_marker = string.rep("a", 2500) .. marker .. string.rep("b", 2500)
++local hit = paste.starting_at(st, draft_with_marker, 2500)
++assert(hit ~= nil and hit.id == 1 and hit.finish == 2500 + #marker)
++assert(paste.starting_at(st, draft_with_marker, 100) == nil)
++assert(paste.ending_at(st, draft_with_marker, 2500 + #marker) ~= nil)
++assert(paste.ending_at(st, draft_with_marker, 100) == nil)
++
++-- Performance ratchet: O(1) ASCII grapheme stepping at offset 5000.
++local draft5k = string.rep("a", 5000)
++local t0 = psi.time_ms()
++for _ = 1, 200 do
++  assert(tui_text.previous_grapheme_index(draft5k, 5000) == 4999)
++  assert(tui_text.next_grapheme_index(draft5k, 4999) == 5000)
++  assert(tui_text.grapheme_index_at_or_before(draft5k, 4999) == 4999)
++end
++local grapheme_ms = psi.time_ms() - t0
++assert(grapheme_ms < 100, "ASCII grapheme stepping regressed: " .. tostring(grapheme_ms) .. " ms")
++
++-- Performance ratchet: editing a 5 KB live draft must stay sub-quadratic.
++local t1 = psi.time_ms()
++local edited = tui_runtime._debug_edit_keys(draft5k, 5000, {
++  { key = "text", text = "z" },
++  { key = "backspace" },
++  { key = "left" },
++})
++local edit_ms = psi.time_ms() - t1
++assert(#edited.input == 5000 and edited.cursor == 4999)
++assert(edit_ms < 150, "5 KB live draft edit regressed: " .. tostring(edit_ms) .. " ms")
++
++-- Same edit ratchet when a compacted paste marker is active in the draft.
++local t2 = psi.time_ms()
++local with_paste = tui_runtime._debug_edit_keys(draft5k, 5000, {
++  { key = "paste-start" },
++  { key = "text", text = string.rep("pasted line\n", 15) },
++  { key = "paste-end" },
++  { key = "text", text = "z" },
++  { key = "backspace" },
++})
++local paste_edit_ms = psi.time_ms() - t2
++assert(with_paste.input:find("[paste #1 +16 lines]", 1, true) ~= nil)
++assert(
++  paste_edit_ms < 200,
++  "5 KB draft with active paste marker regressed: " .. tostring(paste_edit_ms) .. " ms"
++)
++
++return "ok"
+-- 
+2.56.1
+
