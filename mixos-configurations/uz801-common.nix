@@ -109,6 +109,8 @@ in
   ];
 
   etc."profile".source = pkgs.writeText "profile" ''
+    export LANG="''${LANG:-C.UTF-8}"
+    export LC_CTYPE="''${LC_CTYPE:-C.UTF-8}"
     export EDITOR="''${EDITOR:-vi}"
     export VISUAL="''${VISUAL:-vi}"
     export CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
