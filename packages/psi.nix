@@ -61,6 +61,11 @@ psiWrapper.addWithPlugins (
     version = "0.4.0";
     src = psiSrc;
 
+    patches = [
+      # https://github.com/siraben/psi/pull/131
+      ../patches/psi/0001-fix-preserve-model-provider.patch
+    ];
+
     nativeBuildInputs = [
       gnumake
       pkg-config

@@ -1,0 +1,219 @@
+From 935350ea3897d23b834869f5aec2fc71f2c5a015 Mon Sep 17 00:00:00 2001
+From: John Rinehart <johnrichardrinehart@gmail.com>
+Date: Sun, 29 Nov 2026 22:01:20 -0500
+Subject: [PATCH] fix(models): preserve provider prefix across status bar and
+ bare-model resolution
+
+---
+ lua/psi/agent_session.lua                     |  2 +-
+ lua/psi/api_registry.lua                      | 15 ++--
+ lua/psi/tui_runtime.lua                       |  7 +-
+ lua/psi/tui_status.lua                        | 19 ++++-
+ .../lua/providers/preserve_model_provider.lua | 75 +++++++++++++++++++
+ 5 files changed, 107 insertions(+), 11 deletions(-)
+ create mode 100644 tests/lua/providers/preserve_model_provider.lua
+
+diff --git a/lua/psi/agent_session.lua b/lua/psi/agent_session.lua
+index 2d43326..c75b961 100644
+--- a/lua/psi/agent_session.lua
++++ b/lua/psi/agent_session.lua
+@@ -139,7 +139,7 @@ end
+ 
+ function M.effective_model(fallback)
+   local resolved = M.model_descriptor(fallback)
+-  return resolved and resolved.id
++  return resolved and (resolved.ref or resolved.id)
+ end
+ 
+ local function provider_env_thinking(model)
+diff --git a/lua/psi/api_registry.lua b/lua/psi/api_registry.lua
+index 2e81afc..28e5928 100644
+--- a/lua/psi/api_registry.lua
++++ b/lua/psi/api_registry.lua
+@@ -578,16 +578,21 @@ function M.resolve_route(model)
+   local ok, settings = pcall(require, "psi.settings_manager")
+   if ok and settings then
+     local configured_model = settings.get("defaults.model", nil)
+-    if not model or model == "" then
+-      local configured_spec, configured_id = split_model_ref(configured_model)
+-      if configured_spec and M.provider_has_auth(configured_spec.name) then
+-        return configured_spec, configured_id
+-      end
++    local configured_spec, configured_id = split_model_ref(configured_model)
++    if
++      (not model or model == "")
++      and configured_spec
++      and M.provider_has_auth(configured_spec.name)
++    then
++      return configured_spec, configured_id
+     end
+     local configured_provider = settings.get("defaults.provider", nil)
+     if providers[configured_provider] and M.provider_has_auth(configured_provider) then
+       return providers[configured_provider], model
+     end
++    if configured_spec and M.provider_has_auth(configured_spec.name) then
++      return configured_spec, model
++    end
+   end
+ 
+   return first_authenticated_provider(), model
+diff --git a/lua/psi/tui_runtime.lua b/lua/psi/tui_runtime.lua
+index 9471cf4..c0b5007 100644
+--- a/lua/psi/tui_runtime.lua
++++ b/lua/psi/tui_runtime.lua
+@@ -2289,7 +2289,8 @@ local function layout_rows(state)
+     footer_extra_rows = 0
+     if tui.has_footer_line_hooks ~= nil and tui.has_footer_line_hooks() then
+       footer_extra_rows = #tui.footer_lines({
+-        model = state.model and state.model.id or (state.opts and state.opts.model) or nil,
++        model = state.model and state.model.ref or (state.opts and state.opts.model) or nil,
++        provider = state.model and state.model.provider or nil,
+         busy = not not state.busy,
+         scroll = tonumber(state.scroll_offset) or 0,
+       })
+@@ -2591,7 +2592,7 @@ local function redraw(state)
+   -- Build it before layout so the footer-line hooks run exactly once
+   -- per redraw and layout_rows sees the stashed extra-row count.
+   local status_arg = {
+-    model = state.model and state.model.id or state.opts.model,
++    model = state.model and state.model.ref or state.opts.model,
+     provider = state.model and state.model.provider or nil,
+     context_window = state.model and state.model.context_window or nil,
+     thinking_level = agent.thinking_level_for(
+@@ -2868,7 +2869,7 @@ function chat.redraw(state)
+   end
+ 
+   local status_arg = {
+-    model = state.model and state.model.id or state.opts.model,
++    model = state.model and state.model.ref or state.opts.model,
+     provider = state.model and state.model.provider or nil,
+     context_window = state.model and state.model.context_window or nil,
+     thinking_level = agent.thinking_level_for(
+diff --git a/lua/psi/tui_status.lua b/lua/psi/tui_status.lua
+index ac9e25d..76d8d54 100644
+--- a/lua/psi/tui_status.lua
++++ b/lua/psi/tui_status.lua
+@@ -768,6 +768,21 @@ function M.compose_bar(text, width)
+   return left .. string.rep(" ", gap) .. right
+ end
+ 
++local function status_model_ref(arg)
++  local model = arg and arg.model or nil
++  if type(model) ~= "string" or model == "" then
++    return nil
++  end
++  local provider = arg.provider
++  if type(provider) == "string" and provider ~= "" then
++    local prefix = provider .. "/"
++    if model:sub(1, #prefix) ~= prefix then
++      return prefix .. model
++    end
++  end
++  return model
++end
++
+ -- Format a pi-ish status line. `arg_json` is a JSON object emitted by
+ -- the C TUI: {model=string, busy=bool, scroll=int}.
+ -- Returns a single string with fields separated by two spaces.
+@@ -779,7 +794,7 @@ function M.status_line(arg_json)
+   -- restart. require() is resolved lazily to avoid a boot-time
+   -- cycle (agent ↔ prompt ↔ tools ↔ tui).
+   local ok, agent = pcall(require, "psi.agent_session")
+-  local resolved = ok and agent.model_descriptor(arg.model)
++  local resolved = ok and agent.model_descriptor(status_model_ref(arg))
+   local model = (resolved and resolved.id) or arg.model or "?"
+   local context_window = tonumber(arg.context_window)
+     or (resolved and tonumber(resolved.context_window))
+@@ -827,7 +842,7 @@ end
+ function M.status_bar(arg_json)
+   local arg = type(arg_json) == "table" and arg_json or prelude.safe_json_decode(arg_json, {})
+   local ok, agent = pcall(require, "psi.agent_session")
+-  local resolved = ok and agent.model_descriptor(arg.model)
++  local resolved = ok and agent.model_descriptor(status_model_ref(arg))
+   local model = (resolved and resolved.id) or arg.model or "no-model"
+   local context_window = tonumber(arg.context_window)
+     or (resolved and tonumber(resolved.context_window))
+diff --git a/tests/lua/providers/preserve_model_provider.lua b/tests/lua/providers/preserve_model_provider.lua
+new file mode 100644
+index 0000000..af75244
+--- /dev/null
++++ b/tests/lua/providers/preserve_model_provider.lua
+@@ -0,0 +1,75 @@
++--[==[psi-test
++expect = "ok"
++env = { PSI_PROVIDER = "", PSI_MODEL = "", PSI_THINKING = "", XDG_CONFIG_HOME = "{TMP}/xdg", HOME = "{TMP}/home", PSI_AUTH_FILE = "{TMP}/auth.json" }
++[[files]]
++path = "xdg/psi/settings.json"
++json = { defaults = { model = "moonshot/k3" } }
++[[files]]
++path = "auth.json"
++json = { "openai-codex" = { type = "oauth", access = "tok", refresh = "ref", expires = 9999999999999, accountId = "acct" }, moonshot = { type = "api_key", key = "sk-moonshot-test" } }
++]==]
++local agent = require("psi.agent_session")
++local registry = require("psi.api_registry")
++local settings = require("psi.settings_manager")
++local text = require("psi.tui_text")
++local tui = require("psi.tui_status")
++
++settings.reload()
++agent.set_model(nil)
++agent.configure({})
++
++local d0 = agent.model_descriptor()
++assert(d0 and d0.ref == "moonshot/k3", "expected default ref moonshot/k3")
++assert(d0.reasoning == true, "expected reasoning metadata")
++assert(agent.thinking_level_for(d0) == "medium", "expected default medium thinking")
++
++-- effective_model() must preserve the provider prefix so callers round-trip cleanly.
++local eff = agent.effective_model()
++assert(eff == "moonshot/k3", "expected prefixed effective_model, got " .. tostring(eff))
++local d_eff = agent.model_descriptor(eff)
++assert(d_eff and d_eff.ref == "moonshot/k3" and d_eff.reasoning == true)
++
++-- Even when a bare model id is resolved directly, defaults.model's authenticated
++-- provider must take precedence over higher-priority fallback providers (openai-codex).
++local d_bare = registry.resolve_descriptor("k3")
++assert(
++  d_bare and d_bare.ref == "moonshot/k3",
++  "expected bare model to stay on moonshot, got " .. tostring(d_bare and d_bare.ref)
++)
++assert(d_bare.reasoning == true)
++assert(agent.thinking_level_for(d_bare) == "medium")
++
++-- Status bar preserves provider metadata whether given a full ref or (provider, id).
++local bar_ref = text.strip_ansi(tui.status_bar({ model = "moonshot/k3" }))
++assert(bar_ref:find("1.0M", 1, true) ~= nil, "expected 1.0M context window in " .. bar_ref)
++assert(bar_ref:find("k3", 1, true) ~= nil, "expected model id in " .. bar_ref)
++assert(bar_ref:find("medium", 1, true) ~= nil, "expected thinking level in " .. bar_ref)
++
++local bar_pair = text.strip_ansi(tui.status_bar({
++  model = "k3",
++  provider = "moonshot",
++}))
++assert(bar_pair:find("1.0M", 1, true) ~= nil, "expected 1.0M context window in " .. bar_pair)
++assert(bar_pair:find("medium", 1, true) ~= nil, "expected thinking level in " .. bar_pair)
++
++-- Explicit provider/model ref still overrides defaults.model.
++local d_codex = registry.resolve_descriptor("openai-codex/gpt-5.5")
++assert(d_codex and d_codex.ref == "openai-codex/gpt-5.5" and d_codex.provider == "openai-codex")
++
++-- Explicit defaults.provider still takes precedence over defaults.model's provider
++-- for bare model ids.
++local orig_get = settings.get
++settings.get = function(key, default)
++  if key == "defaults.provider" then
++    return "openai-codex"
++  end
++  return orig_get(key, default)
++end
++local d_explicit_provider = registry.resolve_descriptor("gpt-5.5")
++assert(
++  d_explicit_provider and d_explicit_provider.ref == "openai-codex/gpt-5.5",
++  "expected explicit defaults.provider to win for bare model"
++)
++settings.get = orig_get
++
++return "ok"
+-- 
+2.56.1
+
