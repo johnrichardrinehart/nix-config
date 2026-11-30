@@ -38,4 +38,14 @@ in
     firmwareSource = pkgs.dev.johnrinehart.slicemk-firmware.src;
   };
   sleep-deadman = import ./sleep-deadman.nix { inherit lib pkgs; };
+  waybar-slicemk-battery =
+    let
+      python = pkgs.python3.withPackages (ps: [ ps.dbus-fast ]);
+    in
+    pkgs.runCommand "waybar-slicemk-battery-check" { } ''
+      export PYTHONDONTWRITEBYTECODE=1
+      cd ${../../packages/waybar-slicemk-battery}
+      ${python}/bin/python3 -m unittest -v test_waybar_slicemk_battery
+      touch "$out"
+    '';
 }

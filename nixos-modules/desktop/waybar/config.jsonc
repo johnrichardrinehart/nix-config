@@ -21,6 +21,7 @@
     "backlight",
     "keyboard-state",
     "niri/language",
+    // "custom/slicemk-battery",
     "battery",
     "clock",
     "tray",
@@ -205,4 +206,5 @@
     "escape": true,
     "tooltip": true,
   },
+  // "custom/slicemk-battery": {},
 }

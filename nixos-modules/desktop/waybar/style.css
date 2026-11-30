@@ -221,6 +221,27 @@ tooltip label {
   border-left: 4px solid @maroon;
 }
 
+#custom-slicemk-battery {
+  background: @background-primary;
+  color: @green;
+  border-left: 4px solid @green;
+  margin: 6px 2px;
+  padding: 8px 12px;
+  border-radius: 12px;
+}
+
+#custom-slicemk-battery.warning {
+  background: @warning;
+  color: @base;
+  border-left: 4px solid @peach;
+}
+
+#custom-slicemk-battery.critical {
+  background: @error;
+  color: @base;
+  border-left: 4px solid @maroon;
+}
+
 /* -----------------------------------------------------------------------------
 * Audio and Backlight
 * -------------------------------------------------------------------------- */
@@ -420,6 +441,7 @@ tooltip label {
 
 #clock:hover,
 #battery:hover,
+#custom-slicemk-battery:hover,
 #disk:hover,
 #cpu:hover,
 #memory:hover,

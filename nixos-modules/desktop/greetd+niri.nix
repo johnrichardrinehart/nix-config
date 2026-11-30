@@ -116,6 +116,7 @@ let
     brightness-notify
     keyboard-brightness-notify
     volume-notify
+    waybar-slicemk-battery
     ;
   input-toggle-notify = pkgs.dev.johnrinehart.input-toggle-notify.override {
     niri = config.programs.niri.package;
@@ -365,6 +366,7 @@ in
       };
       waybar = {
         systemd.enable = lib.mkEnableOption "Waybar systemd service";
+        slicemkBattery.enable = lib.mkEnableOption "SliceMK split keyboard battery module in Waybar";
         connectivityInterfacePattern = lib.mkOption {
           type = lib.types.nullOr lib.types.str;
           default = null;
@@ -595,6 +597,7 @@ in
         pkgs.xwayland-satellite
         # (builtins.getFlake "github:niri-wm/niri?rev=${niriRev}").packages.${pkgs.stdenv.hostPlatform.system}.niri
       ]
+      ++ lib.optional cfg.waybar.slicemkBattery.enable waybar-slicemk-battery
       ++ [
         myMako
       ];
@@ -652,6 +655,8 @@ in
       let
         defaultInterfaceLine = ''// "interface": "wlp2*", // (Optional) To force the use of this interface'';
         defaultHwmonLine = ''// "hwmon-path": "/sys/class/hwmon/hwmon2/temp1_input",'';
+        defaultSlicemkModuleEntry = ''// "custom/slicemk-battery",'';
+        defaultSlicemkModuleConfig = ''// "custom/slicemk-battery": {},'';
         configuredHwmonLine =
           let
             sensor = cfg.waybar.temperatureSensor;
@@ -667,6 +672,25 @@ in
             defaultInterfaceLine
           else
             ''"interface": ${builtins.toJSON cfg.waybar.connectivityInterfacePattern},'';
+        configuredSlicemkModuleEntry =
+          if cfg.waybar.slicemkBattery.enable then
+            ''"custom/slicemk-battery",''
+          else
+            defaultSlicemkModuleEntry;
+        configuredSlicemkModuleConfig =
+          if cfg.waybar.slicemkBattery.enable then
+            ''
+              "custom/slicemk-battery": {
+                "exec": ${builtins.toJSON (lib.getExe waybar-slicemk-battery)},
+                "return-type": "json",
+                "format": "{text}",
+                "hide-empty-text": true,
+                "restart-interval": 5,
+                "escape": true,
+                "tooltip": true,
+              },''
+          else
+            defaultSlicemkModuleConfig;
         waybarConfig = pkgs.substitute {
           src = ./waybar/config.jsonc;
           substitutions = [
@@ -676,6 +700,12 @@ in
             "--replace-fail"
             defaultHwmonLine
             configuredHwmonLine
+            "--replace-fail"
+            defaultSlicemkModuleEntry
+            configuredSlicemkModuleEntry
+            "--replace-fail"
+            defaultSlicemkModuleConfig
+            configuredSlicemkModuleConfig
             # Waybar's user unit runs with a minimal PATH, so bare names from
             # the system profile do not resolve.
             "--subst-var-by"

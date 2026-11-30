@@ -34,6 +34,7 @@ in
 
     dev.johnrinehart.desktop = {
       greetd_niri.fingerprint.enable = true;
+      greetd_niri.waybar.slicemkBattery.enable = lib.mkDefault true;
       # Each host adds its own built-in panel (eDP-1).
       greetd_niri.niri.extraConfig = ''
         debug {
