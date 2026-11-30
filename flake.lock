@@ -638,11 +638,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795977070,
-        "narHash": "sha256-YTETJW6MLVav3YwAgF7O896AMvZ/rBb9t1Ig8DzfZGg=",
+        "lastModified": 1796007680,
+        "narHash": "sha256-vDw5CoveFFLo25xD67WYOH5OTC0WFP8Xa8FGIzuoxgY=",
         "owner": "johnrichardrinehart",
         "repo": "psi-plugins",
-        "rev": "6abdf1347eb2b17ab5de53620732726a125ad778",
+        "rev": "1f0f6ba00e245ca1b13ba970155d1db7eab62a65",
         "type": "github"
       },
       "original": {
