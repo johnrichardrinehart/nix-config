@@ -1,0 +1,1102 @@
+hyprlock: add draggable face-preview widget for pam-biometricsd
+
+Connect to pam-biometricsd's Op::Preview stream and render mirrored live
+camera frames, face bounding boxes, status borders, sample progress, and
+time-remaining countdown on the lock screen while a face scan runs. Hide
+completely while idle and let the user drag the preview across the lock
+surface with persistent logical coordinates.
+
+diff --git a/src/config/ConfigManager.cpp b/src/config/ConfigManager.cpp
+index a7872f5..903c20d 100644
+--- a/src/config/ConfigManager.cpp
++++ b/src/config/ConfigManager.cpp
+@@ -356,6 +356,17 @@ void CConfigManager::init() {
+     SHADOWABLE("label");
+     CLICKABLE("label");
+ 
++    m_config.addSpecialCategory("face-preview", Hyprlang::SSpecialCategoryOptions{.key = nullptr, .anonymousKeyBased = true});
++    m_config.addSpecialConfigValue("face-preview", "monitor", Hyprlang::STRING{""});
++    m_config.addSpecialConfigValue("face-preview", "socket", Hyprlang::STRING{"/run/pam-biometrics/socket"});
++    m_config.addSpecialConfigValue("face-preview", "size", LAYOUTCONFIG("640,360"));
++    m_config.addSpecialConfigValue("face-preview", "rounding", Hyprlang::INT{14});
++    m_config.addSpecialConfigValue("face-preview", "border_size", Hyprlang::INT{4});
++    m_config.addSpecialConfigValue("face-preview", "position", LAYOUTCONFIG("0,-48"));
++    m_config.addSpecialConfigValue("face-preview", "halign", Hyprlang::STRING{"center"});
++    m_config.addSpecialConfigValue("face-preview", "valign", Hyprlang::STRING{"top"});
++    m_config.addSpecialConfigValue("face-preview", "zindex", Hyprlang::INT{100});
++
+     m_config.registerHandler(&::handleSource, "source", {.allowFlags = false});
+     m_config.registerHandler(&::handleBezier, "bezier", {.allowFlags = false});
+     m_config.registerHandler(&::handleAnimation, "animation", {.allowFlags = false});
+@@ -551,6 +562,26 @@ std::vector<CConfigManager::SWidgetConfig> CConfigManager::getWidgetConfigs() {
+         // clang-format on
+     }
+ 
++    keys = m_config.listKeysForSpecialCategory("face-preview");
++    for (auto& k : keys) {
++        // clang-format off
++        result.push_back(CConfigManager::SWidgetConfig{
++            .type = "face-preview",
++            .monitor = std::any_cast<Hyprlang::STRING>(m_config.getSpecialConfigValue("face-preview", "monitor", k.c_str())),
++            .values = {
++                {"socket", m_config.getSpecialConfigValue("face-preview", "socket", k.c_str())},
++                {"size", m_config.getSpecialConfigValue("face-preview", "size", k.c_str())},
++                {"rounding", m_config.getSpecialConfigValue("face-preview", "rounding", k.c_str())},
++                {"border_size", m_config.getSpecialConfigValue("face-preview", "border_size", k.c_str())},
++                {"position", m_config.getSpecialConfigValue("face-preview", "position", k.c_str())},
++                {"halign", m_config.getSpecialConfigValue("face-preview", "halign", k.c_str())},
++                {"valign", m_config.getSpecialConfigValue("face-preview", "valign", k.c_str())},
++                {"zindex", m_config.getSpecialConfigValue("face-preview", "zindex", k.c_str())},
++            }
++        });
++        // clang-format on
++    }
++
+     return result;
+ }
+ 
+diff --git a/src/core/hyprlock.cpp b/src/core/hyprlock.cpp
+index dbff082..d9b4c7c 100644
+--- a/src/core/hyprlock.cpp
++++ b/src/core/hyprlock.cpp
+@@ -3,6 +3,7 @@
+ #include "../config/ConfigManager.hpp"
+ #include "../renderer/Renderer.hpp"
+ #include "../renderer/AsyncResourceManager.hpp"
++#include "../renderer/widgets/FacePreview.hpp"
+ #include "../auth/Auth.hpp"
+ #include "../auth/Fingerprint.hpp"
+ #include "./Dbus.hpp"
+@@ -114,7 +115,27 @@ static void handleUnlockSignal(int sig) {
+ //
+ // write() is async-signal-safe, so the handler only nudges the poll loop and the
+ // work happens on the main thread through enqueueForceUpdateTimers().
+-static int g_forceUpdatePipe[2] = {-1, -1};
++static int g_forceUpdatePipe[2]   = {-1, -1};
++static int g_previewUpdatePipe[2] = {-1, -1};
++
++void CHyprlock::notifyPreviewUpdate() {
++    if (g_previewUpdatePipe[1] >= 0) {
++        const uint8_t ONE = 1;
++        (void)!write(g_previewUpdatePipe[1], &ONE, 1);
++    }
++}
++
++static bool takePreviewUpdateRequest() {
++    if (g_previewUpdatePipe[0] < 0)
++        return false;
++
++    uint8_t buf[64];
++    bool    requested = false;
++    while (read(g_previewUpdatePipe[0], buf, sizeof(buf)) > 0) {
++        requested = true;
++    }
++    return requested;
++}
+ 
+ static void handleForceUpdateSignal(int sig) {
+     if (sig == SIGUSR2 && g_forceUpdatePipe[1] >= 0) {
+@@ -418,7 +439,15 @@ void CHyprlock::run() {
+     } else
+         Log::logger->log(Log::ERR, "[core] failed to create the force-update pipe, SIGUSR2 will be slow to take effect");
+ 
+-    pollfd pollfds[3];
++    if (pipe(g_previewUpdatePipe) == 0) {
++        for (int fd : g_previewUpdatePipe) {
++            fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
++            fcntl(fd, F_SETFD, fcntl(fd, F_GETFD, 0) | FD_CLOEXEC);
++        }
++    } else
++        Log::logger->log(Log::ERR, "[core] failed to create the preview-update pipe");
++
++    pollfd pollfds[4];
+     size_t fdcount  = 0;
+     int    dbusIdx  = -1;
+     int    forceIdx = -1;
+@@ -441,6 +470,12 @@ void CHyprlock::run() {
+             .events = POLLIN,
+         };
+     }
++    if (g_previewUpdatePipe[0] >= 0) {
++        pollfds[fdcount++] = {
++            .fd     = g_previewUpdatePipe[0],
++            .events = POLLIN,
++        };
++    }
+     (void)forceIdx;
+ 
+     std::thread pollThr([this, &pollfds, fdcount]() {
+@@ -534,6 +569,9 @@ void CHyprlock::run() {
+         if (takeForceUpdateRequest())
+             enqueueForceUpdateTimers();
+ 
++        if (takePreviewUpdateRequest())
++            renderAllOutputs();
++
+         processTimers();
+     }
+ 
+@@ -546,12 +584,20 @@ void CHyprlock::run() {
+     pthread_kill(pollThr.native_handle(), SIGRTMIN);
+ 
+     g_pAuth->terminate();
++    CFacePreview::shutdownStream();
+ 
+     // Wait for threads to exit before destroying globals to prevent
+     // use-after-free in timer callbacks referencing g_asyncResourceManager
+     pollThr.join();
+     timersThr.join();
+ 
++    for (int& fd : g_previewUpdatePipe) {
++        if (fd >= 0) {
++            close(fd);
++            fd = -1;
++        }
++    }
++
+     // Now safe to destroy globals — no more timer callbacks can fire
+     m_sWaylandState = {};
+     dma             = {};
+@@ -753,8 +799,25 @@ void CHyprlock::handleKeySym(xkb_keysym_t sym, bool composed) {
+ }
+ 
+ void CHyprlock::onClick(uint32_t button, bool down, const Vector2D& pos) {
+-    if (!down)
++    if (!down) {
++        for (const auto& output : m_vOutputs) {
++            if (!output || !output->m_sessionLockSurface)
++                continue;
++            const auto SCALEDPOS = pos * output->m_sessionLockSurface->fractionalScale;
++            const auto widgets   = g_pRenderer->getOrCreateWidgetsFor(*output->m_sessionLockSurface);
++            for (const auto& widget : widgets) {
++                if (widget->isDragging()) {
++                    widget->onClick(button, false, SCALEDPOS);
++                    if (g_pSeatManager->m_pCursorShape) {
++                        g_pSeatManager->m_pCursorShape->setShape(widget->containsPoint(SCALEDPOS) ? WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRAB :
++                                                                                                    WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
++                    }
++                    output->m_sessionLockSurface->render();
++                }
++            }
++        }
+         return;
++    }
+ 
+     if (!m_focusedOutput.lock())
+         return;
+@@ -765,9 +828,16 @@ void CHyprlock::onClick(uint32_t button, bool down, const Vector2D& pos) {
+ 
+     const auto SCALEDPOS = pos * m_focusedOutput->m_sessionLockSurface->fractionalScale;
+     const auto widgets   = g_pRenderer->getOrCreateWidgetsFor(*m_focusedOutput->m_sessionLockSurface);
+-    for (const auto& widget : widgets) {
+-        if (widget->containsPoint(SCALEDPOS))
+-            widget->onClick(button, down, pos);
++    for (auto it = widgets.rbegin(); it != widgets.rend(); ++it) {
++        const auto& widget = *it;
++        if (widget->containsPoint(SCALEDPOS)) {
++            widget->onClick(button, down, SCALEDPOS);
++            if (widget->isDragging()) {
++                if (g_pSeatManager->m_pCursorShape)
++                    g_pSeatManager->m_pCursorShape->setShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRABBING);
++                break;
++            }
++        }
+     }
+ }
+ 
+@@ -778,11 +848,22 @@ void CHyprlock::onHover(const Vector2D& pos) {
+     if (!m_focusedOutput->m_sessionLockSurface)
+         return;
+ 
+-    bool       outputNeedsRedraw = false;
+-    bool       cursorChanged     = false;
+-
+     const auto SCALEDPOS = pos * m_focusedOutput->m_sessionLockSurface->fractionalScale;
+     const auto widgets   = g_pRenderer->getOrCreateWidgetsFor(*m_focusedOutput->m_sessionLockSurface);
++
++    for (const auto& widget : widgets) {
++        if (widget->isDragging()) {
++            if (widget->onDrag(SCALEDPOS))
++                m_focusedOutput->m_sessionLockSurface->render();
++            if (g_pSeatManager->m_pCursorShape)
++                g_pSeatManager->m_pCursorShape->setShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRABBING);
++            return;
++        }
++    }
++
++    bool outputNeedsRedraw = false;
++    bool cursorChanged     = false;
++
+     for (const auto& widget : widgets) {
+         const bool CONTAINSPOINT = widget->containsPoint(SCALEDPOS);
+         const bool HOVERED       = widget->isHovered();
+diff --git a/src/core/hyprlock.hpp b/src/core/hyprlock.hpp
+index 8a8687c..4b881c2 100644
+--- a/src/core/hyprlock.hpp
++++ b/src/core/hyprlock.hpp
+@@ -43,6 +43,7 @@ class CHyprlock {
+     void                       processTimers();
+ 
+     void                       enqueueForceUpdateTimers();
++    void                       notifyPreviewUpdate();
+ 
+     void                       onLockLocked();
+     void                       onLockFinished();
+diff --git a/src/renderer/Renderer.cpp b/src/renderer/Renderer.cpp
+index 44da8b7..6e887b4 100644
+--- a/src/renderer/Renderer.cpp
++++ b/src/renderer/Renderer.cpp
+@@ -17,6 +17,7 @@
+ #include "widgets/Label.hpp"
+ #include "widgets/Image.hpp"
+ #include "widgets/Shape.hpp"
++#include "widgets/FacePreview.hpp"
+ 
+ inline const float fullVerts[] = {
+     1, 0, // top right
+@@ -413,6 +414,8 @@ std::vector<ASP<IWidget>>& CRenderer::getOrCreateWidgetsFor(const CSessionLockSu
+                 createWidget<CShape>(widgets[surf.m_outputID]);
+             } else if (c.type == "image") {
+                 createWidget<CImage>(widgets[surf.m_outputID]);
++            } else if (c.type == "face-preview") {
++                createWidget<CFacePreview>(widgets[surf.m_outputID]);
+             } else {
+                 Log::logger->log(Log::ERR, "Unknown widget type: {}", c.type);
+                 continue;
+diff --git a/src/renderer/widgets/FacePreview.cpp b/src/renderer/widgets/FacePreview.cpp
+new file mode 100644
+index 0000000..3685927
+--- /dev/null
++++ b/src/renderer/widgets/FacePreview.cpp
+@@ -0,0 +1,754 @@
++#include "FacePreview.hpp"
++#include "../Renderer.hpp"
++#include "../../core/hyprlock.hpp"
++#include "../../core/Output.hpp"
++#include "../../core/Seat.hpp"
++#include "../../helpers/Log.hpp"
++#include "../../helpers/Color.hpp"
++
++#include <GLES3/gl32.h>
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <hyprlang.hpp>
++#include <linux/input-event-codes.h>
++#include <mutex>
++#include <optional>
++#include <pwd.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <thread>
++#include <unistd.h>
++#include <vector>
++
++namespace {
++
++constexpr uint8_t  PREVIEW_MAGIC[4]   = {'P', 'B', 'P', 'F'};
++constexpr size_t   HEADER_BYTES       = 32;
++constexpr uint16_t MAX_FACES          = 256;
++constexpr uint32_t MAX_DIM            = 4096;
++constexpr int      BOX_THICKNESS      = 3;
++
++struct SPreviewFace {
++    int32_t top    = 0;
++    int32_t right  = 0;
++    int32_t bottom = 0;
++    int32_t left   = 0;
++};
++
++struct SPreviewSnapshot {
++    uint64_t             generation = 0;
++    bool                 active     = false;
++    uint32_t             width      = 0;
++    uint32_t             height     = 0;
++    uint8_t              status     = 0;
++    std::vector<uint8_t> rgba;
++};
++
++struct SRgb {
++    uint8_t r, g, b;
++};
++
++SRgb statusRgb(uint8_t status) {
++    switch (status) {
++        case 1: return {0x22, 0xDD, 0x77}; // Good (green)
++        case 2: return {0xFF, 0xB0, 0x20}; // Warn (amber)
++        case 3: return {0xFF, 0x44, 0x55}; // Bad (red)
++        default: return {0x33, 0xCC, 0xFF}; // Scanning (cyan)
++    }
++}
++
++uint32_t statusColorHex(uint8_t status) {
++    const auto C = statusRgb(status);
++    return (0xFFu << 24) | (static_cast<uint32_t>(C.r) << 16) | (static_cast<uint32_t>(C.g) << 8) | static_cast<uint32_t>(C.b);
++}
++
++uint16_t readLe16(const uint8_t* p) {
++    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
++}
++
++uint32_t readLe32(const uint8_t* p) {
++    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
++}
++
++int32_t readLeI32(const uint8_t* p) {
++    uint32_t u = readLe32(p);
++    int32_t  s = 0;
++    std::memcpy(&s, &u, sizeof(s));
++    return s;
++}
++
++bool readExact(int fd, uint8_t* buf, size_t len) {
++    size_t done = 0;
++    while (done < len) {
++        ssize_t n = ::read(fd, buf + done, len - done);
++        if (n < 0) {
++            if (errno == EINTR)
++                continue;
++            return false;
++        }
++        if (n == 0)
++            return false;
++        done += static_cast<size_t>(n);
++    }
++    return true;
++}
++
++bool writeAll(int fd, const char* buf, size_t len) {
++    size_t done = 0;
++    while (done < len) {
++        ssize_t n = ::write(fd, buf + done, len - done);
++        if (n < 0) {
++            if (errno == EINTR)
++                continue;
++            return false;
++        }
++        if (n == 0)
++            return false;
++        done += static_cast<size_t>(n);
++    }
++    return true;
++}
++
++bool readLine(int fd, std::string& out, size_t maxBytes) {
++    out.clear();
++    char c = 0;
++    while (out.size() < maxBytes) {
++        ssize_t n = ::read(fd, &c, 1);
++        if (n < 0) {
++            if (errno == EINTR)
++                continue;
++            return false;
++        }
++        if (n == 0)
++            return false;
++        if (c == '\n')
++            return true;
++        out.push_back(c);
++    }
++    return false;
++}
++
++std::string jsonEscape(const std::string& input) {
++    std::string out;
++    out.reserve(input.size());
++    for (char c : input) {
++        if (c == '"' || c == '\\')
++            out.push_back('\\');
++        out.push_back(c);
++    }
++    return out;
++}
++
++uint8_t blendByte(uint8_t base, uint8_t over, float alpha) {
++    return static_cast<uint8_t>(std::clamp(std::lround(base * (1.0f - alpha) + over * alpha), 0l, 255l));
++}
++
++void fillRectBlendRgba(std::vector<uint8_t>& rgba, uint32_t w, uint32_t h, uint32_t x0, uint32_t y0, uint32_t rw, uint32_t rh, SRgb col, float alpha) {
++    const uint32_t x1 = std::min(w, x0 + rw);
++    const uint32_t y1 = std::min(h, y0 + rh);
++    for (uint32_t y = y0; y < y1; ++y) {
++        const size_t row = static_cast<size_t>(y) * w * 4;
++        for (uint32_t x = x0; x < x1; ++x) {
++            const size_t d = row + static_cast<size_t>(x) * 4;
++            rgba[d]        = blendByte(rgba[d], col.r, alpha);
++            rgba[d + 1]    = blendByte(rgba[d + 1], col.g, alpha);
++            rgba[d + 2]    = blendByte(rgba[d + 2], col.b, alpha);
++        }
++    }
++}
++
++void drawRectOutlineRgba(std::vector<uint8_t>& rgba, uint32_t w, uint32_t h, uint32_t x0, uint32_t y0, uint32_t rw, uint32_t rh, uint32_t thickness, SRgb col) {
++    const uint32_t t = std::min({thickness, rw, rh});
++    fillRectBlendRgba(rgba, w, h, x0, y0, rw, t, col, 1.0f);
++    fillRectBlendRgba(rgba, w, h, x0, y0 + rh - t, rw, t, col, 1.0f);
++    fillRectBlendRgba(rgba, w, h, x0, y0, t, rh, col, 1.0f);
++    fillRectBlendRgba(rgba, w, h, x0 + rw - t, y0, t, rh, col, 1.0f);
++}
++
++std::array<uint8_t, 7> glyph5x7(char ch) {
++    switch (ch) {
++        case '0': return {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E};
++        case '1': return {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E};
++        case '2': return {0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F};
++        case '3': return {0x0E, 0x11, 0x01, 0x06, 0x01, 0x11, 0x0E};
++        case '4': return {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02};
++        case '5': return {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E};
++        case '6': return {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E};
++        case '7': return {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08};
++        case '8': return {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E};
++        case '9': return {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C};
++        case '/': return {0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10};
++        case '.': return {0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C};
++        case 's': return {0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E};
++        default: return {};
++    }
++}
++
++uint32_t textWidth(const std::string& text, uint32_t scale) {
++    return text.empty() ? 0 : static_cast<uint32_t>(text.size()) * (6 * scale) - scale;
++}
++
++void drawTextRgba(std::vector<uint8_t>& rgba, uint32_t w, uint32_t h, uint32_t x0, uint32_t y0, const std::string& text, uint32_t scale, SRgb col) {
++    uint32_t cursorX = x0;
++    for (char ch : text) {
++        const auto rows = glyph5x7(ch);
++        for (uint32_t ry = 0; ry < 7; ++ry) {
++            for (uint32_t rx = 0; rx < 5; ++rx) {
++                if ((rows[ry] & (1u << (4 - rx))) != 0)
++                    fillRectBlendRgba(rgba, w, h, cursorX + rx * scale, y0 + ry * scale, scale, scale, col, 0.95f);
++            }
++        }
++        cursorX += 6 * scale;
++    }
++}
++
++void composeMirroredRgba(const std::vector<uint8_t>& rgb, uint32_t w, uint32_t h, uint8_t status, uint16_t progressNum, uint16_t progressDen, uint16_t progressMin,
++                         uint16_t remainingMs, uint16_t totalMs, const std::vector<SPreviewFace>& faces, std::vector<uint8_t>& rgba) {
++    rgba.resize(static_cast<size_t>(w) * h * 4);
++    for (uint32_t y = 0; y < h; ++y) {
++        const size_t srcRow = static_cast<size_t>(y) * w * 3;
++        const size_t dstRow = static_cast<size_t>(y) * w * 4;
++        for (uint32_t x = 0; x < w; ++x) {
++            const uint32_t sx = w - 1 - x;
++            const size_t   s  = srcRow + static_cast<size_t>(sx) * 3;
++            const size_t   d  = dstRow + static_cast<size_t>(x) * 4;
++            rgba[d]           = rgb[s];
++            rgba[d + 1]       = rgb[s + 1];
++            rgba[d + 2]       = rgb[s + 2];
++            rgba[d + 3]       = 255;
++        }
++    }
++
++    const SRgb    accent = statusRgb(status);
++    const int32_t wi     = static_cast<int32_t>(w);
++    const int32_t hi     = static_cast<int32_t>(h);
++    for (const auto& face : faces) {
++        int32_t x0 = std::clamp(wi - face.right, 0, wi - 1);
++        int32_t x1 = std::clamp(wi - face.left, 0, wi - 1);
++        int32_t y0 = std::clamp(face.top, 0, hi - 1);
++        int32_t y1 = std::clamp(face.bottom, 0, hi - 1);
++        if (x1 > x0 && y1 > y0)
++            drawRectOutlineRgba(rgba, w, h, static_cast<uint32_t>(x0), static_cast<uint32_t>(y0), static_cast<uint32_t>(x1 - x0 + 1), static_cast<uint32_t>(y1 - y0 + 1),
++                                static_cast<uint32_t>(BOX_THICKNESS), accent);
++    }
++
++    // Subtle top-center drag handle pill.
++    const uint32_t pillW = std::min<uint32_t>(40, w / 4);
++    const uint32_t pillH = 4;
++    const uint32_t pillY = 10;
++    if (w > pillW + 16 && h > pillY + pillH + 16)
++        fillRectBlendRgba(rgba, w, h, (w - pillW) / 2, pillY, pillW, pillH, {255, 255, 255}, 0.7f);
++
++    // Bottom HUD: optional 10-segment sample bar (with minimum divider) and time-remaining bar + text.
++    const bool showSamples = progressDen > 0;
++    const bool showTimer   = totalMs > 0;
++    if ((!showSamples && !showTimer) || w < 96 || h < 56)
++        return;
++
++    const uint32_t padX      = 14;
++    const uint32_t barW      = w - padX * 2;
++    const uint32_t timerH    = showTimer ? 4 : 0;
++    const uint32_t sampleH   = showSamples ? 8 : 0;
++    const uint32_t gapBars   = (showSamples && showTimer) ? 6 : 0;
++    const uint32_t textScale = w >= 400 ? 2 : 1;
++    const uint32_t textH     = 7 * textScale;
++    const uint32_t hudH      = 8 + textH + 6 + sampleH + gapBars + timerH + 10;
++    const uint32_t hudY0     = h > hudH ? h - hudH : 0;
++
++    fillRectBlendRgba(rgba, w, h, 0, hudY0, w, h - hudY0, {0, 0, 0}, 0.52f);
++
++    const uint32_t textY = hudY0 + 6;
++    if (showSamples) {
++        const std::string label      = std::to_string(progressNum) + "/" + std::to_string(progressDen);
++        const SRgb        labelColor = progressNum >= progressMin ? SRgb{0x44, 0xEE, 0x88} : SRgb{0xFF, 0xC8, 0x44};
++        drawTextRgba(rgba, w, h, padX, textY, label, textScale, labelColor);
++    }
++
++    if (showTimer) {
++        const uint32_t    tenths     = (static_cast<uint32_t>(remainingMs) + 50) / 100;
++        const std::string timerLabel = std::to_string(tenths / 10) + "." + std::to_string(tenths % 10) + "s";
++        const uint32_t    tw         = textWidth(timerLabel, textScale);
++        const uint32_t    tx         = w > padX + tw ? w - padX - tw : padX;
++        drawTextRgba(rgba, w, h, tx, textY, timerLabel, textScale, {0xEE, 0xF6, 0xFF});
++    }
++
++    uint32_t curY = textY + textH + 6;
++    if (showSamples) {
++        const SRgb     fillCol = statusRgb(progressNum >= progressMin ? 1 : 2);
++        const uint32_t segGap  = progressDen <= 20 ? 2 : 0;
++        for (uint32_t i = 0; i < progressDen; ++i) {
++            const uint32_t sx0 = padX + (barW * i) / progressDen;
++            const uint32_t sx1 = padX + (barW * (i + 1)) / progressDen;
++            const uint32_t sw  = (sx1 > sx0 + segGap) ? (sx1 - sx0 - segGap) : 1;
++            if (i < progressNum)
++                fillRectBlendRgba(rgba, w, h, sx0, curY, sw, sampleH, fillCol, 0.95f);
++            else
++                fillRectBlendRgba(rgba, w, h, sx0, curY, sw, sampleH, {255, 255, 255}, 0.18f);
++        }
++        if (progressMin > 0 && progressMin < progressDen) {
++            const uint32_t divX = padX + (barW * progressMin) / progressDen;
++            const uint32_t dx   = divX > 0 ? divX - 1 : 0;
++            const uint32_t dy   = curY > 3 ? curY - 3 : 0;
++            fillRectBlendRgba(rgba, w, h, dx, dy, 2, sampleH + 6, {255, 255, 255}, 0.95f);
++        }
++        curY += sampleH + gapBars;
++    }
++
++    if (showTimer) {
++        const uint32_t rem    = std::min(remainingMs, totalMs);
++        const uint32_t filled = static_cast<uint32_t>((static_cast<uint64_t>(barW) * rem) / totalMs);
++        fillRectBlendRgba(rgba, w, h, padX, curY, barW, timerH, {255, 255, 255}, 0.18f);
++        if (filled > 0)
++            fillRectBlendRgba(rgba, w, h, padX, curY, filled, timerH, {0x66, 0xD9, 0xFF}, 0.92f);
++    }
++}
++
++std::optional<std::filesystem::path> positionFilePath() {
++    if (const char* state = std::getenv("XDG_STATE_HOME"); state && state[0] != '\0')
++        return std::filesystem::path(state) / "pam-biometrics" / "preview-position";
++    if (const char* home = std::getenv("HOME"); home && home[0] != '\0')
++        return std::filesystem::path(home) / ".local" / "state" / "pam-biometrics" / "preview-position";
++    return std::nullopt;
++}
++
++std::optional<Vector2D> loadSavedLogicalPosition() {
++    const auto path = positionFilePath();
++    if (!path)
++        return std::nullopt;
++    std::ifstream in(*path);
++    int           x = 0, y = 0;
++    if (!(in >> x >> y))
++        return std::nullopt;
++    return Vector2D{static_cast<double>(x), static_cast<double>(y)};
++}
++
++void saveLogicalPosition(const Vector2D& logicalPos) {
++    const auto path = positionFilePath();
++    if (!path)
++        return;
++    std::error_code ec;
++    std::filesystem::create_directories(path->parent_path(), ec);
++    if (ec)
++        return;
++    const auto    tmp = path->string() + ".tmp-" + std::to_string(getpid());
++    std::ofstream out(tmp, std::ios::trunc);
++    if (!out)
++        return;
++    out << static_cast<int>(std::lround(logicalPos.x)) << ' ' << static_cast<int>(std::lround(logicalPos.y)) << '\n';
++    out.close();
++    if (!out) {
++        std::filesystem::remove(tmp, ec);
++        return;
++    }
++    std::filesystem::rename(tmp, *path, ec);
++    if (ec)
++        std::filesystem::remove(tmp, ec);
++}
++
++class CFacePreviewStream {
++  public:
++    ~CFacePreviewStream() {
++        stop();
++    }
++
++    void ensureStarted(const std::string& socketPath) {
++        std::lock_guard<std::mutex> lg(m_lifecycleMutex);
++        if (m_started)
++            return;
++        m_socketPath = socketPath;
++        m_stop.store(false, std::memory_order_release);
++        m_started = true;
++        m_thread  = std::thread([this]() { run(); });
++    }
++
++    void stop() {
++        std::lock_guard<std::mutex> lg(m_lifecycleMutex);
++        if (!m_started)
++            return;
++        m_stop.store(true, std::memory_order_release);
++        {
++            std::lock_guard<std::mutex> fdLock(m_fdMutex);
++            if (m_fd >= 0)
++                ::shutdown(m_fd, SHUT_RDWR);
++        }
++        if (m_thread.joinable())
++            m_thread.join();
++        m_started = false;
++    }
++
++    bool copyIfChanged(uint64_t& lastGen, SPreviewSnapshot& out) {
++        std::lock_guard<std::mutex> lg(m_snapMutex);
++        if (m_snapshot.generation == lastGen) {
++            out.active = m_snapshot.active;
++            out.status = m_snapshot.status;
++            return false;
++        }
++        lastGen    = m_snapshot.generation;
++        out.active = m_snapshot.active;
++        out.width  = m_snapshot.width;
++        out.height = m_snapshot.height;
++        out.status = m_snapshot.status;
++        if (m_snapshot.active)
++            out.rgba = m_snapshot.rgba;
++        else
++            out.rgba.clear();
++        return true;
++    }
++
++  private:
++    void setIdle() {
++        bool changed = false;
++        {
++            std::lock_guard<std::mutex> lg(m_snapMutex);
++            if (m_snapshot.active) {
++                m_snapshot.active = false;
++                m_snapshot.rgba.clear();
++                m_snapshot.generation++;
++                changed = true;
++            }
++        }
++        if (changed && g_pHyprlock)
++            g_pHyprlock->notifyPreviewUpdate();
++    }
++
++    void sleepInterruptible(int totalMs) {
++        for (int elapsed = 0; elapsed < totalMs && !m_stop.load(std::memory_order_acquire); elapsed += 50)
++            std::this_thread::sleep_for(std::chrono::milliseconds(50));
++    }
++
++    int connectSocket() {
++        int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++        if (fd < 0)
++            return -1;
++        sockaddr_un addr{};
++        addr.sun_family = AF_UNIX;
++        if (m_socketPath.size() >= sizeof(addr.sun_path)) {
++            ::close(fd);
++            return -1;
++        }
++        std::memcpy(addr.sun_path, m_socketPath.c_str(), m_socketPath.size() + 1);
++        if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
++            ::close(fd);
++            return -1;
++        }
++        return fd;
++    }
++
++    void closeCurrentFd(int fd) {
++        std::lock_guard<std::mutex> fdLock(m_fdMutex);
++        if (m_fd == fd)
++            m_fd = -1;
++        ::close(fd);
++    }
++
++    void run() {
++        passwd* pw = getpwuid(getuid());
++        if (!pw || !pw->pw_name) {
++            Log::logger->log(Log::ERR, "[face-preview] cannot resolve current user name");
++            return;
++        }
++        const std::string request = "{\"op\":\"preview\",\"user\":\"" + jsonEscape(pw->pw_name) + "\"}\n";
++
++        std::vector<uint8_t>      rgb;
++        std::vector<uint8_t>      rgba;
++        std::vector<SPreviewFace> faces;
++
++        while (!m_stop.load(std::memory_order_acquire)) {
++            int fd = connectSocket();
++            if (fd < 0) {
++                sleepInterruptible(1000);
++                continue;
++            }
++            {
++                std::lock_guard<std::mutex> fdLock(m_fdMutex);
++                if (m_stop.load(std::memory_order_acquire)) {
++                    ::close(fd);
++                    break;
++                }
++                m_fd = fd;
++            }
++
++            std::string reply;
++            if (!writeAll(fd, request.data(), request.size()) || !readLine(fd, reply, 4096) || reply.find("\"error\"") != std::string::npos) {
++                closeCurrentFd(fd);
++                sleepInterruptible(1500);
++                continue;
++            }
++
++            uint8_t header[HEADER_BYTES];
++            while (!m_stop.load(std::memory_order_acquire) && readExact(fd, header, HEADER_BYTES)) {
++                if (std::memcmp(header, PREVIEW_MAGIC, 4) != 0)
++                    break;
++                const uint8_t kind = header[4];
++                if (kind == 0) {
++                    setIdle();
++                    continue;
++                }
++                if (kind != 1)
++                    break;
++                const uint8_t  status      = header[5];
++                const uint16_t faceCount   = readLe16(header + 6);
++                const uint32_t width       = readLe32(header + 8);
++                const uint32_t height      = readLe32(header + 12);
++                const uint16_t progressNum = readLe16(header + 20);
++                const uint16_t progressDen = readLe16(header + 22);
++                const uint16_t progressMin = readLe16(header + 24);
++                const uint16_t remainingMs = readLe16(header + 26);
++                const uint16_t totalMs     = readLe16(header + 28);
++                if (faceCount > MAX_FACES || width == 0 || height == 0 || width > MAX_DIM || height > MAX_DIM)
++                    break;
++
++                faces.resize(faceCount);
++                bool ok = true;
++                for (uint16_t i = 0; i < faceCount; ++i) {
++                    uint8_t boxBuf[16];
++                    if (!readExact(fd, boxBuf, 16)) {
++                        ok = false;
++                        break;
++                    }
++                    faces[i] = SPreviewFace{
++                        .top    = readLeI32(boxBuf),
++                        .right  = readLeI32(boxBuf + 4),
++                        .bottom = readLeI32(boxBuf + 8),
++                        .left   = readLeI32(boxBuf + 12),
++                    };
++                }
++                if (!ok)
++                    break;
++
++                const size_t rgbBytes = static_cast<size_t>(width) * height * 3;
++                rgb.resize(rgbBytes);
++                if (!readExact(fd, rgb.data(), rgbBytes))
++                    break;
++
++                composeMirroredRgba(rgb, width, height, status, progressNum, progressDen, progressMin, remainingMs, totalMs, faces, rgba);
++                {
++                    std::lock_guard<std::mutex> lg(m_snapMutex);
++                    m_snapshot.active = true;
++                    m_snapshot.width  = width;
++                    m_snapshot.height = height;
++                    m_snapshot.status = status;
++                    m_snapshot.rgba.swap(rgba);
++                    m_snapshot.generation++;
++                }
++                if (g_pHyprlock)
++                    g_pHyprlock->notifyPreviewUpdate();
++            }
++
++            closeCurrentFd(fd);
++            setIdle();
++            if (!m_stop.load(std::memory_order_acquire))
++                sleepInterruptible(1000);
++        }
++    }
++
++    std::mutex       m_lifecycleMutex;
++    bool             m_started = false;
++    std::string      m_socketPath;
++    std::atomic_bool m_stop{false};
++    std::thread      m_thread;
++
++    std::mutex       m_fdMutex;
++    int              m_fd = -1;
++
++    std::mutex       m_snapMutex;
++    SPreviewSnapshot m_snapshot;
++};
++
++CFacePreviewStream& globalPreviewStream() {
++    static CFacePreviewStream stream;
++    return stream;
++}
++
++} // namespace
++
++CFacePreview::~CFacePreview() {
++    reset();
++}
++
++void CFacePreview::shutdownStream() {
++    globalPreviewStream().stop();
++}
++
++void CFacePreview::reset() {
++    m_visible     = false;
++    m_dragging    = false;
++    m_uploadedGen = 0;
++    m_texW        = 0;
++    m_texH        = 0;
++    if (!g_pHyprlock || !g_pHyprlock->isTerminating())
++        m_tex.destroyTexture();
++}
++
++void CFacePreview::clampPosition() {
++    const double maxX = std::max(0.0, m_viewport.x - m_totalSize.x);
++    const double maxY = std::max(0.0, m_viewport.y - m_totalSize.y);
++    m_wlPos.x         = std::clamp(m_wlPos.x, 0.0, maxX);
++    m_wlPos.y         = std::clamp(m_wlPos.y, 0.0, maxY);
++}
++
++void CFacePreview::savePosition() const {
++    const double invScale = m_scale > 0.0 ? (1.0 / m_scale) : 1.0;
++    saveLogicalPosition(m_wlPos * invScale);
++}
++
++void CFacePreview::configure(const std::unordered_map<std::string, std::any>& props, const SP<COutput>& pOutput) {
++    reset();
++
++    m_viewport = pOutput->getViewport();
++    m_scale    = pOutput->m_sessionLockSurface ? pOutput->m_sessionLockSurface->fractionalScale : static_cast<double>(std::max(1, pOutput->scale));
++    if (m_scale <= 0.0)
++        m_scale = 1.0;
++
++    Vector2D    configSize{640.0, 360.0};
++    Vector2D    configPos{0.0, -48.0};
++    std::string halign = "center";
++    std::string valign = "top";
++
++    try {
++        m_socketPath = std::any_cast<Hyprlang::STRING>(props.at("socket"));
++        configSize   = CLayoutValueData::fromAnyPv(props.at("size"))->getAbsolute(m_viewport);
++        m_rounding   = std::any_cast<Hyprlang::INT>(props.at("rounding"));
++        m_borderSize = std::max<int>(0, std::any_cast<Hyprlang::INT>(props.at("border_size")));
++        configPos    = CLayoutValueData::fromAnyPv(props.at("position"))->getAbsolute(m_viewport);
++        halign       = std::any_cast<Hyprlang::STRING>(props.at("halign"));
++        valign       = std::any_cast<Hyprlang::STRING>(props.at("valign"));
++    } catch (const std::bad_any_cast& e) {
++        RASSERT(false, "Failed to construct CFacePreview: {}", e.what());
++    } catch (const std::out_of_range& e) {
++        RASSERT(false, "Missing property for CFacePreview: {}", e.what());
++    }
++
++    if (m_socketPath.empty())
++        m_socketPath = "/run/pam-biometrics/socket";
++
++    // Clamp preview size cleanly inside the monitor while preserving aspect ratio.
++    const double maxW = std::max(160.0, m_viewport.x - 64.0);
++    const double maxH = std::max(90.0, m_viewport.y - 64.0);
++    double       w    = std::max(160.0, configSize.x);
++    double       h    = std::max(90.0, configSize.y);
++    if (w > maxW || h > maxH) {
++        const double factor = std::min(maxW / w, maxH / h);
++        w *= factor;
++        h *= factor;
++    }
++    m_totalSize = {std::round(w), std::round(h)};
++
++    if (const auto saved = loadSavedLogicalPosition()) {
++        m_wlPos = *saved * m_scale;
++    } else {
++        const Vector2D glPos = posFromHVAlign(m_viewport, m_totalSize, configPos, halign, valign);
++        m_wlPos              = {glPos.x, m_viewport.y - glPos.y - m_totalSize.y};
++    }
++    clampPosition();
++
++    globalPreviewStream().ensureStarted(m_socketPath);
++}
++
++bool CFacePreview::draw(const SRenderData& data) {
++    SPreviewSnapshot snap;
++    const bool       updated = globalPreviewStream().copyIfChanged(m_uploadedGen, snap);
++
++    if (!snap.active) {
++        if (m_dragging)
++            savePosition();
++        m_visible  = false;
++        m_dragging = false;
++        return false;
++    }
++
++    if (updated && !snap.rgba.empty() && snap.width > 0 && snap.height > 0) {
++        if (!m_tex.m_bAllocated) {
++            m_tex.allocate();
++            glBindTexture(GL_TEXTURE_2D, m_tex.m_iTexID);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++        } else {
++            glBindTexture(GL_TEXTURE_2D, m_tex.m_iTexID);
++        }
++        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++        if (m_texW != snap.width || m_texH != snap.height) {
++            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(snap.width), static_cast<GLsizei>(snap.height), 0, GL_RGBA, GL_UNSIGNED_BYTE, snap.rgba.data());
++            m_texW        = snap.width;
++            m_texH        = snap.height;
++            m_tex.m_vSize = {static_cast<double>(snap.width), static_cast<double>(snap.height)};
++        } else {
++            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(snap.width), static_cast<GLsizei>(snap.height), GL_RGBA, GL_UNSIGNED_BYTE, snap.rgba.data());
++        }
++        glBindTexture(GL_TEXTURE_2D, 0);
++    }
++
++    if (!m_tex.m_bAllocated)
++        return false;
++
++    m_visible = true;
++    clampPosition();
++
++    const Vector2D glPos{m_wlPos.x, m_viewport.y - m_wlPos.y - m_totalSize.y};
++    CBox           borderBox{glPos, m_totalSize};
++    borderBox.round();
++
++    const double border = static_cast<double>(m_borderSize);
++    CBox         texBox{
++        Vector2D{borderBox.x + border, borderBox.y + border},
++        Vector2D{std::max(1.0, borderBox.w - 2.0 * border), std::max(1.0, borderBox.h - 2.0 * border)},
++    };
++    texBox.round();
++
++    const int innerRound  = roundingForBox(texBox, m_rounding);
++    const int borderRound = roundingForBorderBox(borderBox, m_rounding, m_borderSize);
++
++    g_pRenderer->renderTexture(texBox, m_tex, data.opacity, innerRound, HYPRUTILS_TRANSFORM_FLIPPED_180);
++
++    if (m_borderSize > 0) {
++        CGradientValueData borderGrad(CHyprColor(statusColorHex(snap.status)));
++        g_pRenderer->renderBorder(borderBox, borderGrad, m_borderSize, borderRound, data.opacity);
++    }
++
++    return data.opacity < 1.0;
++}
++
++CBox CFacePreview::getBoundingBoxWl() const {
++    if (!m_visible)
++        return CBox{};
++    return CBox{m_wlPos, m_totalSize};
++}
++
++void CFacePreview::onClick(uint32_t button, bool down, const Vector2D& pos) {
++    if (button != BTN_LEFT)
++        return;
++    if (down) {
++        if (!m_visible)
++            return;
++        m_dragging   = true;
++        m_dragOffset = pos - m_wlPos;
++    } else if (m_dragging) {
++        m_dragging = false;
++        savePosition();
++    }
++}
++
++bool CFacePreview::onDrag(const Vector2D& scaledPos) {
++    if (!m_dragging)
++        return false;
++    m_wlPos = scaledPos - m_dragOffset;
++    clampPosition();
++    return true;
++}
++
++void CFacePreview::onHover(const Vector2D& pos) {
++    if (!m_visible || !g_pSeatManager || !g_pSeatManager->m_pCursorShape)
++        return;
++    g_pSeatManager->m_pCursorShape->setShape(m_dragging ? WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRABBING : WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRAB);
++}
+diff --git a/src/renderer/widgets/FacePreview.hpp b/src/renderer/widgets/FacePreview.hpp
+new file mode 100644
+index 0000000..0aecbe4
+--- /dev/null
++++ b/src/renderer/widgets/FacePreview.hpp
+@@ -0,0 +1,54 @@
++#pragma once
++
++#include "IWidget.hpp"
++#include "../../defines.hpp"
++#include "../../helpers/Math.hpp"
++#include "../../config/ConfigDataValues.hpp"
++#include <cstdint>
++#include <string>
++#include <unordered_map>
++#include <any>
++
++class COutput;
++
++class CFacePreview : public IWidget {
++  public:
++    CFacePreview() = default;
++    ~CFacePreview() override;
++
++    void         registerSelf(const ASP<CFacePreview>&) {}
++
++    void         configure(const std::unordered_map<std::string, std::any>& props, const SP<COutput>& pOutput) override;
++    bool         draw(const SRenderData& data) override;
++    void         onAssetUpdate(ResourceID id, ASP<CTexture> newAsset) override {}
++
++    CBox         getBoundingBoxWl() const override;
++    void         onClick(uint32_t button, bool down, const Vector2D& pos) override;
++    void         onHover(const Vector2D& pos) override;
++    bool         isDragging() const override { return m_dragging; }
++    bool         onDrag(const Vector2D& scaledPos) override;
++
++    static void  shutdownStream();
++
++  private:
++    void         reset();
++    void         clampPosition();
++    void         savePosition() const;
++
++    std::string       m_socketPath;
++    Vector2D          m_viewport;
++    Vector2D          m_totalSize;
++    Vector2D          m_wlPos;
++    Vector2D          m_dragOffset;
++    double            m_scale      = 1.0;
++    int               m_rounding   = 14;
++    int               m_borderSize = 4;
++
++    bool              m_visible  = false;
++    bool              m_dragging = false;
++
++    CTexture          m_tex;
++    uint32_t          m_texW       = 0;
++    uint32_t          m_texH       = 0;
++    uint64_t          m_uploadedGen = 0;
++};
+diff --git a/src/renderer/widgets/IWidget.hpp b/src/renderer/widgets/IWidget.hpp
+index 15df364..8af999a 100644
+--- a/src/renderer/widgets/IWidget.hpp
++++ b/src/renderer/widgets/IWidget.hpp
+@@ -36,6 +36,12 @@ class IWidget {
+     };
+     virtual void onClick(uint32_t button, bool down, const Vector2D& pos) {}
+     virtual void onHover(const Vector2D& pos) {}
++    virtual bool isDragging() const {
++        return false;
++    }
++    virtual bool onDrag(const Vector2D& scaledPos) {
++        return false;
++    }
+     bool         containsPoint(const Vector2D& pos) const;
+ 
+     struct SFormatResult {

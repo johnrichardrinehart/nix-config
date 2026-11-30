@@ -257,6 +257,18 @@ in
               halign = center
               valign = center
           }
+
+          face-preview {
+              monitor =
+              socket = /run/pam-biometrics/socket
+              size = 640, 360
+              rounding = 14
+              border_size = 4
+              position = 0, -48
+              halign = center
+              valign = top
+              zindex = 100
+          }
         '';
       ".codex/skills/usage-status".source = ./skills/usage-status;
       ".config/hypr/hyprpaper.conf".source =

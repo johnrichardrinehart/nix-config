@@ -781,6 +781,7 @@ in
       camera = {
         inherit (cfg.face) device inputFormat;
       };
+      preview.enable = true;
       greeterUser = config.services.greetd.settings.default_session.user;
       # The default prompts name the Enter trigger and the reader. After the
       # password, graphical clients have no terminal for Enter, so their wait
@@ -835,6 +836,8 @@ in
             # A monitor that comes back while hyprlock exits after the
             # unlock crashed it (null session lock).
             ./hyprlock-no-lock-surface-after-unlock.patch
+            # Live draggable camera preview streamed from pam-biometricsd.
+            ./hyprlock-face-preview.patch
           ];
         });
       })
