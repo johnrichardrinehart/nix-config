@@ -103,6 +103,10 @@ in
         p.context-mode
         p.pi-optmem
       ]))
+      # Same floating llm-agents.nix pattern for Cursor Agent with OptMem.
+      (inputs.self.packages.aarch64-darwin.cursor-agent.withPlugins (p: [
+        p.pi-optmem
+      ]))
     ];
 
     home.file.".omp/agent/skills/nix-config-refresh".source =

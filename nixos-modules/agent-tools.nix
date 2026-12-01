@@ -106,6 +106,19 @@ in
       };
     };
 
+    cursorAgent = {
+      enable = lib.mkEnableOption "Cursor Agent CLI";
+
+      package = lib.mkOption {
+        type = lib.types.package;
+        default = pkgs.dev.johnrinehart.cursor-agent.withPlugins (plugins: [
+          plugins.pi-optmem
+        ]);
+        defaultText = lib.literalExpression "pkgs.dev.johnrinehart.cursor-agent.withPlugins (plugins: [ plugins.pi-optmem ])";
+        description = "Cursor Agent package installed system-wide.";
+      };
+    };
+
     psi = {
       enable = lib.mkEnableOption "Psi coding agent";
 
@@ -172,6 +185,7 @@ in
       dev.johnrinehart.agentTools = {
         pi.enable = lib.mkDefault true;
         omp.enable = lib.mkDefault true;
+        cursorAgent.enable = lib.mkDefault true;
         psi.enable = lib.mkDefault true;
         primeAgent.enable = lib.mkDefault true;
         codexCli.enable = lib.mkDefault true;
@@ -190,6 +204,9 @@ in
     (lib.mkIf cfg.omp.enable {
       dev.johnrinehart.nix.allowedUnfreePackages = lib.mkAfter [ "context-mode" ];
       environment.systemPackages = [ cfg.omp.package ];
+    })
+    (lib.mkIf cfg.cursorAgent.enable {
+      environment.systemPackages = [ cfg.cursorAgent.package ];
     })
     (lib.mkIf cfg.psi.enable {
       environment.systemPackages = [ cfg.psi.package ];

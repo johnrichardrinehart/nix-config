@@ -21,6 +21,7 @@ let
   profile = (evaluate { enable = true; }).config;
   piOnly = (evaluate { pi.enable = true; }).config;
   ompOnly = (evaluate { omp.enable = true; }).config;
+  cursorAgentOnly = (evaluate { cursorAgent.enable = true; }).config;
   psiOnly = (evaluate { psi.enable = true; }).config;
   primeAgentOnly = (evaluate { primeAgent.enable = true; }).config;
   codexOnly = (evaluate { codexCli.enable = true; }).config;
@@ -55,6 +56,11 @@ let
   findOmpPackage =
     config:
     lib.findFirst (package: lib.getName package == "omp") null config.environment.systemPackages;
+  findCursorAgentPackage =
+    config:
+    lib.findFirst (
+      package: lib.getName package == "cursor-agent"
+    ) null config.environment.systemPackages;
   findPsiPackage =
     config:
     lib.findFirst (
@@ -69,6 +75,7 @@ in
 assert builtins.all (name: builtins.elem name (packageNames profile)) [
   "pi"
   "omp"
+  "cursor-agent"
   "psi-with-plugins"
   "prime-agent"
   "codex-cli-nix"
@@ -115,10 +122,23 @@ assert
   ];
 assert builtins.elem "context-mode" ompOnly.dev.johnrinehart.nix.allowedUnfreePackages;
 assert !(builtins.elem "pi" (packageNames ompOnly));
+assert !(builtins.elem "cursor-agent" (packageNames ompOnly));
 assert !(builtins.elem "psi-with-plugins" (packageNames ompOnly));
 assert !(builtins.elem "prime-agent" (packageNames ompOnly));
 assert !(builtins.elem "codex-cli-nix" (packageNames ompOnly));
 assert !(builtins.elem "claude-code-nix" (packageNames ompOnly));
+assert builtins.elem "cursor-agent" (packageNames cursorAgentOnly);
+assert builtins.elem "python3" (
+  map lib.getName (findCursorAgentPackage cursorAgentOnly).runtimeInputs
+);
+assert builtins.elem "pi-optmem" (map lib.getName (findCursorAgentPackage cursorAgentOnly).plugins);
+assert !(builtins.elem "pi" (packageNames cursorAgentOnly));
+assert !(builtins.elem "omp" (packageNames cursorAgentOnly));
+assert !(builtins.elem "psi-with-plugins" (packageNames cursorAgentOnly));
+assert !(builtins.elem "prime-agent" (packageNames cursorAgentOnly));
+assert !(builtins.elem "codex-cli-nix" (packageNames cursorAgentOnly));
+assert !(builtins.elem "claude-code-nix" (packageNames cursorAgentOnly));
+assert !(builtins.elem "agy" (packageNames cursorAgentOnly));
 assert builtins.elem "psi-with-plugins" (packageNames psiOnly);
 assert builtins.elem "psi-plugin-claude-pro-max" (map lib.getName (findPsiPackage psiOnly).plugins);
 assert !(builtins.elem "pi" (packageNames psiOnly));

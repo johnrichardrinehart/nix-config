@@ -49,6 +49,9 @@ inputs: {
         };
         codex-omx-layer.oh-my-codex = johnPkgs.oh-my-codex;
         confirm-ssh-activity-before-suspend.promptTimeoutSeconds = 15 * 60;
+        cursor-agent = {
+          inherit (johnPkgs) pi-optmem;
+        };
         display-layout = {
           inherit (inputs) display-layout;
           system = final.stdenv.hostPlatform.system;
