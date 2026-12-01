@@ -794,7 +794,7 @@ accepts ICMP and TCP 22 from peers and sends ICMP and SSH on TCP 22 to peers.
 declared under `mixosConfigurations.uz801-0` using `mixosModules.sops`,
 `mixosModules.mycelium` (`role = "peer"`, `lighthouseService.enable = true`,
 `lighthouseService.relay.enable = true`), and `mixosModules.cloudflare-ddns`
-via the `nixos-uz801` flake input. Its peer Nebula config lives at
+via `nixos-uz801` (fetched lazily at evaluation time with `builtins.getFlake`). Its peer Nebula config lives at
 `/etc/nebula/config.yml`, its headless strict lighthouse config
 (`tun.disabled = true`, no `peer` group, empty firewall rules) lives at
 `/etc/nebula/lighthouse.yml`, and its credentials (`nebula-ca`, `nebula-cert`,

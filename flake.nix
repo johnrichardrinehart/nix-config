@@ -67,10 +67,6 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
-    # MixOS builds mainline Linux 7.3.5 and Zig from nixos-unstable, so it
-    # keeps its own nixpkgs.
-    nixos-uz801.url = "git+ssh://git@git.sr.ht/~fuzzybear3965/nixos-uz801";
-
     psi = {
       url = "github:siraben/psi";
       flake = false;
@@ -128,6 +124,14 @@
 
       moduleInputs = inputs // {
         home-manager = inputs.home-manager-nixos;
+      };
+      # MixOS builds mainline Linux 7.3.5 and Zig from nixos-unstable, so it
+      # keeps its own nixpkgs. Fetched lazily at eval time rather than as a
+      # flake input so machines without the git.sr.ht SSH key can evaluate
+      # unrelated outputs and downstream flakes do not lock it.
+      nixosUz801 = builtins.getFlake "git+ssh://git@git.sr.ht/~fuzzybear3965/nixos-uz801?ref=refs/heads/main&rev=6b60397eb7d3aa83d9de42b5247a14f832433844";
+      mixosInputs = inputs // {
+        nixos-uz801 = nixosUz801;
       };
       overlays = import ./overlays moduleInputs;
       reusableNixosModules = {
@@ -284,7 +288,9 @@
                   };
                 };
                 functionalChecks = import ./nix/checks {
-                  inputs = moduleInputs;
+                  inputs = moduleInputs // {
+                    nixos-uz801 = nixosUz801;
+                  };
                   inherit pkgs;
                 };
               in
@@ -353,7 +359,7 @@
           mycelium = ./mixos-modules/mycelium.nix;
           sops = ./mixos-modules/sops.nix;
         };
-        mixosConfigurations = import ./mixos-configurations inputs;
+        mixosConfigurations = import ./mixos-configurations mixosInputs;
 
         darwinModules = {
           keyboard-remap = ./darwin-modules/keyboard-remap;
@@ -374,11 +380,11 @@
               system: apps:
               apps
               // (mkNetbootApps self).${system}
-              // lib.optionalAttrs (inputs.nixos-uz801.apps ? ${system}) {
+              // lib.optionalAttrs (system == "x86_64-linux" || system == "aarch64-linux") {
                 uz801-deploy =
                   let
                     pkgs = pkgsBySystem.${system};
-                    upstreamDeploy = inputs.nixos-uz801.apps.${system}.deploy.program;
+                    upstreamDeploy = nixosUz801.apps.${system}.deploy.program;
                     nodeManifests = lib.mapAttrs (_: sys: {
                       sops = sys.config.sops.deployManifest;
                       state = sys.config.sops.stateManifest;

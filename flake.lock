@@ -72,22 +72,6 @@
         "type": "github"
       }
     },
-    "flake-compat_2": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1767039857,
-        "narHash": "sha256-vNpUSpF5Nuw8xvDLj2KCwwksIbjua2LZCqhV1LNRDns=",
-        "owner": "NixOS",
-        "repo": "flake-compat",
-        "rev": "5edf11c44bc78a0d334f6334cdaf7d60d732daab",
-        "type": "github"
-      },
-      "original": {
-        "owner": "NixOS",
-        "repo": "flake-compat",
-        "type": "github"
-      }
-    },
     "flake-parts": {
       "inputs": {
         "nixpkgs-lib": [
@@ -356,29 +340,6 @@
         "type": "github"
       }
     },
-    "mixos": {
-      "inputs": {
-        "flake-compat": "flake-compat_2",
-        "nixpkgs": [
-          "nixos-uz801",
-          "nixpkgs"
-        ],
-        "pyproject-nix": "pyproject-nix"
-      },
-      "locked": {
-        "lastModified": 1794511613,
-        "narHash": "sha256-gz3+U1iX2SDTWF03SkiVYav8SgzTMxJPDL4Ar/Yb8CE=",
-        "ref": "refs/heads/main",
-        "rev": "e8a7f03266af6e66b501eeb702ec61760541c49c",
-        "revCount": 422,
-        "type": "git",
-        "url": "https://codeberg.org/jmbaur/mixos"
-      },
-      "original": {
-        "type": "git",
-        "url": "https://codeberg.org/jmbaur/mixos"
-      }
-    },
     "monstar": {
       "inputs": {
         "nixpkgs": "nixpkgs"
@@ -474,25 +435,6 @@
         "type": "github"
       }
     },
-    "nixos-uz801": {
-      "inputs": {
-        "mixos": "mixos",
-        "nixpkgs": "nixpkgs_2"
-      },
-      "locked": {
-        "lastModified": 1795978297,
-        "narHash": "sha256-CO7L7F8cXPpeEhc1e5vGvHqaKoPvpgMrRBuy05HPttw=",
-        "ref": "refs/heads/main",
-        "rev": "6b60397eb7d3aa83d9de42b5247a14f832433844",
-        "revCount": 42,
-        "type": "git",
-        "url": "ssh://git@git.sr.ht/~fuzzybear3965/nixos-uz801"
-      },
-      "original": {
-        "type": "git",
-        "url": "ssh://git@git.sr.ht/~fuzzybear3965/nixos-uz801"
-      }
-    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1793341285,
@@ -540,22 +482,6 @@
       }
     },
     "nixpkgs_2": {
-      "locked": {
-        "lastModified": 1795234589,
-        "narHash": "sha256-f/VVvxf5RsQgWVhUtefoca5ktVg0DA2bnkMOcmSnozo=",
-        "owner": "NixOS",
-        "repo": "nixpkgs",
-        "rev": "2786a2a72088ecf32aea5b3ec52099e6a7cff78f",
-        "type": "github"
-      },
-      "original": {
-        "owner": "NixOS",
-        "ref": "nixos-unstable",
-        "repo": "nixpkgs",
-        "type": "github"
-      }
-    },
-    "nixpkgs_3": {
       "locked": {
         "lastModified": 1795137884,
         "narHash": "sha256-iKXCN36qYfBni+3nH4vAd98/kshoIsPB2S9mYWhma30=",
@@ -651,28 +577,6 @@
         "type": "github"
       }
     },
-    "pyproject-nix": {
-      "inputs": {
-        "nixpkgs": [
-          "nixos-uz801",
-          "mixos",
-          "nixpkgs"
-        ]
-      },
-      "locked": {
-        "lastModified": 1793820880,
-        "narHash": "sha256-NUMabnvaL/0Ah9WM9pBMXEp+dQjMSYjezZ/fNjXouLQ=",
-        "owner": "pyproject-nix",
-        "repo": "pyproject.nix",
-        "rev": "d43f0e74444c1f266c640fc49ce6ce6fb69d33c3",
-        "type": "github"
-      },
-      "original": {
-        "owner": "pyproject-nix",
-        "repo": "pyproject.nix",
-        "type": "github"
-      }
-    },
     "repo-manager": {
       "inputs": {
         "flake-parts": "flake-parts_6",
@@ -764,8 +668,7 @@
         "nix-darwin": "nix-darwin",
         "nixos-generators": "nixos-generators",
         "nixos-hardware": "nixos-hardware",
-        "nixos-uz801": "nixos-uz801",
-        "nixpkgs": "nixpkgs_3",
+        "nixpkgs": "nixpkgs_2",
         "pam-biometrics": "pam-biometrics",
         "psi": "psi",
         "psi-plugins": "psi-plugins",
