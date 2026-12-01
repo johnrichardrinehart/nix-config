@@ -82,12 +82,12 @@
     };
 
     rmux = {
-      url = "git+ssh://forgejo@desktop.tail5ca7.ts.net/jrestivo/rmux?rev=69497e361989ef4f7760978d94c99abad1aa2610";
+      url = "git+ssh://forgejo@desktop.tail5ca7.ts.net/jrestivo/rmux?rev=27fef0e58b919831c6c85a5a2ee1e2ffae3cf24f";
       flake = false;
     };
 
     rmux-deck = {
-      url = "git+ssh://forgejo@desktop.tail5ca7.ts.net/fuzzybear3965/rmux-deck";
+      url = "git+ssh://forgejo@desktop.tail5ca7.ts.net/jrestivo/rmux-deck";
       flake = false;
     };
 

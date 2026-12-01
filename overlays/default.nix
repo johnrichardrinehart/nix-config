@@ -11,7 +11,6 @@ inputs: {
         "mbp-apple-silicon-qemu-vm.nix"
         "nixos-installer-boot.nix"
         "provision-mac.nix"
-        "rmux-deck.nix"
         "secretspec"
         "serial-provisioner.nix"
         "shotedit"
@@ -149,6 +148,10 @@ inputs: {
         repod = {
           inherit (inputs) repo-manager;
           system = final.stdenv.hostPlatform.system;
+        };
+        rmux-deck = {
+          rmuxDeckSrc = inputs.rmux-deck;
+          rmuxSrc = inputs.rmux;
         };
         sleep-deadman = {
           inherit (final.linuxPackages_latest) kernel kernelModuleMakeFlags;

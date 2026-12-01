@@ -698,16 +698,16 @@
     "rmux": {
       "flake": false,
       "locked": {
-        "lastModified": 1784374261,
-        "narHash": "sha256-axzW52qL9I4EKqOT5ctHdafIxeZcQIbeDTfIVscFerE=",
+        "lastModified": 1792091404,
+        "narHash": "sha256-5QdbSfsYoBDtSdCHiNqfK0vQ0IJ1TyLnL6poMt1z43A=",
         "ref": "refs/heads/main",
-        "rev": "69497e361989ef4f7760978d94c99abad1aa2610",
-        "revCount": 764,
+        "rev": "27fef0e58b919831c6c85a5a2ee1e2ffae3cf24f",
+        "revCount": 1359,
         "type": "git",
         "url": "ssh://forgejo@desktop.tail5ca7.ts.net/jrestivo/rmux"
       },
       "original": {
-        "rev": "69497e361989ef4f7760978d94c99abad1aa2610",
+        "rev": "27fef0e58b919831c6c85a5a2ee1e2ffae3cf24f",
         "type": "git",
         "url": "ssh://forgejo@desktop.tail5ca7.ts.net/jrestivo/rmux"
       }
@@ -715,17 +715,17 @@
     "rmux-deck": {
       "flake": false,
       "locked": {
-        "lastModified": 1786244389,
-        "narHash": "sha256-FrDACj29c/ezQDPf13K+2aE/IOVuOjH2AIOlkX+BVz4=",
+        "lastModified": 1796054301,
+        "narHash": "sha256-nI8WX4ehrjUO1d10b6puCcfIqXTVrvEtRpBqLc5oz8w=",
         "ref": "refs/heads/master",
-        "rev": "2d02cabf260305e2fb5495d46500835a49c8e958",
-        "revCount": 155,
+        "rev": "106c112da80e0537ec3a10a9e681049ccdcbd8ea",
+        "revCount": 295,
         "type": "git",
-        "url": "ssh://forgejo@desktop.tail5ca7.ts.net/fuzzybear3965/rmux-deck"
+        "url": "ssh://forgejo@desktop.tail5ca7.ts.net/jrestivo/rmux-deck"
       },
       "original": {
         "type": "git",
-        "url": "ssh://forgejo@desktop.tail5ca7.ts.net/fuzzybear3965/rmux-deck"
+        "url": "ssh://forgejo@desktop.tail5ca7.ts.net/jrestivo/rmux-deck"
       }
     },
     "rock5c-nixos": {

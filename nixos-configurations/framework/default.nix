@@ -75,6 +75,8 @@
 
   environment.systemPackages = [
     pkgs.intel-gpu-tools
+    pkgs.dev.johnrinehart.rmux-deck
+    pkgs.dev.johnrinehart.rmux-deck.rmux
   ];
 
   # iwlwifi with debugfs and the requested scan dwell honoured, built out of

@@ -11,6 +11,7 @@ let
   rmuxDeckPkg = pkgs.callPackage ../packages/rmux-deck.nix {
     rmuxSrc = inputs.rmux;
     rmuxDeckSrc = inputs.rmux-deck;
+    withSystemd = false;
   };
 in
 {
