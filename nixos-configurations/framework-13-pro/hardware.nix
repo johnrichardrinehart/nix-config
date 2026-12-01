@@ -20,6 +20,14 @@
       name = "stop-machine-hang-report";
       patch = ./kernel-patches/0001-stop_machine-report-and-re-kick-a-multi_cpu_stop-stuck-for-10-s.patch;
     }
+    # Fix for the hang above, posted upstream 2026-11-17, not yet merged:
+    # while hibernation brings the CPUs back, acpi_idle's CPU-online callback
+    # turned cpuidle back on early, so CPUs still coming up entered the
+    # I/O-port C2/C3 states and missed IPIs.
+    {
+      name = "cpuidle-do-not-reinstall-idle-handler-while-paused";
+      patch = ./kernel-patches/0002-cpuidle-do-not-reinstall-the-idle-handler-while-paused.patch;
+    }
   ];
 
   boot.kernelModules = [ "kvm-amd" ];

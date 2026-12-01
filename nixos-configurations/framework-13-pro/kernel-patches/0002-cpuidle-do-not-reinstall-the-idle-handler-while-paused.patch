@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Wondertan <hlibwondertan@gmail.com>
+Subject: [PATCH] cpuidle: Do not reinstall the idle handler while paused
+
+The PM core pauses cpuidle before taking secondary CPUs offline during
+system-wide transitions and resumes it after bringing them back online
+(pm_sleep_disable_secondary_cpus()/pm_sleep_enable_secondary_cpus()), so
+that CPUs do not enter cpuidle-managed idle states in that window.
+
+However, with acpi_idle, acpi_soft_cpu_online() calls
+acpi_processor_hotplug() for every CPU brought back online, and that
+function brackets its update with cpuidle_pause_and_lock() and
+cpuidle_resume_and_unlock(). The latter reinstalls the idle handler
+unconditionally, so cpuidle is effectively resumed as soon as the first
+secondary CPU is back online. The remaining CPUs are then brought up,
+and cache_aps_init() runs stop_machine(), with idle CPUs entering deep
+ACPI C-states. A CPU idling in io_idle() then does not respond to an
+IPI and another CPU soft-locks waiting for it.
+
+Fix this by recording that cpuidle has been paused by cpuidle_pause()
+and not reinstalling the idle handler until cpuidle_resume() is called.
+All callers of cpuidle_install_idle_handler() hold cpuidle_lock, which
+also protects the new flag.
+
+Link: https://patchew.org/linux/20261117-cpuidle-pause-fix-v1-1-b2789fce4c16@gmail.com/
+Fixes: 8651f97bd951 ("PM / cpuidle: System resume hang fix with cpuidle")
+Signed-off-by: Wondertan <hlibwondertan@gmail.com>
+---
+--- a/drivers/cpuidle/cpuidle.c
++++ b/drivers/cpuidle/cpuidle.c
+@@ -39,6 +39,7 @@
+ static int enabled_devices;
+ static int off __read_mostly;
+ static int initialized __read_mostly;
++static bool paused; /* Protected by cpuidle_lock */
+ 
+ int cpuidle_disabled(void)
+ {
+@@ -465,7 +466,12 @@
+  */
+ void cpuidle_install_idle_handler(void)
+ {
+-	if (enabled_devices) {
++	/*
++	 * Do not reinstall the idle handler while cpuidle is paused for a
++	 * system transition, even if a nested cpuidle_resume_and_unlock()
++	 * (e.g. from the ACPI processor CPU online callback) asks for it.
++	 */
++	if (enabled_devices && !paused) {
+ 		/* Make sure all changes finished before we switch to new idle */
+ 		smp_wmb();
+ 		initialized = 1;
+@@ -515,6 +521,7 @@
+ void cpuidle_pause(void)
+ {
+ 	mutex_lock(&cpuidle_lock);
++	paused = true;
+ 	cpuidle_uninstall_idle_handler();
+ 	mutex_unlock(&cpuidle_lock);
+ }
+@@ -523,6 +530,7 @@
+ void cpuidle_resume(void)
+ {
+ 	mutex_lock(&cpuidle_lock);
++	paused = false;
+ 	cpuidle_install_idle_handler();
+ 	mutex_unlock(&cpuidle_lock);
+ }
