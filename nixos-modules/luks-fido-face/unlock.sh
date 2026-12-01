@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Stage 1: answers the LUKS passphrase prompt of @volume@ once three
 # factors hold, in this order:
 #
@@ -59,11 +60,11 @@ fetch_bundle() {
 }
 
 camera_node() {
-  local v usb
+  local v usb camera_usb_id="@cameraUsbId@"
   for v in /sys/class/video4linux/video*; do
     [ -e "$v" ] || continue
     usb=$(readlink -f "$v/device/..")
-    [ "$(cat "$usb/idVendor" 2>/dev/null):$(cat "$usb/idProduct" 2>/dev/null)" = @cameraUsbId@ ] || continue
+    [ "$(cat "$usb/idVendor" 2>/dev/null):$(cat "$usb/idProduct" 2>/dev/null)" = "$camera_usb_id" ] || continue
     [ "$(cat "$v/index" 2>/dev/null)" = 0 ] || continue
     echo "/dev/${v##*/}"
     return 0
@@ -72,8 +73,11 @@ camera_node() {
 }
 
 face_matches() {
-  local camera i
-  camera=$(camera_node) || { log "camera @cameraUsbId@ not found"; return 1; }
+  local camera
+  camera=$(camera_node) || {
+    log "camera @cameraUsbId@ not found"
+    return 1
+  }
   # The model goes in as root's: stage 1 knows no other user, and the
   # daemon lets root verify its own face without polkit.
   jq -c .face "$run/bundle.json" >"$face/root.json" || return 1
@@ -84,7 +88,7 @@ face_matches() {
     --policy @policy@ \
     --socket "$socket" &
   daemon=$!
-  for i in $(seq 50); do
+  for _ in $(seq 50); do
     [ -S "$socket" ] && break
     sleep 0.1
   done
@@ -96,18 +100,24 @@ face_matches() {
 passphrase() {
   local device hmac
   device=$(fido2-token -L | sed -n 's/^\(\/dev\/hidraw[0-9]*\): .*/\1/p' | head -n 1)
-  [ -n "$device" ] || { log "no FIDO2 device"; return 1; }
+  [ -n "$device" ] || {
+    log "no FIDO2 device"
+    return 1
+  }
   hmac=$(jq -r '.fido2 | .clientDataHash, .rp, .credential, .salt' "$run/bundle.json" |
     fido2-assert -G -h -t up=true -t uv=false -t pin=false "$device" | tail -n 1) || return 1
   [ -n "$hmac" ] || return 1
-  { echo "$hmac" | base64 -d; jq -r .secret "$run/bundle.json" | base64 -d; } |
+  {
+    echo "$hmac" | base64 -d
+    jq -r .secret "$run/bundle.json" | base64 -d
+  } |
     sha256sum | cut -c1-64
 }
 
 # Sends the passphrase to the pending prompt of systemd-cryptsetup.
 answer_prompt() {
-  local key=$1 ask socket_path i
-  for i in $(seq 100); do
+  local key=$1 ask socket_path
+  for _ in $(seq 100); do
     for ask in /run/systemd/ask-password/ask.*; do
       [ -e "$ask" ] || continue
       grep -q '^Id=cryptsetup:' "$ask" || continue
@@ -125,10 +135,19 @@ attempt() {
   local key
   fetch_bundle || return 1
   systemd-creds decrypt --name=@credName@ "$run/bundle.cred" "$run/bundle.json" ||
-    { log "the TPM did not release the bundle"; return 1; }
-  face_matches || { log "face not recognized"; return 1; }
+    {
+      log "the TPM did not release the bundle"
+      return 1
+    }
+  face_matches || {
+    log "face not recognized"
+    return 1
+  }
   stop_face
-  key=$(passphrase) || { log "no YubiKey touch"; return 1; }
+  key=$(passphrase) || {
+    log "no YubiKey touch"
+    return 1
+  }
   rm -f "$run/bundle.json"
   if [ "$mode" = --test ]; then
     printf '%s' "$key" | cryptsetup open --test-passphrase --key-file - @luksDevice@

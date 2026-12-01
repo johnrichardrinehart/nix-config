@@ -37,7 +37,7 @@ in
     inherit pkgs;
     firmwareSource = pkgs.dev.johnrinehart.slicemk-firmware.src;
   };
-  sleep-deadman = import ./sleep-deadman.nix { inherit lib pkgs; };
+  sleep-deadman = import ./sleep-deadman.nix { inherit pkgs; };
   waybar-slicemk-battery =
     let
       python = pkgs.python3.withPackages (ps: [ ps.dbus-fast ]);

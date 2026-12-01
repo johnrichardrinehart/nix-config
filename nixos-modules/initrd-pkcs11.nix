@@ -24,9 +24,9 @@
 let
   cfg = config.dev.johnrinehart.initrdPkcs11;
   systemd = config.boot.initrd.systemd.package;
-  opensc = pkgs.opensc;
+  inherit (pkgs) opensc;
   # Stage 1 has no polkit. OpenSC loads the client library of this package.
-  pcsclite = pkgs.pcsclite;
+  inherit (pkgs) pcsclite;
   ccidDrivers = "${pkgs.ccid}/pcsc/drivers";
   openscModule = "module: ${opensc}/lib/opensc-pkcs11.so";
   # An empty file stops pcscd from parsing every file in /etc as reader.conf.

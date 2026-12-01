@@ -435,9 +435,7 @@ in
 
       {
         # A bare `nocompress` is not a kernel parameter: it does nothing.
-        warnings =
-          lib.optional (lib.elem "nocompress" config.boot.kernelParams)
-            "hibernate-resume-optimization: 'nocompress' in boot.kernelParams does nothing; use compression.algorithm = \"none\" (hibernate=nocompress).";
+        warnings = lib.optional (lib.elem "nocompress" config.boot.kernelParams) "hibernate-resume-optimization: 'nocompress' in boot.kernelParams does nothing; use compression.algorithm = \"none\" (hibernate=nocompress).";
       }
 
       # Debug timing

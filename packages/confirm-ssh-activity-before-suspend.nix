@@ -8,109 +8,109 @@
 }:
 
 writeShellScriptBin "confirm-ssh-activity-before-suspend" ''
-    set -eu
+  set -eu
 
-    prompt_timeout=${toString promptTimeoutSeconds}
-    poll_interval=15
-    tmpdir=$(${coreutils}/bin/mktemp -d)
-    previous_snapshot="$tmpdir/previous"
-    current_snapshot="$tmpdir/current"
+  prompt_timeout=${toString promptTimeoutSeconds}
+  poll_interval=15
+  tmpdir=$(${coreutils}/bin/mktemp -d)
+  previous_snapshot="$tmpdir/previous"
+  current_snapshot="$tmpdir/current"
 
-    cleanup() {
-      ${coreutils}/bin/rm -rf "$tmpdir"
-    }
+  cleanup() {
+    ${coreutils}/bin/rm -rf "$tmpdir"
+  }
 
-    trap cleanup EXIT INT TERM HUP
+  trap cleanup EXIT INT TERM HUP
 
-    list_ssh_ttys() {
-      ${systemd}/bin/loginctl list-sessions --json=short | ${jq}/bin/jq -r '
-        map(
-          select(.tty != null and (.tty | test("^pts/[0-9]+$"))) | .tty
-        ) | .[]
-      '
-    }
+  list_ssh_ttys() {
+    ${systemd}/bin/loginctl list-sessions --json=short | ${jq}/bin/jq -r '
+      map(
+        select(.tty != null and (.tty | test("^pts/[0-9]+$"))) | .tty
+      ) | .[]
+    '
+  }
 
-    # Last input time (epoch seconds) of the session's tty. `who -u` derives
-    # its idle column from the same atime but rounds to whole minutes, which
-    # hides activity in a session that never goes a full minute without input.
-    session_last_input() {
-      ${coreutils}/bin/stat -c %X "/dev/$1" 2>/dev/null || echo 0
-    }
+  # Last input time (epoch seconds) of the session's tty. `who -u` derives
+  # its idle column from the same atime but rounds to whole minutes, which
+  # hides activity in a session that never goes a full minute without input.
+  session_last_input() {
+    ${coreutils}/bin/stat -c %X "/dev/$1" 2>/dev/null || echo 0
+  }
 
-    snapshot_sessions() {
-      local tty_name
-      list_ssh_ttys | while IFS= read -r tty_name; do
-        [ -n "$tty_name" ] || continue
-        ${coreutils}/bin/printf '%s\t%s\n' "$tty_name" "$(session_last_input "$tty_name")"
-      done
-    }
+  snapshot_sessions() {
+    local tty_name
+    list_ssh_ttys | while IFS= read -r tty_name; do
+      [ -n "$tty_name" ] || continue
+      ${coreutils}/bin/printf '%s\t%s\n' "$tty_name" "$(session_last_input "$tty_name")"
+    done
+  }
 
-    write_tty_message() {
-      local tty_name=$1
-      local message=$2
-      local tty_path="/dev/$tty_name"
+  write_tty_message() {
+    local tty_name=$1
+    local message=$2
+    local tty_path="/dev/$tty_name"
 
-      [ -w "$tty_path" ] || return 0
-      ${coreutils}/bin/printf '\r\n[system] %s\r\n' "$message" >"$tty_path" || true
-    }
+    [ -w "$tty_path" ] || return 0
+    ${coreutils}/bin/printf '\r\n[system] %s\r\n' "$message" >"$tty_path" || true
+  }
 
-    write_message_to_snapshot() {
-      local snapshot_file=$1
-      local message=$2
-      local tty_name
+  write_message_to_snapshot() {
+    local snapshot_file=$1
+    local message=$2
+    local tty_name
 
-      while IFS=$'\t' read -r tty_name _last_input; do
-        [ -n "$tty_name" ] || continue
-        write_tty_message "$tty_name" "$message"
-      done < "$snapshot_file"
-    }
+    while IFS=$'\t' read -r tty_name _last_input; do
+      [ -n "$tty_name" ] || continue
+      write_tty_message "$tty_name" "$message"
+    done < "$snapshot_file"
+  }
 
-    activity_detected() {
-      local previous_file=$1
-      local current_file=$2
-      local tty_name last_input previous_input
+  activity_detected() {
+    local previous_file=$1
+    local current_file=$2
+    local tty_name last_input previous_input
 
-      while IFS=$'\t' read -r tty_name last_input; do
-        [ -n "$tty_name" ] || continue
+    while IFS=$'\t' read -r tty_name last_input; do
+      [ -n "$tty_name" ] || continue
 
-        previous_input=$(${gawk}/bin/awk -F '\t' -v tty_name="$tty_name" '
-          $1 == tty_name { print $2; found=1; exit }
-          END { if (!found) print "missing" }
-        ' "$previous_file")
+      previous_input=$(${gawk}/bin/awk -F '\t' -v tty_name="$tty_name" '
+        $1 == tty_name { print $2; found=1; exit }
+        END { if (!found) print "missing" }
+      ' "$previous_file")
 
-        if [ "$previous_input" = "missing" ] || [ "$last_input" -ne "$previous_input" ]; then
-          return 0
-        fi
-      done < "$current_file"
+      if [ "$previous_input" = "missing" ] || [ "$last_input" -ne "$previous_input" ]; then
+        return 0
+      fi
+    done < "$current_file"
 
-      return 1
-    }
+    return 1
+  }
 
-    snapshot_sessions > "$previous_snapshot"
-    if [ ! -s "$previous_snapshot" ]; then
+  snapshot_sessions > "$previous_snapshot"
+  if [ ! -s "$previous_snapshot" ]; then
+    exit 0
+  fi
+
+  write_message_to_snapshot "$previous_snapshot" "Suspend pending. Press Enter or type within $((prompt_timeout / 60)) minutes to keep this SSH session active."
+
+  deadline=$(( $(${coreutils}/bin/date +%s) + prompt_timeout ))
+
+  while [ "$(${coreutils}/bin/date +%s)" -lt "$deadline" ]; do
+    ${coreutils}/bin/sleep "$poll_interval"
+    snapshot_sessions > "$current_snapshot"
+
+    if [ ! -s "$current_snapshot" ]; then
       exit 0
     fi
 
-    write_message_to_snapshot "$previous_snapshot" "Suspend pending. Press Enter or type within $((prompt_timeout / 60)) minutes to keep this SSH session active."
+    if activity_detected "$previous_snapshot" "$current_snapshot"; then
+      write_message_to_snapshot "$current_snapshot" "Suspend canceled because SSH activity was detected."
+      exit 1
+    fi
 
-    deadline=$(( $(${coreutils}/bin/date +%s) + prompt_timeout ))
+    ${coreutils}/bin/mv "$current_snapshot" "$previous_snapshot"
+  done
 
-    while [ "$(${coreutils}/bin/date +%s)" -lt "$deadline" ]; do
-      ${coreutils}/bin/sleep "$poll_interval"
-      snapshot_sessions > "$current_snapshot"
-
-      if [ ! -s "$current_snapshot" ]; then
-        exit 0
-      fi
-
-      if activity_detected "$previous_snapshot" "$current_snapshot"; then
-        write_message_to_snapshot "$current_snapshot" "Suspend canceled because SSH activity was detected."
-        exit 1
-      fi
-
-      ${coreutils}/bin/mv "$current_snapshot" "$previous_snapshot"
-    done
-
-    write_message_to_snapshot "$previous_snapshot" "No SSH activity detected. Suspending now."
-    exit 0
+  write_message_to_snapshot "$previous_snapshot" "No SSH activity detected. Suspending now."
+  exit 0
 ''

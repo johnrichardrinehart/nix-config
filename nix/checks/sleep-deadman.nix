@@ -3,7 +3,7 @@
 # each hibernation once the tasks are frozen, waits 5 s and thaws them: no
 # image, no power-off, the same notifier calls. (At the devices level this
 # VM's virtio console stops answering after the thaw.)
-{ lib, pkgs }:
+{ pkgs }:
 pkgs.testers.runNixOSTest {
   name = "sleep-deadman";
   globalTimeout = 600;
