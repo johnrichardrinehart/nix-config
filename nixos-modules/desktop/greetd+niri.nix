@@ -783,9 +783,9 @@ in
       };
       preview.enable = true;
       greeterUser = config.services.greetd.settings.default_session.user;
-      # The default prompts name the Enter trigger and the reader. After the
-      # password, graphical clients (including polkit-gnome) have no terminal
-      # for Enter, so their wait names the key binding instead (Super+Alt+F;
+      # The default prompts name the Enter trigger and the reader. Graphical
+      # clients (including polkit-gnome) cannot use Enter to trigger a face
+      # scan, so their prompts name the key binding instead (Super+Alt+F;
       # tuigreet's Alt+F).
       policy =
         let
@@ -802,7 +802,10 @@ in
           };
           services = {
             hyprlock.wait_message = keyWait "Super+Alt+F";
-            polkit-1.wait_message = keyWait "Super+Alt+F";
+            polkit-1 = {
+              password_prompt = "Password (Super+Alt+F to scan face): ";
+              wait_message = keyWait "Super+Alt+F";
+            };
             swaylock.wait_message = keyWait "Super+Alt+F";
             greetd.wait_message = keyWait "Alt+F";
           };
