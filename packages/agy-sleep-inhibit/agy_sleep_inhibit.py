@@ -154,8 +154,24 @@ def acquire(
     return {}
 
 
-def release(conversation_id: str) -> dict[str, object]:
-    """Stop the transient idle-inhibitor unit for this conversation."""
+def should_release_on_stop(payload: dict[str, object]) -> bool:
+    """Return True when a Stop payload shows no remaining background tasks."""
+    if "fullyIdle" in payload:
+        return payload.get("fullyIdle") is True
+    # protojson omits false booleans by default on Stop hook payloads.
+    if payload.get("hookEventName") == "Stop":
+        return False
+    return True
+
+
+def release(
+    conversation_id: str,
+    *,
+    payload: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Stop the transient idle-inhibitor unit when the conversation is fully idle."""
+    if payload is not None and not should_release_on_stop(payload):
+        return {"decision": "allow"}
     unit = unit_name(conversation_id)
     _run_quiet([SYSTEMCTL, "--user", "stop", unit])
     return {"decision": "allow"}
@@ -240,7 +256,7 @@ def main(argv: list[str] | None = None) -> int:
     if command == "acquire":
         response = acquire(conversation_id)
     elif command == "release":
-        response = release(conversation_id)
+        response = release(conversation_id, payload=payload)
     else:
         return 2
 

@@ -139,12 +139,58 @@ class TestAcquireRelease(unittest.TestCase):
             return 0
 
         with mock.patch.object(mod, "_run_quiet", side_effect=fake_run):
-            result = mod.release("conv-4")
+            result = mod.release(
+                "conv-4",
+                payload={"hookEventName": "Stop", "fullyIdle": True},
+            )
 
         self.assertEqual(result, {"decision": "allow"})
         self.assertEqual(
             calls,
             [[mod.SYSTEMCTL, "--user", "stop", "agy-sleep-inhibit-conv-4.service"]],
+        )
+
+    def test_release_keeps_unit_when_fully_idle_false(self) -> None:
+        calls: list[list[str]] = []
+
+        with mock.patch.object(mod, "_run_quiet", side_effect=calls.append):
+            result = mod.release(
+                "conv-5",
+                payload={"hookEventName": "Stop", "fullyIdle": False},
+            )
+
+        self.assertEqual(result, {"decision": "allow"})
+        self.assertEqual(calls, [])
+
+    def test_release_keeps_unit_when_stop_omits_fully_idle(self) -> None:
+        calls: list[list[str]] = []
+
+        with mock.patch.object(mod, "_run_quiet", side_effect=calls.append):
+            result = mod.release(
+                "conv-6",
+                payload={
+                    "hookEventName": "Stop",
+                    "terminationReason": "NO_TOOL_CALL",
+                },
+            )
+
+        self.assertEqual(result, {"decision": "allow"})
+        self.assertEqual(calls, [])
+
+    def test_release_stops_unit_for_manual_release_without_stop_event(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(argv: list[str]) -> int:
+            calls.append(argv)
+            return 0
+
+        with mock.patch.object(mod, "_run_quiet", side_effect=fake_run):
+            result = mod.release("conv-7", payload={"conversationId": "conv-7"})
+
+        self.assertEqual(result, {"decision": "allow"})
+        self.assertEqual(
+            calls,
+            [[mod.SYSTEMCTL, "--user", "stop", "agy-sleep-inhibit-conv-7.service"]],
         )
 
 
