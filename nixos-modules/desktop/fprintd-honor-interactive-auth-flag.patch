@@ -1,0 +1,73 @@
+Subject: [PATCH] device: honor D-Bus ALLOW_INTERACTIVE_AUTHORIZATION flag
+
+_fprint_device_check_polkit_for_action() unconditionally passes
+POLKIT_CHECK_AUTHORIZATION_FLAGS_ALLOW_USER_INTERACTION to polkit,
+even when the D-Bus caller did not set the
+ALLOW_INTERACTIVE_AUTHORIZATION message flag. Non-interactive callers
+such as lock screens can deadlock when polkit blocks waiting for a
+hidden authentication dialog.
+
+Read G_DBUS_MESSAGE_FLAGS_ALLOW_INTERACTIVE_AUTHORIZATION from the
+invocation message and pass
+POLKIT_CHECK_AUTHORIZATION_FLAGS_ALLOW_USER_INTERACTION only when set.
+Return org.freedesktop.DBus.Error.InteractiveAuthorizationRequired when
+polkit reports a challenge without interactive authorization requested.
+
+--- a/src/device.c
++++ b/src/device.c
+@@ -819,6 +819,8 @@
+                                         GError               **error)
+ {
+   FprintDevicePrivate *priv = fprint_device_get_instance_private (rdev);
++  GDBusMessage *message;
++  PolkitCheckAuthorizationFlags polkit_flags = POLKIT_CHECK_AUTHORIZATION_FLAGS_NONE;
+   const char *sender;
+ 
+   g_autoptr(GError) local_error = NULL;
+@@ -829,11 +831,17 @@
+   sender = g_dbus_method_invocation_get_sender (invocation);
+   subject = polkit_system_bus_name_new (sender);
+ 
++  message = g_dbus_method_invocation_get_message (invocation);
++  if (message != NULL &&
++      (g_dbus_message_get_flags (message) &
++       G_DBUS_MESSAGE_FLAGS_ALLOW_INTERACTIVE_AUTHORIZATION))
++    polkit_flags |= POLKIT_CHECK_AUTHORIZATION_FLAGS_ALLOW_USER_INTERACTION;
++
+   result = polkit_authority_check_authorization_sync (priv->auth,
+                                                       subject,
+                                                       action,
+                                                       NULL,
+-                                                      POLKIT_CHECK_AUTHORIZATION_FLAGS_ALLOW_USER_INTERACTION,
++                                                      polkit_flags,
+                                                       NULL, &local_error);
+   if (result == NULL)
+     {
+@@ -845,9 +853,24 @@
+ 
+   if (!polkit_authorization_result_get_is_authorized (result))
+     {
+-      g_set_error (error, FPRINT_ERROR,
+-                   FPRINT_ERROR_PERMISSION_DENIED,
+-                   "Not Authorized: %s", action);
++      if (!(polkit_flags & POLKIT_CHECK_AUTHORIZATION_FLAGS_ALLOW_USER_INTERACTION) &&
++          polkit_authorization_result_get_is_challenge (result))
++        {
++          g_autofree char *msg = NULL;
++
++          msg = g_strdup_printf ("Interactive authorization required for %s", action);
++          g_dbus_error_set_dbus_error (error,
++                                       "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired",
++                                       msg,
++                                       NULL);
++        }
++      else
++        {
++          g_set_error (error, FPRINT_ERROR,
++                       FPRINT_ERROR_PERMISSION_DENIED,
++                       "Not Authorized: %s", action);
++        }
++
+       return FALSE;
+     }
+ 

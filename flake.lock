@@ -505,11 +505,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1796232438,
-        "narHash": "sha256-sUmU5P8mTLlUDKaJj3EDdRiPFY7pN8IuDqyhNJ4vWE8=",
+        "lastModified": 1796234293,
+        "narHash": "sha256-OvBGH22XQrK+yUvW2mZeFnNjFKMoWUyrzzodSrW3USQ=",
         "owner": "johnrichardrinehart",
         "repo": "pam-biometrics",
-        "rev": "add3793ad6d685a76716e6b3dad8f95edbbf5f62",
+        "rev": "9bad06757843ac51437c7047b34b89adacec149a",
         "type": "github"
       },
       "original": {

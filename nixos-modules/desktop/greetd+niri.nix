@@ -842,6 +842,16 @@ in
             ./hyprlock-face-preview.patch
           ];
         });
+
+        # fprintd unconditionally passes ALLOW_USER_INTERACTION to polkit,
+        # ignoring the D-Bus ALLOW_INTERACTIVE_AUTHORIZATION message flag.
+        # Non-interactive callers such as lock screens can deadlock waiting
+        # for a hidden polkit dialog. Honor the D-Bus flag instead.
+        fprintd = prev.fprintd.overrideAttrs (old: {
+          patches = (old.patches or [ ]) ++ [
+            ./fprintd-honor-interactive-auth-flag.patch
+          ];
+        });
       })
     ];
 
