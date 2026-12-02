@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Antigravity CLI hook that inhibits sleep and hibernate during active turns."""
+"""Antigravity CLI hook that inhibits idle sleep during active turns."""
 
 from __future__ import annotations
 
@@ -124,7 +124,7 @@ def acquire(
     owner_pid: int | None = None,
     self_path: str | None = None,
 ) -> dict[str, object]:
-    """Start a transient sleep-inhibitor unit for this conversation if inactive."""
+    """Start a transient idle-inhibitor unit for this conversation if inactive."""
     unit = unit_name(conversation_id)
     if _run_quiet([SYSTEMCTL, "--user", "is-active", "--quiet", unit]) == 0:
         return {}
@@ -139,10 +139,10 @@ def acquire(
             "--quiet",
             "--collect",
             f"--unit={unit}",
-            f"--description=Inhibit sleep during active agy turn ({label})",
+            f"--description=Inhibit idle sleep during active agy turn ({label})",
             "--",
             SYSTEMD_INHIBIT,
-            "--what=sleep",
+            "--what=idle",
             "--mode=block",
             "--who=agy",
             f"--why=Active agy turn ({label})",
@@ -155,7 +155,7 @@ def acquire(
 
 
 def release(conversation_id: str) -> dict[str, object]:
-    """Stop the transient sleep-inhibitor unit for this conversation."""
+    """Stop the transient idle-inhibitor unit for this conversation."""
     unit = unit_name(conversation_id)
     _run_quiet([SYSTEMCTL, "--user", "stop", unit])
     return {"decision": "allow"}

@@ -440,15 +440,31 @@ pkgs.runCommand "auto-suspend-module" { } ''
   grep -F 'Suspend pending.' "$CONFIRM_SSH_DEV_DIR/pts/5"
   grep -F 'No SSH activity detected. Suspending now.' "$CONFIRM_SSH_DEV_DIR/pts/5"
 
-  # suspend-if-no-active-ssh waits while a sleep block inhibitor is held, then suspends.
+  # suspend-if-no-active-ssh waits while an idle block inhibitor is held, then suspends.
   reset_test
   export TEST_BUSCTL_COUNTER="$TMPDIR/busctl-counter"
   export TEST_PGREP_COUNTER="$TMPDIR/pgrep-counter"
+  rm -f "$TEST_BUSCTL_COUNTER" "$TEST_PGREP_COUNTER"
+  export TEST_INHIBIT_POLLS=2 TEST_INHIBIT_LOCKS=idle TEST_LOCKER_ACTIVE_UNTIL=10
+  ${lib.getExe suspendIfNoActiveSshScript}
+  grep -Fx 'systemctl --check-inhibitors=yes suspend-then-hibernate' "$TEST_LOG"
+  test "$(cat "$TEST_BUSCTL_COUNTER")" -ge 3
+
+  # suspend-if-no-active-ssh waits while a sleep block inhibitor is held, then suspends.
+  reset_test
   rm -f "$TEST_BUSCTL_COUNTER" "$TEST_PGREP_COUNTER"
   export TEST_INHIBIT_POLLS=2 TEST_INHIBIT_LOCKS=sleep TEST_LOCKER_ACTIVE_UNTIL=10
   ${lib.getExe suspendIfNoActiveSshScript}
   grep -Fx 'systemctl --check-inhibitors=yes suspend-then-hibernate' "$TEST_LOG"
   test "$(cat "$TEST_BUSCTL_COUNTER")" -ge 3
+
+  # suspend-if-no-active-ssh cancels if the session unlocks while waiting on an idle inhibitor.
+  reset_test
+  rm -f "$TEST_BUSCTL_COUNTER" "$TEST_PGREP_COUNTER"
+  export TEST_INHIBIT_POLLS=10 TEST_INHIBIT_LOCKS=idle TEST_LOCKER_ACTIVE_UNTIL=1
+  ${lib.getExe suspendIfNoActiveSshScript}
+  refute grep -q '^systemctl ' "$TEST_LOG"
+  grep -F 'Suspend canceled because the session was unlocked' "$TEST_LOG"
 
   # suspend-if-no-active-ssh cancels if the session unlocks while waiting on a sleep inhibitor.
   reset_test

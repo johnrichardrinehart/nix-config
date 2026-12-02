@@ -120,7 +120,8 @@ class TestAcquireRelease(unittest.TestCase):
         start_cmd = calls[1]
         self.assertIn("--unit=agy-sleep-inhibit-conv-2.service", start_cmd)
         self.assertIn("--collect", start_cmd)
-        self.assertIn("--what=sleep", start_cmd)
+        self.assertIn("--what=idle", start_cmd)
+        self.assertNotIn("--what=sleep", start_cmd)
         self.assertIn("--mode=block", start_cmd)
         self.assertIn("--who=agy", start_cmd)
         self.assertEqual(start_cmd[-3:], ["/bin/hook", "watch", "4242"])

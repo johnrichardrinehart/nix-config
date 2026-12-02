@@ -25,7 +25,7 @@ writeShellScriptBin "suspend-if-no-active-ssh" ''
     ${procps}/bin/pgrep -x -u "$(${coreutils}/bin/id -u)" '${lockerProcessName}' >/dev/null
   }
 
-  sleep_inhibited() {
+  idle_sleep_inhibited() {
     local prop locks
     prop=$(${systemd}/bin/busctl --no-pager get-property \
       org.freedesktop.login1 \
@@ -35,13 +35,13 @@ writeShellScriptBin "suspend-if-no-active-ssh" ''
     locks=''${prop#s \"}
     locks=''${locks%\"}
     case ":$locks:" in
-      *:sleep:*) return 0 ;;
+      *:idle:* | *:sleep:*) return 0 ;;
       *) return 1 ;;
     esac
   }
 
   while true; do
-    while sleep_inhibited; do
+    while idle_sleep_inhibited; do
       if ! locker_active; then
         ${libnotify}/bin/notify-send -u normal 'Suspend canceled because the session was unlocked'
         exit 0
@@ -61,7 +61,7 @@ writeShellScriptBin "suspend-if-no-active-ssh" ''
       exit 0
     fi
 
-    if sleep_inhibited; then
+    if idle_sleep_inhibited; then
       continue
     fi
 
@@ -69,7 +69,7 @@ writeShellScriptBin "suspend-if-no-active-ssh" ''
       exit 0
     fi
 
-    if sleep_inhibited; then
+    if idle_sleep_inhibited; then
       continue
     fi
 

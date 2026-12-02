@@ -10,7 +10,7 @@ let
     name = "sleep-inhibit";
     displayName = "Sleep Inhibit";
     version = "1.0.0";
-    description = "Inhibit system sleep and hibernate during active Antigravity CLI turns.";
+    description = "Inhibit idle sleep and hibernate during active Antigravity CLI turns.";
   };
 
   hooksManifest = builtins.toJSON {
@@ -41,7 +41,7 @@ runCommand "agy-sleep-inhibit"
     ];
     inherit pluginManifest hooksManifest;
     meta = {
-      description = "Antigravity CLI plugin that inhibits sleep and hibernate during active turns";
+      description = "Antigravity CLI plugin that inhibits idle sleep and hibernate during active turns";
       license = lib.licenses.mit;
       mainProgram = "agy-sleep-inhibit";
       platforms = lib.platforms.linux;
