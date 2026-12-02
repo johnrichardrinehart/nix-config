@@ -258,9 +258,12 @@ in
       lib.mapAttrs (_: lib.mkDefault) {
         cache_root = "/home/${primaryUser}/.cache/repo-manager";
         auto_create_remote = false;
+        background_fetch_minimum_interval_seconds = 900;
         config_version = 1;
         clone_start_ttl_minutes = 60;
         detect_related = true;
+        keep_default_branch_updated = true;
+        keep_default_branches_aligned = true;
         root = "/home/${primaryUser}/code";
         rpc_rate_limit_per_second = 1;
         state = "/home/${primaryUser}/.local/state/repo-manager/repos.sqlite";
@@ -321,6 +324,9 @@ in
         };
 
         Service = {
+          Environment = [
+            "PATH=${lib.makeBinPath [ pkgs.dev.johnrinehart.git-local-namespace ]}:/run/current-system/sw/bin"
+          ];
           ExecStart = lib.getExe cfg.daemon.package;
           Restart = "on-failure";
         };

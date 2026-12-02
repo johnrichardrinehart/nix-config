@@ -33,8 +33,8 @@ git.overrideAttrs (old: {
     ++ [
       (fetchpatch2 {
         name = "git-local-namespace.patch";
-        url = "https://github.com/johnrichardrinehart/git/compare/a018953688f1b10bddf91bff8747068f5f4746a4...e9b2fc28d03fec4294d6774734a6e2ade4bdd8e0.patch?full_index=1";
-        hash = "sha256-ZyUHdDcCP3oZAhL8JHs8Uw8NPTxYrEe6+0KKTrHI57w=";
+        url = "https://github.com/johnrichardrinehart/git/compare/a018953688f1b10bddf91bff8747068f5f4746a4...17b364e79aba95a1eb2e95fd8797254cbc4ddc8a.patch?full_index=1";
+        hash = "sha256-oKOh3Al9nZoBMGaeyq1N1vrs77O4KdTAfObRje5CvNw=";
       })
     ];
 
