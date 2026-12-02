@@ -139,7 +139,14 @@ let
   # Script to check battery and suspend if needed
   checkBatteryScript = import ./auto-suspend-check-battery.nix {
     inherit pkgs;
-    inherit (cfg) lowLevel criticalLevel notificationLevels;
+    inherit (cfg)
+      lowLevel
+      criticalLevel
+      lowEnergyWh
+      criticalEnergyWh
+      criticalVoltage
+      notificationLevels
+      ;
     inherit dismissNotificationsScript sendNotificationScript sshPromptUnit;
     inherit (cfg) sshActivityDeferSeconds predictive criticalRepeatSeconds;
   };
@@ -179,6 +186,37 @@ in
         Battery percentage at which to suspend-then-hibernate (default: 10%).
         Internally converted to energy (Wh) based on battery capacity for more reliable detection.
         Also triggers when UPower reports 'critical' capacity-level.
+      '';
+    };
+
+    lowEnergyWh = lib.mkOption {
+      type = lib.types.nullOr lib.types.number;
+      default = null;
+      description = ''
+        Optional absolute energy floor (Wh) for the low-battery action.
+        The effective low threshold is the larger of `lowLevel`% of
+        `energy-full` and this floor, preventing a collapsed `energy-full`
+        reading on a worn battery from dragging the cutoff down.
+      '';
+    };
+
+    criticalEnergyWh = lib.mkOption {
+      type = lib.types.nullOr lib.types.number;
+      default = null;
+      description = ''
+        Optional absolute energy floor (Wh) for immediate critical hibernation.
+        The effective critical threshold is the larger of `criticalLevel`% of
+        `energy-full` and this floor.
+      '';
+    };
+
+    criticalVoltage = lib.mkOption {
+      type = lib.types.nullOr lib.types.number;
+      default = null;
+      description = ''
+        Optional pack voltage floor (V) while discharging. At or below this
+        voltage, the system hibernates immediately without waiting for the
+        SSH prompt or percentage thresholds.
       '';
     };
 
@@ -306,6 +344,23 @@ in
       {
         assertion = cfg.lowLevel > cfg.criticalLevel && cfg.criticalLevel > 1;
         message = "dev.johnrinehart.auto-suspend: lowLevel must exceed criticalLevel, and criticalLevel must exceed 1.";
+      }
+      {
+        assertion = cfg.lowEnergyWh == null || cfg.lowEnergyWh > 0;
+        message = "dev.johnrinehart.auto-suspend: lowEnergyWh must be positive when set.";
+      }
+      {
+        assertion = cfg.criticalEnergyWh == null || cfg.criticalEnergyWh > 0;
+        message = "dev.johnrinehart.auto-suspend: criticalEnergyWh must be positive when set.";
+      }
+      {
+        assertion =
+          cfg.lowEnergyWh == null || cfg.criticalEnergyWh == null || cfg.lowEnergyWh > cfg.criticalEnergyWh;
+        message = "dev.johnrinehart.auto-suspend: lowEnergyWh must exceed criticalEnergyWh when both are set.";
+      }
+      {
+        assertion = cfg.criticalVoltage == null || cfg.criticalVoltage > 0;
+        message = "dev.johnrinehart.auto-suspend: criticalVoltage must be positive when set.";
       }
     ];
 

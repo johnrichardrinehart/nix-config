@@ -36,4 +36,14 @@
     wants = [ "sys-subsystem-net-devices-wlp170s0.device" ];
     after = [ "sys-subsystem-net-devices-wlp170s0.device" ];
   };
+
+  # framie's worn 4S pack (1,208 cycles) can drop its reported energy-full from
+  # ~44 Wh to ~26.9 Wh and cut out near 8 Wh or under heavy voltage sag.
+  # Absolute Wh and voltage floors keep critical hibernation independent of a
+  # collapsed fuel-gauge ceiling.
+  dev.johnrinehart.auto-suspend = {
+    lowEnergyWh = 13.0;
+    criticalEnergyWh = 9.0;
+    criticalVoltage = 12.4;
+  };
 }

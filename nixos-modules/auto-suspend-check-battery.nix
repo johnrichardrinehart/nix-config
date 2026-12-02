@@ -2,6 +2,9 @@
   pkgs,
   lowLevel,
   criticalLevel,
+  lowEnergyWh ? null,
+  criticalEnergyWh ? null,
+  criticalVoltage ? null,
   notificationLevels,
   # Empty disables the SSH prompt. Otherwise this unit asks SSH sessions
   # before a low-level suspend and writes "idle|active <epoch>" to
@@ -91,12 +94,29 @@ pkgs.writeShellScript "check-battery" ''
   PERCENTAGE=$(echo "$BATTERY_INFO" | ${pkgs.gnugrep}/bin/grep -w percentage | ${pkgs.gawk}/bin/awk '{print $2}' | ${pkgs.coreutils}/bin/tr -d '%')
   STATE=$(echo "$BATTERY_INFO" | ${pkgs.gnugrep}/bin/grep -w state | ${pkgs.gawk}/bin/awk '{print $2}')
   CAPACITY_LEVEL=$(echo "$BATTERY_INFO" | ${pkgs.gnugrep}/bin/grep "capacity-level" | ${pkgs.gawk}/bin/awk '{print $2}')
-  ENERGY=$(echo "$BATTERY_INFO" | ${pkgs.gnugrep}/bin/grep "^\s*energy:" | ${pkgs.gawk}/bin/awk '{print $2}')
-  ENERGY_FULL=$(echo "$BATTERY_INFO" | ${pkgs.gnugrep}/bin/grep "energy-full:" | ${pkgs.gawk}/bin/awk '{print $2}')
+  ENERGY=$(echo "$BATTERY_INFO" | ${pkgs.gnugrep}/bin/grep "^\s*energy:" | ${pkgs.gawk}/bin/awk '{print $2}' || true)
+  ENERGY_FULL=$(echo "$BATTERY_INFO" | ${pkgs.gnugrep}/bin/grep "energy-full:" | ${pkgs.gawk}/bin/awk '{print $2}' || true)
+  VOLTAGE=$(echo "$BATTERY_INFO" | ${pkgs.gnugrep}/bin/grep "^\s*voltage:" | ${pkgs.gawk}/bin/awk '{print $2}' || true)
 
-  # Calculate energy thresholds from percentages
-  LOW_ENERGY_THRESHOLD=$(echo "$ENERGY_FULL * ${toString lowLevel} / 100" | ${pkgs.bc}/bin/bc -l)
-  CRITICAL_ENERGY_THRESHOLD=$(echo "$ENERGY_FULL * ${toString criticalLevel} / 100" | ${pkgs.bc}/bin/bc -l)
+  # Calculate energy thresholds from percentages, clamped up by optional
+  # absolute Wh floors so a collapsed energy-full reading cannot lower them.
+  LOW_ENERGY_FLOOR=${
+    pkgs.lib.escapeShellArg (if lowEnergyWh == null then "" else toString lowEnergyWh)
+  }
+  CRITICAL_ENERGY_FLOOR=${
+    pkgs.lib.escapeShellArg (if criticalEnergyWh == null then "" else toString criticalEnergyWh)
+  }
+  CRITICAL_VOLTAGE_RAW=${
+    pkgs.lib.escapeShellArg (if criticalVoltage == null then "" else toString criticalVoltage)
+  }
+  CRITICAL_VOLTAGE=""
+  if [ -n "$CRITICAL_VOLTAGE_RAW" ]; then
+    CRITICAL_VOLTAGE=$(${pkgs.gawk}/bin/awk -v v="$CRITICAL_VOLTAGE_RAW" 'BEGIN { printf "%g", v + 0 }')
+  fi
+  LOW_ENERGY_THRESHOLD=$(${pkgs.gawk}/bin/awk -v full="$ENERGY_FULL" -v pct=${toString lowLevel} -v floor="$LOW_ENERGY_FLOOR" \
+    'BEGIN { t = (full + 0) * pct / 100; if (floor != "" && (floor + 0) > t) t = floor + 0; printf "%.4f", t }')
+  CRITICAL_ENERGY_THRESHOLD=$(${pkgs.gawk}/bin/awk -v full="$ENERGY_FULL" -v pct=${toString criticalLevel} -v floor="$CRITICAL_ENERGY_FLOOR" \
+    'BEGIN { t = (full + 0) * pct / 100; if (floor != "" && (floor + 0) > t) t = floor + 0; printf "%.4f", t }')
 
   stop_ssh_prompt() {
     if [ -n "$SSH_PROMPT_UNIT" ]; then
@@ -263,8 +283,8 @@ pkgs.writeShellScript "check-battery" ''
     "" | *[!0-9]*) LAST_RESUME=0 ;;
   esac
 
-  echo "Battery at $PERCENTAGE% ($ENERGY Wh of $ENERGY_FULL Wh), capacity-level: $CAPACITY_LEVEL, state: $STATE, last action: $LAST_ACTION"
-  echo "Thresholds: low=${toString lowLevel}% ($LOW_ENERGY_THRESHOLD Wh), critical=${toString criticalLevel}% ($CRITICAL_ENERGY_THRESHOLD Wh)"
+  echo "Battery at $PERCENTAGE% ($ENERGY Wh of $ENERGY_FULL Wh''${VOLTAGE:+, $VOLTAGE V}), capacity-level: $CAPACITY_LEVEL, state: $STATE, last action: $LAST_ACTION"
+  echo "Thresholds: low=${toString lowLevel}% ($LOW_ENERGY_THRESHOLD Wh), critical=${toString criticalLevel}% ($CRITICAL_ENERGY_THRESHOLD Wh)''${CRITICAL_VOLTAGE:+, critical-voltage=$CRITICAL_VOLTAGE V}"
 
   # Check notification levels and send ONE notification per check
   # Sort levels in ascending order to find the lowest (most urgent) uncrossed threshold
@@ -328,12 +348,18 @@ pkgs.writeShellScript "check-battery" ''
   fi
 
   # Critical level: UPower says "critical", energy below the calculated
-  # threshold, or the drain rate leaves under criticalMinutes.
+  # threshold, pack voltage at or below criticalVoltage, or the drain rate
+  # leaves under criticalMinutes.
   CRITICAL_BY_LEVEL=0
   if [ "$CAPACITY_LEVEL" = "critical" ] || ([ -n "$ENERGY" ] && [ "$(echo "$ENERGY < $CRITICAL_ENERGY_THRESHOLD" | ${pkgs.bc}/bin/bc)" = "1" ]); then
     CRITICAL_BY_LEVEL=1
   fi
-  if [ "$CRITICAL_BY_LEVEL" = 1 ] || [ "$PREDICTED_CRITICAL" = 1 ]; then
+  CRITICAL_BY_VOLTAGE=0
+  if [ -n "$CRITICAL_VOLTAGE" ] && [ -n "$VOLTAGE" ] &&
+    ${pkgs.gawk}/bin/awk -v v="$VOLTAGE" -v floor="$CRITICAL_VOLTAGE" 'BEGIN { exit !(v + 0 > 0 && v + 0 <= floor + 0) }'; then
+    CRITICAL_BY_VOLTAGE=1
+  fi
+  if [ "$CRITICAL_BY_LEVEL" = 1 ] || [ "$CRITICAL_BY_VOLTAGE" = 1 ] || [ "$PREDICTED_CRITICAL" = 1 ]; then
     # After a critical action, a resumed system gets criticalRepeatSeconds
     # to be plugged in; then the action repeats.
     since=$LAST_ACTION_TIME
@@ -351,6 +377,8 @@ pkgs.writeShellScript "check-battery" ''
     exit_if_slept
     if [ "$CRITICAL_BY_LEVEL" = 1 ]; then
       echo "Battery critical (capacity-level=$CAPACITY_LEVEL or $ENERGY Wh < $CRITICAL_ENERGY_THRESHOLD Wh [${toString criticalLevel}%]), hibernating"
+    elif [ "$CRITICAL_BY_VOLTAGE" = 1 ]; then
+      echo "Battery voltage critical ($VOLTAGE V <= $CRITICAL_VOLTAGE V), hibernating"
     else
       echo "Battery draining at $DRAIN_PER_MIN%/min, about $MINUTES_LEFT min left, hibernating"
       notify_fast_drain

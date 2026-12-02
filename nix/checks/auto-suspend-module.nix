@@ -27,13 +27,18 @@ let
             fi
 
             percent="''${TEST_PERCENT:-29}"
+            energy="''${TEST_ENERGY:-$percent}"
+            energy_full="''${TEST_ENERGY_FULL:-100}"
             cat <<EOF
       state:               $state
       percentage:          $percent%
-      energy:              $percent Wh
-      energy-full:         100 Wh
+      energy:              $energy Wh
+      energy-full:         $energy_full Wh
       capacity-level:      Normal
     EOF
+            if [ -n "''${TEST_VOLTAGE:-}" ]; then
+              echo "  voltage:             $TEST_VOLTAGE V"
+            fi
             ;;
           *)
             exit 1
@@ -57,9 +62,29 @@ let
         ;;
     esac
   '';
+  mockLoginctl = pkgs.writeShellScriptBin "loginctl" ''
+    case "$1" in
+      list-sessions)
+        printf '%s\n' "$TEST_LOGINCTL_SESSIONS"
+        ;;
+      show-session)
+        session_id="$2"
+        eval "printf '%s\n' \"\''${TEST_SESSION_PROPS_$session_id:-}\""
+        ;;
+      *)
+        exit 1
+        ;;
+    esac
+  '';
   testPkgs = pkgs // {
     upower = mockUpower;
-    systemd = mockSystemd;
+    systemd = pkgs.symlinkJoin {
+      name = "mock-systemd";
+      paths = [
+        mockSystemd
+        mockLoginctl
+      ];
+    };
   };
   dismissNotificationsScript = pkgs.writeShellScript "dismiss-test-notifications" ''
     echo dismiss >> "$TEST_LOG"
@@ -81,6 +106,22 @@ let
     notificationLevels = [ 30 ];
     sshPromptUnit = "auto-suspend-ssh-prompt.service";
     inherit dismissNotificationsScript sendNotificationScript;
+  };
+  checkBatteryWithFloorsScript = import ../../nixos-modules/auto-suspend-check-battery.nix {
+    pkgs = testPkgs;
+    lowLevel = 30;
+    criticalLevel = 20;
+    lowEnergyWh = 13.0;
+    criticalEnergyWh = 9.0;
+    criticalVoltage = 12.4;
+    notificationLevels = [ 30 ];
+    sshPromptUnit = "auto-suspend-ssh-prompt.service";
+    inherit dismissNotificationsScript sendNotificationScript;
+  };
+  confirmSshScript = pkgs.callPackage ../../packages/confirm-ssh-activity-before-suspend.nix {
+    pollIntervalSeconds = 1;
+    promptTimeoutSeconds = 2;
+    inherit (testPkgs) systemd;
   };
   handlePowerStateScript = import ../../nixos-modules/auto-suspend-handle-power-state.nix {
     pkgs = testPkgs;
@@ -127,7 +168,7 @@ pkgs.runCommand "auto-suspend-module" { } ''
     mkdir -p "$AUTO_SUSPEND_STATE_DIR"
     rm -f "$AUTO_SUSPEND_POWER_STATE_FILE" "$TEST_UPOWER_COUNTER"
     : > "$TEST_LOG"
-    unset TEST_PERCENT TEST_UNIT_ACTIVE
+    unset TEST_PERCENT TEST_ENERGY TEST_ENERGY_FULL TEST_VOLTAGE TEST_UNIT_ACTIVE
     export TEST_FAILING_VERBS="" TEST_SLEEP_IN_PROGRESS_VERB=""
   }
 
@@ -310,6 +351,58 @@ pkgs.runCommand "auto-suspend-module" { } ''
   ${checkBatteryScript} | grep -Fx 'Another battery check is running, skipping'
   exec 8>&-
   test ! -s "$TEST_LOG"
+
+  # Collapsed energy-full (26.86 Wh) with 8.04 Wh (30%): criticalEnergyWh (9 Wh)
+  # still hibernates immediately and stops any pending SSH prompt.
+  reset_test
+  export TEST_POWER_MODE=discharging TEST_PERCENT=30 TEST_ENERGY=8.04 TEST_ENERGY_FULL=26.86 TEST_VOLTAGE=15.0 TEST_UNIT_ACTIVE=1
+  ${checkBatteryWithFloorsScript}
+  grep -Fx 'systemctl stop --no-block auto-suspend-ssh-prompt.service' "$TEST_LOG"
+  grep -Fx 'systemctl hibernate' "$TEST_LOG"
+
+  # Collapsed energy-full with 12.0 Wh (45%): lowEnergyWh (13 Wh) triggers low.
+  reset_test
+  export TEST_POWER_MODE=discharging TEST_PERCENT=45 TEST_ENERGY=12.0 TEST_ENERGY_FULL=26.86 TEST_VOLTAGE=15.0
+  echo "idle $(date +%s)" > "$AUTO_SUSPEND_STATE_DIR/ssh-prompt"
+  ${checkBatteryWithFloorsScript}
+  grep -Fx 'systemctl suspend-then-hibernate' "$TEST_LOG"
+
+  # Pack voltage at or below criticalVoltage hibernates immediately even at 45%.
+  reset_test
+  export TEST_POWER_MODE=discharging TEST_PERCENT=45 TEST_ENERGY=20.0 TEST_ENERGY_FULL=44.0 TEST_VOLTAGE=12.3 TEST_UNIT_ACTIVE=1
+  ${checkBatteryWithFloorsScript} | grep -F 'Battery voltage critical (12.3 V <= 12.4 V)'
+  grep -Fx 'systemctl stop --no-block auto-suspend-ssh-prompt.service' "$TEST_LOG"
+  grep -Fx 'systemctl hibernate' "$TEST_LOG"
+
+  # Healthy voltage above criticalVoltage does not trigger critical.
+  reset_test
+  export TEST_POWER_MODE=discharging TEST_PERCENT=45 TEST_ENERGY=20.0 TEST_ENERGY_FULL=44.0 TEST_VOLTAGE=14.5
+  ${checkBatteryWithFloorsScript}
+  refute grep -qx 'systemctl \(suspend\|suspend-then-hibernate\|hibernate\)' "$TEST_LOG"
+
+  # confirm-ssh-activity-before-suspend ignores closing, local, and vanished PTYs.
+  export CONFIRM_SSH_DEV_DIR="$TMPDIR/dev"
+  mkdir -p "$CONFIRM_SSH_DEV_DIR/pts"
+  touch "$CONFIRM_SSH_DEV_DIR/pts/2" "$CONFIRM_SSH_DEV_DIR/pts/9"
+  export TEST_LOGINCTL_SESSIONS='[
+    {"session":"224","tty":"pts/9"},
+    {"session":"225","tty":"pts/2"},
+    {"session":"226","tty":"pts/99"}
+  ]'
+  export TEST_SESSION_PROPS_224=$'State=closing\nRemote=yes'
+  export TEST_SESSION_PROPS_225=$'State=active\nRemote=no'
+  export TEST_SESSION_PROPS_226=$'State=active\nRemote=yes'
+  ${lib.getExe confirmSshScript}
+  test ! -s "$CONFIRM_SSH_DEV_DIR/pts/2"
+  test ! -s "$CONFIRM_SSH_DEV_DIR/pts/9"
+
+  # A live remote active SSH session with an existing PTY is prompted and times out as idle.
+  touch "$CONFIRM_SSH_DEV_DIR/pts/5"
+  export TEST_LOGINCTL_SESSIONS='[{"session":"227","tty":"pts/5"}]'
+  export TEST_SESSION_PROPS_227=$'State=active\nRemote=yes'
+  ${lib.getExe confirmSshScript}
+  grep -F 'Suspend pending.' "$CONFIRM_SSH_DEV_DIR/pts/5"
+  grep -F 'No SSH activity detected. Suspending now.' "$CONFIRM_SSH_DEV_DIR/pts/5"
 
   touch "$out"
 ''
