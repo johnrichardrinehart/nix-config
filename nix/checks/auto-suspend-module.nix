@@ -76,6 +76,34 @@ let
         ;;
     esac
   '';
+  mockBusctl = pkgs.writeShellScriptBin "busctl" ''
+    count=0
+    if [ -f "$TEST_BUSCTL_COUNTER" ]; then
+      count=$(${pkgs.coreutils}/bin/cat "$TEST_BUSCTL_COUNTER")
+    fi
+    count=$((count + 1))
+    echo "$count" > "$TEST_BUSCTL_COUNTER"
+    if [ "$count" -le "''${TEST_INHIBIT_POLLS:-0}" ]; then
+      printf 's "%s"\n' "''${TEST_INHIBIT_LOCKS:-sleep}"
+    else
+      printf 's ""\n'
+    fi
+  '';
+  mockPgrep = pkgs.writeShellScriptBin "pgrep" ''
+    count=0
+    if [ -f "$TEST_PGREP_COUNTER" ]; then
+      count=$(${pkgs.coreutils}/bin/cat "$TEST_PGREP_COUNTER")
+    fi
+    count=$((count + 1))
+    echo "$count" > "$TEST_PGREP_COUNTER"
+    if [ -n "''${TEST_LOCKER_ACTIVE_UNTIL:-}" ] && [ "$count" -gt "$TEST_LOCKER_ACTIVE_UNTIL" ]; then
+      exit 1
+    fi
+    exit 0
+  '';
+  mockNotifySend = pkgs.writeShellScriptBin "notify-send" ''
+    printf 'notify-send %s\n' "$*" >> "$TEST_LOG"
+  '';
   testPkgs = pkgs // {
     upower = mockUpower;
     systemd = pkgs.symlinkJoin {
@@ -83,6 +111,7 @@ let
       paths = [
         mockSystemd
         mockLoginctl
+        mockBusctl
       ];
     };
   };
@@ -121,6 +150,13 @@ let
   confirmSshScript = pkgs.callPackage ../../packages/confirm-ssh-activity-before-suspend.nix {
     pollIntervalSeconds = 1;
     promptTimeoutSeconds = 2;
+    inherit (testPkgs) systemd;
+  };
+  suspendIfNoActiveSshScript = pkgs.callPackage ../../packages/suspend-if-no-active-ssh.nix {
+    lockerProcessName = "hyprlock";
+    sleepInhibitPollIntervalSeconds = 1;
+    libnotify = mockNotifySend;
+    procps = mockPgrep;
     inherit (testPkgs) systemd;
   };
   handlePowerStateScript = import ../../nixos-modules/auto-suspend-handle-power-state.nix {
@@ -403,6 +439,24 @@ pkgs.runCommand "auto-suspend-module" { } ''
   ${lib.getExe confirmSshScript}
   grep -F 'Suspend pending.' "$CONFIRM_SSH_DEV_DIR/pts/5"
   grep -F 'No SSH activity detected. Suspending now.' "$CONFIRM_SSH_DEV_DIR/pts/5"
+
+  # suspend-if-no-active-ssh waits while a sleep block inhibitor is held, then suspends.
+  reset_test
+  export TEST_BUSCTL_COUNTER="$TMPDIR/busctl-counter"
+  export TEST_PGREP_COUNTER="$TMPDIR/pgrep-counter"
+  rm -f "$TEST_BUSCTL_COUNTER" "$TEST_PGREP_COUNTER"
+  export TEST_INHIBIT_POLLS=2 TEST_INHIBIT_LOCKS=sleep TEST_LOCKER_ACTIVE_UNTIL=10
+  ${lib.getExe suspendIfNoActiveSshScript}
+  grep -Fx 'systemctl --check-inhibitors=yes suspend-then-hibernate' "$TEST_LOG"
+  test "$(cat "$TEST_BUSCTL_COUNTER")" -ge 3
+
+  # suspend-if-no-active-ssh cancels if the session unlocks while waiting on a sleep inhibitor.
+  reset_test
+  rm -f "$TEST_BUSCTL_COUNTER" "$TEST_PGREP_COUNTER"
+  export TEST_INHIBIT_POLLS=10 TEST_INHIBIT_LOCKS=idle:sleep TEST_LOCKER_ACTIVE_UNTIL=1
+  ${lib.getExe suspendIfNoActiveSshScript}
+  refute grep -q '^systemctl ' "$TEST_LOG"
+  grep -F 'Suspend canceled because the session was unlocked' "$TEST_LOG"
 
   touch "$out"
 ''

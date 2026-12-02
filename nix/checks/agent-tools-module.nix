@@ -110,6 +110,7 @@ assert !(builtins.elem "codex-cli-nix" (packageNames piOnly));
 assert !(builtins.elem "claude-code-nix" (packageNames piOnly));
 assert !(builtins.elem "agy" (packageNames piOnly));
 assert !(piOnly.environment.sessionVariables ? AGY_CLI_FORCE_FILE_TOKEN_STORAGE);
+assert !(piOnly.home-manager.users.john.home.file ? ".gemini/config/plugins/sleep-inhibit");
 assert builtins.elem "omp" (packageNames ompOnly);
 assert builtins.elem "python3" (map lib.getName (findOmpPackage ompOnly).runtimeInputs);
 assert builtins.elem "context-mode" (map lib.getName (findOmpPackage ompOnly).plugins);
@@ -169,6 +170,10 @@ assert agyOnly.environment.sessionVariables.AGY_CLI_FORCE_FILE_TOKEN_STORAGE == 
 assert agyOnly.environment.variables.AGY_CLI_FORCE_FILE_TOKEN_STORAGE == "true";
 assert lib.hasInfix "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
   agyOnly.environment.etc."pam/environment".text;
+assert agyOnly.home-manager.users.john.home.file ? ".gemini/config/plugins/sleep-inhibit";
+assert
+  lib.getName agyOnly.home-manager.users.john.home.file.".gemini/config/plugins/sleep-inhibit".source
+  == "agy-sleep-inhibit";
 assert builtins.elem "codex-cli-nix" (packageNames omxProfile);
 assert builtins.elem "oh-my-codex" (packageNames omxProfile);
 assert omxProfile.environment.etc ? "codex/config.toml";

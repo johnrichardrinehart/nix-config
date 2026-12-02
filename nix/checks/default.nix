@@ -31,6 +31,16 @@ in
   keyboard-remap = import ./keyboard-remap.nix { inherit pkgs; };
 }
 // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+  agy-sleep-inhibit = pkgs.runCommand "agy-sleep-inhibit-check" { } ''
+    export PYTHONDONTWRITEBYTECODE=1
+    cd ${../../packages/agy-sleep-inhibit}
+    ${pkgs.python3}/bin/python3 -m unittest -v test_agy_sleep_inhibit
+    test -f ${pkgs.dev.johnrinehart.agy-sleep-inhibit}/plugin.json
+    test -f ${pkgs.dev.johnrinehart.agy-sleep-inhibit}/hooks.json
+    test -x ${pkgs.dev.johnrinehart.agy-sleep-inhibit}/bin/agy-sleep-inhibit
+    ! grep -q '@systemd' ${pkgs.dev.johnrinehart.agy-sleep-inhibit}/bin/agy-sleep-inhibit
+    touch "$out"
+  '';
   initrd-pkcs11 = import ./initrd-pkcs11.nix { inherit lib pkgs; };
   neocache-module = import ./neocache-module.nix { inherit inputs lib pkgs; };
   slicemk-host-bluetooth = import ../../packages/slicemk-update/host-bluetooth-check.nix {

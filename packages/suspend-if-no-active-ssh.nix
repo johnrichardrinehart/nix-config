@@ -6,6 +6,7 @@
   # This covers a resume that hypridle ignores because an idle inhibitor was
   # held at that moment, which leaves this script running.
   lockerProcessName ? "",
+  sleepInhibitPollIntervalSeconds ? 15,
   suspendVerb ? "suspend-then-hibernate",
   writeShellScriptBin,
   coreutils,
@@ -17,18 +18,61 @@
 writeShellScriptBin "suspend-if-no-active-ssh" ''
   set -eu
 
-  if [ -n "${confirmSshActivityCommand}" ]; then
-    if ! ${confirmSshActivityCommand}; then
-      ${libnotify}/bin/notify-send -u normal 'Suspend canceled because SSH activity was detected'
+  locker_active() {
+    if [ -z "${lockerProcessName}" ]; then
+      return 0
+    fi
+    ${procps}/bin/pgrep -x -u "$(${coreutils}/bin/id -u)" '${lockerProcessName}' >/dev/null
+  }
+
+  sleep_inhibited() {
+    local prop locks
+    prop=$(${systemd}/bin/busctl --no-pager get-property \
+      org.freedesktop.login1 \
+      /org/freedesktop/login1 \
+      org.freedesktop.login1.Manager \
+      BlockInhibited 2>/dev/null) || return 1
+    locks=''${prop#s \"}
+    locks=''${locks%\"}
+    case ":$locks:" in
+      *:sleep:*) return 0 ;;
+      *) return 1 ;;
+    esac
+  }
+
+  while true; do
+    while sleep_inhibited; do
+      if ! locker_active; then
+        ${libnotify}/bin/notify-send -u normal 'Suspend canceled because the session was unlocked'
+        exit 0
+      fi
+      ${coreutils}/bin/sleep ${toString sleepInhibitPollIntervalSeconds}
+    done
+
+    if [ -n "${confirmSshActivityCommand}" ]; then
+      if ! ${confirmSshActivityCommand}; then
+        ${libnotify}/bin/notify-send -u normal 'Suspend canceled because SSH activity was detected'
+        exit 0
+      fi
+    fi
+
+    if ! locker_active; then
+      ${libnotify}/bin/notify-send -u normal 'Suspend canceled because the session was unlocked'
       exit 0
     fi
-  fi
 
-  if [ -n "${lockerProcessName}" ] \
-    && ! ${procps}/bin/pgrep -x -u "$(${coreutils}/bin/id -u)" '${lockerProcessName}' >/dev/null; then
-    ${libnotify}/bin/notify-send -u normal 'Suspend canceled because the session was unlocked'
-    exit 0
-  fi
+    if sleep_inhibited; then
+      continue
+    fi
 
-  ${systemd}/bin/systemctl ${suspendVerb}
+    if ${systemd}/bin/systemctl --check-inhibitors=yes ${suspendVerb}; then
+      exit 0
+    fi
+
+    if sleep_inhibited; then
+      continue
+    fi
+
+    exit 1
+  done
 ''
