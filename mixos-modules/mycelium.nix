@@ -201,7 +201,7 @@ let
   nebulaFormat = pkgs.buildPackages.formats.yaml { };
   jsonFormat = pkgs.buildPackages.formats.json { };
   consoleDir = "/state/nebula-console";
-  regStateDir = "/state/nebula-registry";
+  regStateDir = regCfg.stateDir;
   consoleUser = "registry";
   regPackage = regCfg.package;
   registryConfig = jsonFormat.generate "nebula-registry.json" {
@@ -235,11 +235,10 @@ let
   };
 
   consolePrepScript = ''
-    mkdir -p ${consoleDir} ${regStateDir} /run/nebula-lighthouse.d
-    chmod 0700 ${consoleDir}
+    mkdir -p ${regStateDir} /run/nebula-lighthouse.d
     chmod 0750 ${regStateDir}
     if [ ! -s ${consoleDir}/host_key ]; then
-      ${regPackage}/bin/nebula-registry --keygen-ecdsa ${consoleDir}/host_key
+      uz801-state-rw sh -c 'mkdir -p ${consoleDir} && chmod 0700 ${consoleDir} && ${regPackage}/bin/nebula-registry --keygen-ecdsa ${consoleDir}/host_key'
     fi
     if [ ! -s ${regStateDir}/client_key ]; then
       /sbin/dropbearkey -t ed25519 -f ${regStateDir}/client_key >/dev/null
@@ -723,6 +722,12 @@ in
 
     registry = {
       enable = lib.mkEnableOption "lightweight C Nebula peer registry dashboard on this host";
+
+      stateDir = lib.mkOption {
+        type = lib.types.str;
+        default = "/state/nebula-registry";
+        description = "Directory holding nebula-registry runtime state (registry.json and console client_key). Set to /run/nebula-registry to avoid eMMC writes.";
+      };
 
       package = lib.mkOption {
         type = lib.types.package;

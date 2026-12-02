@@ -25,6 +25,13 @@ in
     rootPassword = null;
     rootPasswordHashFile = "/state/secrets/root-password-hash";
     authorizedKeys = [ ];
+    state.readOnly = true;
+    captivePortal.enable = true;
+    swap = {
+      mode = "zram";
+      sizeMiB = 256;
+    };
+    volatileLogs.enable = true;
     ntp.servers = [
       "time.cloudflare.com"
       "pool.ntp.org"
@@ -79,6 +86,7 @@ in
     };
     registry = {
       enable = true;
+      stateDir = "/run/nebula-registry";
       dnsPort = 53;
       staticRecords = {
         lighthouse = "10.77.0.1";
@@ -114,6 +122,8 @@ in
     export LC_CTYPE="''${LC_CTYPE:-C.UTF-8}"
     export EDITOR="''${EDITOR:-vi}"
     export VISUAL="''${VISUAL:-vi}"
+    export XDG_CACHE_HOME="''${XDG_CACHE_HOME:-/run/cache}"
+    export HISTFILE="''${HISTFILE:-/run/ash_history}"
     export CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
     export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
   '';

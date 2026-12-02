@@ -129,7 +129,7 @@
       # keeps its own nixpkgs. Fetched lazily at eval time rather than as a
       # flake input so machines without the git.sr.ht SSH key can evaluate
       # unrelated outputs and downstream flakes do not lock it.
-      nixosUz801 = builtins.getFlake "git+ssh://git@git.sr.ht/~fuzzybear3965/nixos-uz801?ref=refs/heads/main&rev=6b60397eb7d3aa83d9de42b5247a14f832433844";
+      nixosUz801 = builtins.getFlake "git+ssh://git@git.sr.ht/~fuzzybear3965/nixos-uz801?ref=refs/heads/main&rev=198615a2f1a95eb62638294569b9034abe0d9250";
       mixosInputs = inputs // {
         nixos-uz801 = nixosUz801;
       };
@@ -454,6 +454,18 @@
                             fi
                           fi
                           ssh_opts=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10)
+                          state_was_ro=0
+                          if ssh -n "''${ssh_opts[@]}" "$host" 'grep -Eq "^[^ ]+ /state [^ ]+ ([^,]*,)?ro(,| )" /proc/mounts'; then
+                            state_was_ro=1
+                            ssh -n "''${ssh_opts[@]}" "$host" 'mount -o remount,rw /state'
+                          fi
+                          restore_state_ro() {
+                            if [ "$state_was_ro" -eq 1 ]; then
+                              ssh -n "''${ssh_opts[@]}" "$host" 'sync && mount -o remount,ro /state' || true
+                              state_was_ro=0
+                            fi
+                          }
+                          trap restore_state_ro EXIT INT TERM
                           echo "==> Installing per-node /state identity files for $node on $host..."
                           while IFS= read -r entry; do
                             dest=$(printf '%s\n' "$entry" | jq -r '.path')
@@ -496,6 +508,8 @@
                               fi
                             fi
                           done < <(jq -c '.[]' "$sops_manifest")
+                          restore_state_ro
+                          trap - EXIT INT TERM
                         fi
 
                         if [ "$has_image_or_flake" -eq 0 ]; then
