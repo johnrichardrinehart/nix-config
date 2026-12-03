@@ -131,6 +131,9 @@ let
   niri-remote-desktop = pkgs.dev.johnrinehart.niri-remote-desktop.override {
     niri = config.programs.niri.package;
   };
+  niri-session-resurrect = pkgs.dev.johnrinehart.niri-session-resurrect.override {
+    niri = config.programs.niri.package;
+  };
 
   clipboard-store-notify = pkgs.dev.johnrinehart.clipboard-store-notify;
   clipboard-watch = pkgs.dev.johnrinehart.clipboard-watch.override {
@@ -363,6 +366,11 @@ in
         displayModeWatch.enable = lib.mkEnableOption "automatic Niri display-mode recovery" // {
           default = true;
         };
+        sessionSnapshot.enable =
+          lib.mkEnableOption "periodic Niri session snapshots for cold-boot recovery"
+          // {
+            default = true;
+          };
       };
       waybar = {
         systemd.enable = lib.mkEnableOption "Waybar systemd service";
@@ -544,6 +552,29 @@ in
       };
     };
 
+    systemd.user.services.niri-session-snapshot = lib.mkIf cfg.niri.sessionSnapshot.enable {
+      description = "Snapshot open Niri windows and agent sessions for cold-boot recovery";
+      partOf = [ "graphical-session.target" ];
+      after = [
+        "niri.service"
+        "graphical-session.target"
+      ];
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${lib.getExe niri-session-resurrect} snapshot";
+      };
+    };
+
+    systemd.user.timers.niri-session-snapshot = lib.mkIf cfg.niri.sessionSnapshot.enable {
+      description = "Periodically snapshot open Niri windows and agent sessions";
+      wantedBy = [ "graphical-session.target" ];
+      partOf = [ "graphical-session.target" ];
+      timerConfig = {
+        OnActiveSec = "2min";
+        OnUnitActiveSec = "2min";
+      };
+    };
+
     # A spawn-at-startup child is never restarted, so one daemon exit left the
     # session without a wallpaper until the next login.
     systemd.user.services.awww-wallpaper = {
@@ -573,6 +604,7 @@ in
         niri-gather-windows
         niri-cycle-display-mode
         niri-screenshot
+        niri-session-resurrect
         brightness-notify
         input-toggle-notify
         keyboard-brightness-notify

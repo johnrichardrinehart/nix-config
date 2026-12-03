@@ -43,6 +43,15 @@ in
   '';
   initrd-pkcs11 = import ./initrd-pkcs11.nix { inherit lib pkgs; };
   neocache-module = import ./neocache-module.nix { inherit inputs lib pkgs; };
+  niri-session-resurrect = pkgs.runCommand "niri-session-resurrect-check" { } ''
+    export PYTHONDONTWRITEBYTECODE=1
+    cd ${../../packages/niri-session-resurrect}
+    ${pkgs.python3}/bin/python3 -m unittest -v test_niri_session_resurrect
+    test -x ${pkgs.dev.johnrinehart.niri-session-resurrect}/bin/niri-session-resurrect
+    test -x ${pkgs.dev.johnrinehart.niri-session-resurrect}/bin/resurrect-session
+    ! grep -qE '@(niri|systemd_run|zsh)@' ${pkgs.dev.johnrinehart.niri-session-resurrect}/bin/niri-session-resurrect
+    touch "$out"
+  '';
   slicemk-host-bluetooth = import ../../packages/slicemk-update/host-bluetooth-check.nix {
     inherit pkgs;
     firmwareSource = pkgs.dev.johnrinehart.slicemk-firmware.src;

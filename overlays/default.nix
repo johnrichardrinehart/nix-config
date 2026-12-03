@@ -127,6 +127,7 @@ inputs: {
           inherit (final) niri;
         };
         niri-gather-windows.niri = final.niri;
+        niri-session-resurrect.niri = final.niri;
         niri-screenshot = {
           fuzzel = johnPkgs.fuzzel_1_15_0;
           inherit (final) niri;
