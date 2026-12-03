@@ -24,16 +24,31 @@
 
   boot.initrd.kernelModules = [ ];
 
-  # Root (nvme0n1p2) and swap (nvme0n1p3) are LUKS2 containers with the same
-  # passphrase: stage 1 asks once and tries it on both.
+  # Root (nvme0n1p2) and swap (nvme0n1p3) are separate LUKS2 containers with
+  # the same passphrase. Unlock cryptroot first with unlimited retries so
+  # cryptswap reuses the cached keyring passphrase without racing on /dev/tty1.
+  # If cryptswap still fails, drop to emergency.target before sysroot.mount so
+  # stage 2 cannot mount / over a hibernated image and clear HibernateLocation.
   boot.initrd.luks.devices = {
     cryptroot = {
       device = "/dev/disk/by-uuid/af2ebf61-17c7-4b8d-8544-8210551fa7cb";
       allowDiscards = true;
+      crypttabExtraOpts = [ "tries=0" ];
     };
     cryptswap = {
       device = "/dev/disk/by-uuid/e04a4dcd-1e18-4114-b458-b0e1383fe981";
       allowDiscards = true;
+      crypttabExtraOpts = [ "tries=0" ];
+    };
+  };
+
+  boot.initrd.systemd.services."systemd-cryptsetup@cryptswap" = {
+    overrideStrategy = "asDropin";
+    after = [ "systemd-cryptsetup@cryptroot.service" ];
+    wants = [ "systemd-cryptsetup@cryptroot.service" ];
+    unitConfig = {
+      OnFailure = "emergency.target";
+      OnFailureJobMode = "replace-irreversibly";
     };
   };
 
