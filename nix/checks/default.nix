@@ -42,6 +42,7 @@ in
     touch "$out"
   '';
   initrd-pkcs11 = import ./initrd-pkcs11.nix { inherit lib pkgs; };
+  greetd-niri-face-module = import ./greetd-niri-face-module.nix { inherit inputs lib pkgs; };
   neocache-module = import ./neocache-module.nix { inherit inputs lib pkgs; };
   niri-session-resurrect = pkgs.runCommand "niri-session-resurrect-check" { } ''
     export PYTHONDONTWRITEBYTECODE=1

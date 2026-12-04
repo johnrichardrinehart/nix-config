@@ -242,7 +242,7 @@ in
       '';
       ".config/powerline/themes/gruvbox.theme".source = ./gruvbox.theme;
       # The face label runs only at start and on SIGUSR2 (update:0:1). The
-      # Super+Alt+F binding sends SIGUSR2 when a scan starts and ends.
+      # Niri face-scan keybinding sends SIGUSR2 when a scan starts and ends.
       ".config/hypr/hyprlock.conf".text =
         builtins.readFile ./hyprlock.conf
         + lib.optionalString osConfig.dev.johnrinehart.desktop.greetd_niri.face.enable ''

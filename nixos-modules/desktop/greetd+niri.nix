@@ -191,9 +191,9 @@ let
 
   biometrics = config.services.pam-biometrics;
 
-  # Mod+Alt+F starts a face scan for any password prompt in the session: sudo,
-  # polkit, and hyprlock. Niri runs it on the lock screen too. SIGUSR2 makes
-  # hyprlock refresh the face status label.
+  # The bound face-scan key sequence starts a face scan for any password
+  # prompt in the session: sudo, polkit, and hyprlock. Niri runs it on the
+  # lock screen too. SIGUSR2 makes hyprlock refresh the face status label.
   face-scan-key = pkgs.writeShellApplication {
     name = "face-scan-key";
     runtimeInputs = [
@@ -209,7 +209,7 @@ let
     '';
   };
   faceScanKeybinding = ''
-    Mod+Alt+F allow-when-locked=true hotkey-overlay-title="Scan Face for Authentication" {
+    ${cfg.face.keybinding} allow-when-locked=true hotkey-overlay-title="Scan Face for Authentication" {
         spawn "${lib.getExe face-scan-key}"
     }
   '';
@@ -314,8 +314,34 @@ in
       face = {
         enable = lib.mkEnableOption ''
           a webcam face check for every password prompt through pam-biometrics.
-          Super+Alt+F starts a scan. A fingerprint or a face satisfies the
-          biometric step. A password is always required'';
+          The bound keybinding (default Super+Alt+F) starts a scan. A
+          fingerprint or a face satisfies the biometric step. A password is
+          always required'';
+        keybinding = lib.mkOption {
+          type = lib.types.strMatching "[^[:cntrl:]]*[^[:space:][:cntrl:]][^[:cntrl:]]*";
+          default = "Super+Alt+F";
+          description = ''
+            Niri key sequence that starts a face scan for the active session
+            and lock screen. The Niri binding and PAM prompts are templated
+            from this value.
+          '';
+        };
+        greeterKeybinding = lib.mkOption {
+          type = lib.types.strMatching "(Alt|Ctrl)\\+[A-Za-z]";
+          default =
+            let
+              derived = lib.removePrefix "Super+" cfg.face.keybinding;
+            in
+            if builtins.match "(Alt|Ctrl)\\+[A-Za-z]" derived != null then derived else "Alt+F";
+          defaultText = lib.literalExpression ''
+            derived from `keybinding` by dropping a leading `Super+` when that yields `Alt+<letter>` or `Ctrl+<letter>`, otherwise `"Alt+F"`
+          '';
+          description = ''
+            Key sequence bound in tuigreet on the Linux console to start a
+            face scan. Both tuigreet and the `greetd` PAM prompts are
+            templated from this value.
+          '';
+        };
         device = lib.mkOption {
           type = lib.types.str;
           example = "/dev/v4l/by-id/usb-Generic_Laptop_Camera_200901010001-video-index0";
@@ -479,13 +505,13 @@ in
     systemd.services.greetd.serviceConfig.LimitNOFILE = "524288";
     # Authenticate before starting Niri so PAM receives the login password and
     # can unlock GNOME Keyring before applications such as Brave are launched.
-    # The console sends Super as Alt, so Super+Alt+F arrives as Alt+F. The
-    # patched tuigreet then starts a face scan for the user.
+    # The console sends Super as Alt, so the patched tuigreet binds
+    # face.greeterKeybinding (default Alt+F) to start a face scan for the user.
     services.greetd.useTextGreeter = true;
     services.greetd.settings.default_session = {
       command =
         "${lib.getExe pkgs.dev.johnrinehart.tuigreet} --time --remember --user-menu --asterisks --cmd ${lib.getExe' config.programs.niri.package "niri-session"}"
-        + lib.optionalString cfg.face.enable " --biometric-cmd '${lib.getExe config.services.pam-biometrics.package} face scan'";
+        + lib.optionalString cfg.face.enable " --biometric-cmd '${lib.getExe config.services.pam-biometrics.package} face scan' --biometric-key '${cfg.face.greeterKeybinding}'";
       user = "greeter";
     };
 
@@ -816,32 +842,21 @@ in
       preview.enable = true;
       greeterUser = config.services.greetd.settings.default_session.user;
       # The default prompts name the Enter trigger and the reader. Graphical
-      # clients (including polkit-gnome) cannot use Enter to trigger a face
-      # scan, so their prompts name the key binding instead (Super+Alt+F;
-      # tuigreet's Alt+F).
-      policy =
-        let
-          seconds = toString cfg.fingerprint.timeoutSeconds;
-          keyWait =
-            key:
-            (if cfg.fingerprint.enable then "Touch the fingerprint reader or press " else "Press ")
-            + "${key} to scan your face (${seconds} s).";
-        in
-        {
-          defaults = {
-            factors = lib.optional cfg.fingerprint.enable "fingerprint" ++ [ "face" ];
-            timeout_seconds = cfg.fingerprint.timeoutSeconds;
-          };
-          services = {
-            hyprlock.wait_message = keyWait "Super+Alt+F";
-            polkit-1 = {
-              password_prompt = "Password (Super+Alt+F to scan face): ";
-              wait_message = keyWait "Super+Alt+F";
-            };
-            swaylock.wait_message = keyWait "Super+Alt+F";
-            greetd.wait_message = keyWait "Alt+F";
-          };
+      # clients and tuigreet use their bound key sequences instead, so their
+      # `face.key` values template password_prompt, wait_message, and
+      # after_password_prompt from those bindings.
+      policy = {
+        defaults = {
+          factors = lib.optional cfg.fingerprint.enable "fingerprint" ++ [ "face" ];
+          timeout_seconds = cfg.fingerprint.timeoutSeconds;
         };
+        services = {
+          hyprlock.face.key = cfg.face.keybinding;
+          polkit-1.face.key = cfg.face.keybinding;
+          swaylock.face.key = cfg.face.keybinding;
+          greetd.face.key = cfg.face.greeterKeybinding;
+        };
+      };
     };
 
     # hyprlock runs SIGUSR2 force updates inside the signal handler. When the

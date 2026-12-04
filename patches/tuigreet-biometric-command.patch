@@ -1,66 +1,82 @@
 diff --git a/crates/tuigreet/src/greeter.rs b/crates/tuigreet/src/greeter.rs
-index f768fa4..b239029 100644
+index f768fa4..d424c63 100644
 --- a/crates/tuigreet/src/greeter.rs
 +++ b/crates/tuigreet/src/greeter.rs
-@@ -145,6 +145,10 @@ pub struct Greeter {
+@@ -145,6 +145,12 @@ pub struct Greeter {
    // Whether to prefix the power commands with `setsid`.
    pub power_setsid: bool,
  
-+  // Command to run, with the username appended, when Alt+F is pressed during
-+  // login. The Linux console sends Super as Alt.
++  // Command to run, with the username appended, when biometric_key is pressed
++  // during login. The Linux console sends Super as Alt.
 +  pub biometric_command: Option<String>,
++  // Key sequence (Alt+<letter> or Ctrl+<letter>) that triggers biometric_command.
++  pub biometric_key:     String,
 +
    pub kb_command:    u8,
    pub kb_sessions:   u8,
    pub kb_power:      u8,
-@@ -216,6 +220,7 @@ impl Default for Greeter {
+@@ -216,6 +222,8 @@ impl Default for Greeter {
        message:                    None,
        powers:                     Menu::default(),
        power_setsid:               false,
 +      biometric_command:          None,
++      biometric_key:              "Alt+F".to_string(),
        kb_command:                 2,
        kb_sessions:                3,
        kb_power:                   12,
-@@ -780,6 +785,13 @@ impl Greeter {
+@@ -780,6 +788,19 @@ impl Greeter {
        "power-no-setsid",
        "do not prefix power commands with setsid",
      );
 +    opts.optopt(
 +      "",
 +      "biometric-cmd",
-+      "command to run with the username appended when Alt+F is pressed during \
-+       login",
++      "command to run with the username appended when the biometric key is \
++       pressed during login",
 +      "'CMD [ARGS]...'",
++    );
++    opts.optopt(
++      "",
++      "biometric-key",
++      "key sequence that runs --biometric-cmd (default: Alt+F)",
++      "'Alt+KEY|Ctrl+KEY'",
 +    );
  
      opts.optopt(
        "",
-@@ -1070,6 +1082,7 @@ impl Greeter {
+@@ -1070,6 +1091,11 @@ impl Greeter {
      });
  
      self.power_setsid = !self.config().opt_present("power-no-setsid");
 +    self.biometric_command = self.config().opt_str("biometric-cmd");
++    if let Some(key) = self.config().opt_str("biometric-key") {
++      crate::keyboard::parse_biometric_key(&key)?;
++      self.biometric_key = key;
++    }
  
      self.kb_command = self
        .config()
 diff --git a/crates/tuigreet/src/keyboard.rs b/crates/tuigreet/src/keyboard.rs
-index bc02fa4..9106d7f 100644
+index bc02fa4..1a06914 100644
 --- a/crates/tuigreet/src/keyboard.rs
 +++ b/crates/tuigreet/src/keyboard.rs
-@@ -43,6 +43,23 @@ pub async fn handle(
+@@ -43,6 +43,26 @@ pub async fn handle(
  ) -> Result<(), Box<dyn Error>> {
    let mut greeter = greeter.write().await;
  
-+  // Alt+F (Super+Alt+F on the Linux console) starts the biometric command instead
-+  // of typing the letter. It also works while PAM waits for a biometric
-+  // factor, so check it before the busy state.
++  // The configured biometric key (default Alt+F; Super+Alt+F on the Linux
++  // console) starts the biometric command instead of typing the letter. It
++  // also works while PAM waits for a biometric factor, so check it before
++  // the busy state.
 +  if let KeyEvent {
-+    code: KeyCode::Char('f' | 'F'),
++    code: KeyCode::Char(ch),
 +    modifiers,
 +    ..
 +  } = input
-+    && modifiers.contains(KeyModifiers::ALT)
 +    && greeter.biometric_command.is_some()
++    && let Ok((required_mod, required_char)) = parse_biometric_key(&greeter.biometric_key)
++    && modifiers.contains(required_mod)
++    && ch.to_ascii_lowercase() == required_char
 +  {
 +    if matches!(greeter.mode, Mode::Username | Mode::Password | Mode::Action) {
 +      run_biometric_command(&greeter);
@@ -71,10 +87,39 @@ index bc02fa4..9106d7f 100644
    if greeter.working {
      return Ok(());
    }
-@@ -415,6 +432,29 @@ pub async fn handle(
+@@ -415,6 +435,58 @@ pub async fn handle(
    Ok(())
  }
  
++pub fn parse_biometric_key(spec: &str) -> Result<(KeyModifiers, char), String> {
++  let Some((modifier, key)) = spec.split_once('+') else {
++    return Err(format!(
++      "invalid --biometric-key '{spec}': expected Alt+<letter> or Ctrl+<letter>"
++    ));
++  };
++  let modifier = match modifier.to_ascii_lowercase().as_str() {
++    "alt" => KeyModifiers::ALT,
++    "ctrl" => KeyModifiers::CONTROL,
++    _ => {
++      return Err(format!(
++        "invalid --biometric-key '{spec}': modifier must be Alt or Ctrl"
++      ));
++    },
++  };
++  let mut chars = key.chars();
++  let Some(ch) = chars.next().filter(|c| c.is_ascii_alphabetic()) else {
++    return Err(format!(
++      "invalid --biometric-key '{spec}': key must be a single ASCII letter"
++    ));
++  };
++  if chars.next().is_some() {
++    return Err(format!(
++      "invalid --biometric-key '{spec}': key must be a single ASCII letter"
++    ));
++  }
++  Ok((modifier, ch.to_ascii_lowercase()))
++}
++
 +// Run the biometric command for the user in the background. Its output would
 +// corrupt the terminal UI, so discard it.
 +fn run_biometric_command(greeter: &Greeter) {
@@ -101,7 +146,7 @@ index bc02fa4..9106d7f 100644
  // Handle insertion of characters into the proper buffer, depending on the
  // current mode and the position of the cursor.
  async fn insert_key(greeter: &mut Greeter, c: char) {
-@@ -1053,4 +1093,79 @@ mod test {
+@@ -1053,4 +1125,119 @@ mod test {
        assert_eq!(status.cursor_offset, 0);
      }
    }
@@ -179,5 +224,45 @@ index bc02fa4..9106d7f 100644
 +    }
 +    assert!(marker.exists());
 +    let _ = std::fs::remove_file(&marker);
++  }
++
++  #[test]
++  fn parse_biometric_key_accepts_alt_and_ctrl_letters() {
++    use super::parse_biometric_key;
++    assert_eq!(parse_biometric_key("Alt+F"), Ok((KeyModifiers::ALT, 'f')));
++    assert_eq!(parse_biometric_key("alt+g"), Ok((KeyModifiers::ALT, 'g')));
++    assert_eq!(parse_biometric_key("Ctrl+K"), Ok((KeyModifiers::CONTROL, 'k')));
++    assert!(parse_biometric_key("F").is_err());
++    assert!(parse_biometric_key("Super+Alt+F").is_err());
++    assert!(parse_biometric_key("Alt+F1").is_err());
++    assert!(parse_biometric_key("Alt+").is_err());
++  }
++
++  #[tokio::test]
++  async fn custom_biometric_key_runs_biometric_command() {
++    let greeter = Arc::new(RwLock::new(Greeter::default()));
++    {
++      let mut greeter = greeter.write().await;
++      greeter.mode = Mode::Password;
++      greeter.buffer = "secret".to_string();
++      greeter.biometric_command = Some("true".to_string());
++      greeter.biometric_key = "Alt+G".to_string();
++    }
++
++    let _ = handle(
++      greeter.clone(),
++      KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT),
++      Ipc::new(),
++    )
++    .await;
++    assert_eq!(greeter.read().await.buffer, "secretf");
++
++    let _ = handle(
++      greeter.clone(),
++      KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT),
++      Ipc::new(),
++    )
++    .await;
++    assert_eq!(greeter.read().await.buffer, "secretf");
 +  }
  }
