@@ -230,7 +230,7 @@ let
   # attempt.
   fingerprintPamRule = ''
     # Fingerprint: success→continue, timeout/unavailable→continue, wrong→reject immediately
-    auth [success=ok ignore=ignore authinfo_unavail=ignore default=die] ${pkgs.fprintd}/lib/security/pam_fprintd.so timeout=${toString cfg.fingerprint.timeoutSeconds}
+    auth [success=ok ignore=ignore authinfo_unavail=ignore default=die] ${config.services.fprintd.package}/lib/security/pam_fprintd.so timeout=${toString cfg.fingerprint.timeoutSeconds}
   '';
   biometricAuth = ''
     ${biometrics.pamRules.start}
@@ -499,7 +499,10 @@ in
     users.users.${primaryUser}.extraGroups = [ "seat" ];
 
     services.greetd.enable = true;
-    services.fprintd.enable = lib.mkIf cfg.fingerprint.enable true;
+    services.fprintd = lib.mkIf cfg.fingerprint.enable {
+      enable = true;
+      package = lib.mkDefault pkgs.dev.johnrinehart.fprintd;
+    };
     # Raise the fd soft limit so children (waybar, etc.) don't hit the
     # default 1024 and fail with "Too many open files" on boot.
     systemd.services.greetd.serviceConfig.LimitNOFILE = "524288";
@@ -890,16 +893,6 @@ in
             ./hyprlock-no-lock-surface-after-unlock.patch
             # Live draggable camera preview streamed from pam-biometricsd.
             ./hyprlock-face-preview.patch
-          ];
-        });
-
-        # fprintd unconditionally passes ALLOW_USER_INTERACTION to polkit,
-        # ignoring the D-Bus ALLOW_INTERACTIVE_AUTHORIZATION message flag.
-        # Non-interactive callers such as lock screens can deadlock waiting
-        # for a hidden polkit dialog. Honor the D-Bus flag instead.
-        fprintd = prev.fprintd.overrideAttrs (old: {
-          patches = (old.patches or [ ]) ++ [
-            ./fprintd-honor-interactive-auth-flag.patch
           ];
         });
       })

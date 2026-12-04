@@ -82,6 +82,7 @@ inputs: {
           system = final.stdenv.hostPlatform.system;
         };
         focus-or-spawn.fuzzel = johnPkgs.fuzzel_1_15_0;
+        fprintd.fprintd = prev.fprintd;
         framework-ec-flash = {
           inherit (johnPkgs) framework-ec;
           frameworkTool = final.framework-tool;
