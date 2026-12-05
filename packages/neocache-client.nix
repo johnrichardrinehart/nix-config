@@ -8,7 +8,7 @@
 let
   system = stdenv.hostPlatform.system;
   # app.neocache.io serves a tarball flake naming the newest complete static
-  # client release in the public fuzzybear3965/neocache cache, for
+  # client release in the public instance neocache cache, for
   # x86_64-linux and aarch64-linux. `builtins.fetchClosure` copies it from
   # there, so this host must trust that cache's key (the neocache module's
   # default substitute caches include it).

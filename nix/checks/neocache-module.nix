@@ -31,11 +31,36 @@ let
     ];
   };
 
+  substituteEvaluated = lib.nixosSystem {
+    specialArgs = { inherit inputs; };
+    modules = [
+      inputs.sops-nix.nixosModules.sops
+      ../../nixos-modules/neocache.nix
+      {
+        nixpkgs.hostPlatform = pkgs.stdenv.hostPlatform.system;
+        nixpkgs.overlays = [
+          (_: _: {
+            dev.johnrinehart.neocache-client = mockNeocache;
+          })
+        ];
+        system.stateVersion = "24.05";
+        networking.hostName = "framie";
+        sops.secrets.neocache-token.path = "/run/secrets/neocache-token";
+
+        dev.johnrinehart.neocache.substitute.enable = true;
+      }
+    ];
+  };
+
   cfg = evaluated.config;
+  subCfg = substituteEvaluated.config;
   service = cfg.systemd.services.neocache-push;
 in
 assert !(cfg.nix.settings ? post-build-hook);
 assert !(cfg.systemd.paths ? neocache-push);
+assert builtins.elem "https://cache.neocache.io/neocache" subCfg.nix.settings.extra-substituters;
+assert builtins.elem "neocache:U0v4rjSwUspr3wqEndwVH63e/HEVJZrtFWyGOB9l/jk="
+  subCfg.nix.settings.extra-trusted-public-keys;
 assert service.wantedBy == [ "multi-user.target" ];
 assert builtins.elem "network-online.target" service.after;
 assert builtins.elem "nix-daemon.socket" service.after;

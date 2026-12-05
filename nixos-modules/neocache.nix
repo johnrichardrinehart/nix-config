@@ -55,7 +55,7 @@ in
 {
   options.dev.johnrinehart.neocache = {
     # Resolves the current static client, which neocache CI publishes to the
-    # public fuzzybear3965/neocache cache, through app.neocache.io at start-up.
+    # public instance neocache cache, through app.neocache.io at start-up.
     package = lib.mkOption {
       type = lib.types.package;
       default = pkgs.dev.johnrinehart.neocache-client;
@@ -91,9 +91,9 @@ in
         default = {
           "fuzzybear3965/fuzzybear3965" =
             "fuzzybear3965/fuzzybear3965:StrZW8zHX2REY32yQ/kRkuJCKlFdZ2/L+29KtohO+aE=";
-          "fuzzybear3965/neocache" = "fuzzybear3965/neocache:U0v4rjSwUspr3wqEndwVH63e/HEVJZrtFWyGOB9l/jk=";
+          "neocache" = "neocache:U0v4rjSwUspr3wqEndwVH63e/HEVJZrtFWyGOB9l/jk=";
         };
-        description = "Public keys of the substituted caches, keyed by `namespace/cache`.";
+        description = "Public keys of the substituted caches, keyed by `cache` (instance-level) or `namespace/cache`.";
       };
     };
 
@@ -126,7 +126,7 @@ in
         netrc-file = config.sops.templates.nix-netrc.path;
       };
 
-      # Runs the latest static client from the public fuzzybear3965/neocache
+      # Runs the latest static client from the public instance neocache
       # cache, whose key the default `caches` above trust.
       environment.systemPackages = [ pkgs.dev.johnrinehart.neocache-client ];
     })
