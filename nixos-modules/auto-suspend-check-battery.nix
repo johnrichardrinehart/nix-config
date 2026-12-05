@@ -1,23 +1,15 @@
 {
   pkgs,
-  lowLevel,
-  criticalLevel,
-  lowEnergyWh ? null,
-  criticalEnergyWh ? null,
-  criticalVoltage ? null,
+  hibernateLevel,
+  hibernateEnergyWh ? null,
+  hibernateVoltage ? null,
   emergencyEnergyWh ? null,
   emergencyVoltage ? null,
   emergencyLevel ? null,
   notificationLevels,
-  # Empty disables the SSH prompt. Otherwise this unit asks SSH sessions
-  # before a low-level suspend and writes "idle|active <epoch>" to
-  # $STATE_DIR/ssh-prompt.
-  sshPromptUnit ? "",
-  sshActivityDeferSeconds ? 600,
-  sshPromptResultMaxAgeSeconds ? 300,
-  # After a critical action, how long a resumed system may run at critical
-  # charge before the critical action repeats.
-  criticalRepeatSeconds ? 180,
+  # After a preemptive hibernate, how long a resumed system may run below
+  # hibernate thresholds before hibernating again.
+  repeatSeconds ? 180,
   eventCheckIntervalSeconds ? 15,
   dismissNotificationsScript,
   sendNotificationScript,
@@ -30,8 +22,7 @@
   predictive ? {
     enable = true;
     emptyPercent = 5;
-    lowMinutes = 6;
-    criticalMinutes = 3;
+    hibernateMinutes = 3;
     windowSeconds = 120;
   },
   # Adaptive polling tiers; see the `polling` options in auto-suspend.nix.
@@ -49,7 +40,6 @@
   # Pre-hibernate countdown sequence; see the `countdown` options in auto-suspend.nix.
   countdown ? {
     enable = true;
-    applyToLowAction = true;
     leadSeconds = null;
     replacePrevious = true;
     cancelHysteresisSeconds = 30;
@@ -93,8 +83,7 @@
   # Hibernate audio tone settings; see `hibernateTone` in auto-suspend.nix.
   hibernateTone ? {
     enable = false;
-    volume = 0.7;
-    playOnLowAction = false;
+    volume = 0.85;
     resolvedSoundFile = null;
   },
 }:
@@ -105,19 +94,14 @@ let
         stateDir
         runtimeDir
         powerStateFile
-        lowLevel
-        criticalLevel
-        lowEnergyWh
-        criticalEnergyWh
-        criticalVoltage
+        hibernateLevel
+        hibernateEnergyWh
+        hibernateVoltage
         emergencyEnergyWh
         emergencyVoltage
         emergencyLevel
         notificationLevels
-        sshPromptUnit
-        sshActivityDeferSeconds
-        sshPromptResultMaxAgeSeconds
-        criticalRepeatSeconds
+        repeatSeconds
         eventCheckIntervalSeconds
         predictive
         polling

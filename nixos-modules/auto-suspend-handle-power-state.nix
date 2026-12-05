@@ -4,7 +4,6 @@
   stateDir ? "/var/lib/auto-suspend",
   runtimeDir ? "/run/auto-suspend",
   powerStateFile ? "/run/auto-suspend/power-state",
-  sshPromptUnit ? "",
   # Minimum spacing between event-triggered battery checks in normal mode.
   eventCheckIntervalSeconds ? 15,
 }:
@@ -73,15 +72,10 @@ pkgs.writeShellScript "handle-auto-suspend-power-state" ''
 
   # Cancel a check that uses an older discharging snapshot.
   ${pkgs.systemd}/bin/systemctl stop auto-suspend-check.service
-  ssh_prompt_unit=${pkgs.lib.escapeShellArg sshPromptUnit}
-  if [ -n "$ssh_prompt_unit" ]; then
-    ${pkgs.systemd}/bin/systemctl stop "$ssh_prompt_unit" || true
-  fi
   ${dismissNotificationsScript}
   ${pkgs.coreutils}/bin/rm -f \
     "$state_dir/last-action" \
     "$state_dir/notified-levels" \
-    "$state_dir/ssh-prompt" \
     "$runtime_dir/discharge-samples" \
     "$runtime_dir/power-samples" \
     "$runtime_dir/countdown.json" \

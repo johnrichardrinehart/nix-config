@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Adaptive battery monitor, countdown notifier, and preemptive hibernate driver."""
+"""Adaptive battery monitor, escalating countdown notifier, and preemptive hibernate driver."""
 
 from __future__ import annotations
 
@@ -57,33 +57,28 @@ class CountdownStep:
 
 @dataclass
 class CountdownState:
-    action: str = "critical"
     reason: str = ""
     deadline: float | None = None
     fired_steps: list[int] = field(default_factory=list)
     last_step_time: float | None = None
     last_step_seconds: int | None = None
     notification_id: str | None = None
-    ssh_approved: bool = False
     recovery_since: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "action": self.action,
             "reason": self.reason,
             "deadline": self.deadline,
             "fired_steps": sorted(set(self.fired_steps), reverse=True),
             "last_step_time": self.last_step_time,
             "last_step_seconds": self.last_step_seconds,
             "notification_id": self.notification_id,
-            "ssh_approved": self.ssh_approved,
             "recovery_since": self.recovery_since,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CountdownState:
         return cls(
-            action=str(data.get("action", "critical")),
             reason=str(data.get("reason", "")),
             deadline=float(data["deadline"])
             if data.get("deadline") is not None
@@ -102,7 +97,6 @@ class CountdownState:
             notification_id=(
                 str(data["notification_id"]) if data.get("notification_id") else None
             ),
-            ssh_approved=bool(data.get("ssh_approved", False)),
             recovery_since=(
                 float(data["recovery_since"])
                 if data.get("recovery_since") is not None
@@ -116,7 +110,6 @@ class CheckOutcome:
     state: str | None
     poll_interval_seconds: int | None
     acted: bool = False
-    action: str | None = None
     checked: bool = True
 
 
@@ -192,7 +185,6 @@ class AutoSuspendController:
 
         self.state_file = self.state_dir / "last-action"
         self.notified_file = self.state_dir / "notified-levels"
-        self.ssh_prompt_file = self.state_dir / "ssh-prompt"
         self.lock_file = self.state_dir / "check.lock"
 
         self.samples_file = self.runtime_dir / "discharge-samples"
@@ -206,33 +198,20 @@ class AutoSuspendController:
         self.dismiss_notifications_bin = str(config["bins"]["dismissNotifications"])
         self.play_tone_bin = str(config["bins"].get("playTone") or "")
 
-        self.ssh_prompt_unit = str(config.get("sshPromptUnit") or "")
-        self.ssh_activity_defer_seconds = int(
-            config.get("sshActivityDeferSeconds", 600)
-        )
-        self.ssh_prompt_result_max_age_seconds = int(
-            config.get("sshPromptResultMaxAgeSeconds", 300)
-        )
-        self.critical_repeat_seconds = int(config.get("criticalRepeatSeconds", 180))
+        self.repeat_seconds = int(config.get("repeatSeconds", 180))
         self.event_check_interval_seconds = int(
             config.get("eventCheckIntervalSeconds", 15)
         )
 
-        self.low_level = int(config["lowLevel"])
-        self.critical_level = int(config["criticalLevel"])
-        self.low_energy_wh = (
-            float(config["lowEnergyWh"])
-            if config.get("lowEnergyWh") is not None
+        self.hibernate_level = int(config["hibernateLevel"])
+        self.hibernate_energy_wh = (
+            float(config["hibernateEnergyWh"])
+            if config.get("hibernateEnergyWh") is not None
             else None
         )
-        self.critical_energy_wh = (
-            float(config["criticalEnergyWh"])
-            if config.get("criticalEnergyWh") is not None
-            else None
-        )
-        self.critical_voltage = (
-            float(config["criticalVoltage"])
-            if config.get("criticalVoltage") is not None
+        self.hibernate_voltage = (
+            float(config["hibernateVoltage"])
+            if config.get("hibernateVoltage") is not None
             else None
         )
         self.emergency_energy_wh = (
@@ -258,8 +237,7 @@ class AutoSuspendController:
         pred = config.get("predictive", {})
         self.predictive_enable = bool(pred.get("enable", True))
         self.predictive_empty_percent = int(pred.get("emptyPercent", 5))
-        self.predictive_low_minutes = float(pred.get("lowMinutes", 6))
-        self.predictive_critical_minutes = float(pred.get("criticalMinutes", 3))
+        self.predictive_hibernate_minutes = float(pred.get("hibernateMinutes", 3))
         self.predictive_window_seconds = int(pred.get("windowSeconds", 120))
 
         poll = config.get("polling", {})
@@ -274,7 +252,6 @@ class AutoSuspendController:
 
         cd = config.get("countdown", {})
         self.countdown_enable = bool(cd.get("enable", True))
-        self.countdown_apply_to_low = bool(cd.get("applyToLowAction", True))
         self.countdown_replace_previous = bool(cd.get("replacePrevious", True))
         self.countdown_cancel_hysteresis = float(cd.get("cancelHysteresisSeconds", 30))
         self.countdown_cancel_confirm = float(cd.get("cancelConfirmSeconds", 5))
@@ -312,8 +289,7 @@ class AutoSuspendController:
 
         tone = config.get("hibernateTone", {})
         self.tone_enable = bool(tone.get("enable", True))
-        self.tone_volume = float(tone.get("volume", 0.7))
-        self.tone_play_on_low = bool(tone.get("playOnLowAction", False))
+        self.tone_volume = float(tone.get("volume", 0.85))
         self.tone_sound_file = str(tone.get("resolvedSoundFile") or "")
 
     def now(self) -> float:
@@ -345,7 +321,6 @@ class AutoSuspendController:
     def parse_upower_info(self, battery_path: str, text: str) -> BatteryReading:
         fields: dict[str, str] = {}
         for line in text.splitlines():
-            # Stop before history blocks which use indented timestamp lines.
             if line.strip().startswith("History ("):
                 break
             m = re.match(r"^\s*([a-zA-Z0-9_-]+):\s*(.+?)\s*$", line)
@@ -507,10 +482,6 @@ class AutoSuspendController:
         if proc.returncode != 0 and proc.stderr.strip():
             print(f"Tone playback warning: {proc.stderr.strip()}", flush=True)
 
-    def stop_ssh_prompt(self) -> None:
-        if self.ssh_prompt_unit:
-            self._run([self.systemctl_bin, "stop", "--no-block", self.ssh_prompt_unit])
-
     def _clear_runtime_tracking(self) -> None:
         for path in (
             self.samples_file,
@@ -524,12 +495,10 @@ class AutoSuspendController:
                 pass
 
     def reset_discharge_cycle(self) -> None:
-        self.stop_ssh_prompt()
         self.dismiss_notifications()
         for path in (
             self.state_file,
             self.notified_file,
-            self.ssh_prompt_file,
         ):
             try:
                 path.unlink()
@@ -619,59 +588,6 @@ class AutoSuspendController:
         if raw and raw.isdigit():
             return int(raw)
         return 0
-
-    def _ssh_prompt_is_deferred(self, now: float) -> bool:
-        if not self.ssh_prompt_unit:
-            return False
-        raw = _read_text_file(self.ssh_prompt_file)
-        if not raw:
-            return False
-        parts = raw.split()
-        if len(parts) >= 2 and parts[0] == "active" and parts[1].isdigit():
-            return (int(now) - int(parts[1])) < self.ssh_activity_defer_seconds
-        return False
-
-    def _ssh_prompt_allows_suspend(self, now: float) -> bool:
-        if not self.ssh_prompt_unit:
-            return True
-
-        raw = _read_text_file(self.ssh_prompt_file)
-        result = ""
-        result_time = 0
-        if raw:
-            parts = raw.split()
-            if len(parts) >= 2 and parts[1].isdigit():
-                result = parts[0]
-                result_time = int(parts[1])
-
-        age = int(now) - result_time
-        if result == "active" and age < self.ssh_activity_defer_seconds:
-            print(
-                f"SSH activity detected {age}s ago, deferring low-battery suspend",
-                flush=True,
-            )
-            return False
-        if result == "idle" and age < self.ssh_prompt_result_max_age_seconds:
-            try:
-                self.ssh_prompt_file.unlink()
-            except FileNotFoundError:
-                pass
-            return True
-
-        active_check = self._run(
-            [self.systemctl_bin, "is-active", "--quiet", self.ssh_prompt_unit]
-        )
-        if active_check.returncode == 0:
-            print("Waiting for SSH sessions to answer the suspend prompt", flush=True)
-            return False
-
-        try:
-            self.ssh_prompt_file.unlink()
-        except FileNotFoundError:
-            pass
-        print("Asking SSH sessions before low-battery suspend", flush=True)
-        self._run([self.systemctl_bin, "start", "--no-block", self.ssh_prompt_unit])
-        return False
 
     def _update_discharge_samples(
         self, now: float, percent_exact: float
@@ -771,17 +687,11 @@ class AutoSuspendController:
         self,
         step: CountdownStep,
         *,
-        action: str,
         remaining_seconds: int,
         reading: BatteryReading,
         minutes_left: float | None,
         reason: str,
     ) -> tuple[str, str]:
-        is_hibernate = action == "critical"
-        action_verb = "hibernate" if is_hibernate else "suspend-then-hibernate"
-        action_title = "Preemptive Hibernate" if is_hibernate else "Low-Battery Suspend"
-        urgent_title = "Hibernating" if is_hibernate else "Suspending"
-
         pct_str = str(reading.percentage_int)
         energy_str = _format_num(reading.energy_wh, 1)
         energy_full_str = _format_num(reading.energy_full_wh, 1)
@@ -795,8 +705,8 @@ class AutoSuspendController:
 
         values = {
             "seconds": remaining_seconds,
-            "action": action_verb,
-            "action_title": action_title,
+            "action": "hibernate",
+            "action_title": "Preemptive Hibernate",
             "percent": pct_str,
             "energy": energy_str,
             "energy_full": energy_full_str,
@@ -806,6 +716,7 @@ class AutoSuspendController:
             "reason": reason,
         }
 
+        title = ""
         if step.title:
             try:
                 title = step.title.format(**values)
@@ -814,17 +725,15 @@ class AutoSuspendController:
                     f"Invalid countdown title template ({exc}); using default",
                     flush=True,
                 )
-                title = ""
-        else:
-            title = ""
         if not title:
             if step.urgency == "critical" or remaining_seconds <= 10:
-                title = f"{urgent_title} in {remaining_seconds}s"
+                title = f"Hibernating in {remaining_seconds}s"
             elif remaining_seconds <= 15:
-                title = f"{action_title} Imminent ({remaining_seconds}s)"
+                title = f"Preemptive Hibernate Imminent ({remaining_seconds}s)"
             else:
-                title = f"{action_title} in {remaining_seconds}s"
+                title = f"Preemptive Hibernate in {remaining_seconds}s"
 
+        message = ""
         if step.message:
             try:
                 message = step.message.format(**values)
@@ -833,9 +742,6 @@ class AutoSuspendController:
                     f"Invalid countdown message template ({exc}); using default",
                     flush=True,
                 )
-                message = ""
-        else:
-            message = ""
         if not message:
             details: list[str] = [f"{pct_str}%"]
             if reading.energy_wh is not None:
@@ -851,7 +757,7 @@ class AutoSuspendController:
             if step.urgency == "critical" or remaining_seconds <= 10:
                 message = (
                     f"Battery critical ({detail_str}). "
-                    f"{urgent_title} in {remaining_seconds}s to preserve your session."
+                    f"Hibernating in {remaining_seconds}s to preserve your session."
                 )
             elif remaining_seconds <= 15:
                 message = f"Battery at {detail_str}. Save work or plug in power now."
@@ -872,7 +778,6 @@ class AutoSuspendController:
         now: float,
     ) -> CountdownStep | None:
         """Fire the most urgent unfired step whose breakpoint has been reached."""
-        # Pick the lowest (most urgent) step that has been crossed and not yet fired.
         candidate: CountdownStep | None = None
         for step in self.countdown_steps:
             if (
@@ -890,7 +795,6 @@ class AutoSuspendController:
 
         title, message = self._format_step_notification(
             candidate,
-            action=cd.action,
             remaining_seconds=display_seconds,
             reading=reading,
             minutes_left=minutes_left,
@@ -910,7 +814,6 @@ class AutoSuspendController:
         if candidate.play_tone:
             self.play_tone()
 
-        # Mark this step and all earlier (larger-seconds) steps as fired.
         for step in self.countdown_steps:
             if (
                 step.seconds_before_action >= candidate.seconds_before_action
@@ -920,14 +823,14 @@ class AutoSuspendController:
         cd.last_step_time = now
         cd.last_step_seconds = candidate.seconds_before_action
         print(
-            f"Countdown notification ({cd.action}, {candidate.seconds_before_action}s, "
+            f"Countdown notification (hibernate, {candidate.seconds_before_action}s, "
             f"urgency={candidate.urgency}, timeout={candidate.timeout_ms}ms): {title}",
             flush=True,
         )
         return candidate
 
     def _arm_deadline(self, cd: CountdownState, now: float) -> float:
-        """Compute a grace deadline when a threshold is breached."""
+        """Compute a grace deadline when a hibernate threshold is breached."""
         if cd.deadline is not None:
             return cd.deadline
 
@@ -949,22 +852,20 @@ class AutoSuspendController:
     def _compute_poll_interval(
         self,
         *,
-        seconds_to_action: float | None,
-        instant_seconds_to_action: float | None,
+        seconds_to_hibernate: float | None,
+        instant_seconds_to_hibernate: float | None,
         countdown_active: bool,
-        low_triggered: bool,
-        critical_triggered: bool,
+        hibernate_triggered: bool,
         reading: BatteryReading,
-        critical_energy_threshold: float,
+        hibernate_energy_threshold: float,
     ) -> int:
-        if countdown_active or critical_triggered:
+        if countdown_active or hibernate_triggered:
             return self.poll_countdown
 
-        # Use the most urgent projection between sustained and instantaneous draw.
-        best_eta: float | None = seconds_to_action
-        if instant_seconds_to_action is not None:
-            if best_eta is None or instant_seconds_to_action < best_eta:
-                best_eta = instant_seconds_to_action
+        best_eta: float | None = seconds_to_hibernate
+        if instant_seconds_to_hibernate is not None:
+            if best_eta is None or instant_seconds_to_hibernate < best_eta:
+                best_eta = instant_seconds_to_hibernate
 
         if best_eta is not None and best_eta <= self.poll_countdown_threshold:
             return self.poll_countdown
@@ -972,22 +873,19 @@ class AutoSuspendController:
         if best_eta is not None and best_eta <= self.poll_elevated_threshold:
             return self.poll_elevated
 
-        if low_triggered:
-            return self.poll_elevated
-
         if (
             reading.energy_wh is not None
-            and critical_energy_threshold > 0
-            and (reading.energy_wh - critical_energy_threshold)
+            and hibernate_energy_threshold > 0
+            and (reading.energy_wh - hibernate_energy_threshold)
             <= self.poll_energy_margin_wh
         ):
             return self.poll_elevated
 
         if (
-            self.critical_voltage is not None
+            self.hibernate_voltage is not None
             and reading.voltage_v is not None
             and reading.voltage_v > 0
-            and (reading.voltage_v - self.critical_voltage)
+            and (reading.voltage_v - self.hibernate_voltage)
             <= self.poll_voltage_margin_v
         ):
             return self.poll_elevated
@@ -1017,23 +915,19 @@ class AutoSuspendController:
         if reading.state != "discharging":
             print(
                 f"Battery is {reading.state} ({reading.percentage_int}%, "
-                f"{_format_num(reading.energy_wh)} Wh), not suspending",
+                f"{_format_num(reading.energy_wh)} Wh), not hibernating",
                 flush=True,
             )
             self.reset_discharge_cycle()
             return CheckOutcome(state=reading.state, poll_interval_seconds=None)
 
         now = self.now()
-        low_energy_threshold = self._calc_energy_threshold(
-            reading.energy_full_wh, self.low_level, self.low_energy_wh
-        )
-        critical_energy_threshold = self._calc_energy_threshold(
-            reading.energy_full_wh, self.critical_level, self.critical_energy_wh
+        hibernate_energy_threshold = self._calc_energy_threshold(
+            reading.energy_full_wh, self.hibernate_level, self.hibernate_energy_wh
         )
 
         # Predictive drain model (charge samples + smoothed instantaneous power draw).
-        predicted_low = False
-        predicted_critical = False
+        predicted_hibernate = False
         drain_per_min: float | None = None
         minutes_left: float | None = None
         instant_w: float | None = None
@@ -1064,7 +958,6 @@ class AutoSuspendController:
                 )
                 power_rate_pm = (sustained_w / reading.energy_full_wh) * 100.0 / 60.0
 
-            # Use the shorter (more conservative) estimate when both are available.
             if sample_min_left is not None and power_min_left is not None:
                 if power_min_left < sample_min_left:
                     minutes_left = power_min_left
@@ -1085,12 +978,11 @@ class AutoSuspendController:
                     f"until {self.predictive_empty_percent}%",
                     flush=True,
                 )
-                if minutes_left <= self.predictive_critical_minutes:
-                    predicted_critical = True
-                if minutes_left <= self.predictive_low_minutes:
-                    predicted_low = True
+                if minutes_left <= self.predictive_hibernate_minutes:
+                    predicted_hibernate = True
 
         last_action, last_action_time = self._read_last_action()
+        prior_hibernate = last_action in ("hibernate", "critical")
         last_resume = self._read_last_resume()
 
         voltage_part = (
@@ -1103,9 +995,9 @@ class AutoSuspendController:
             if reading.energy_rate_w is not None and reading.energy_rate_w > 0
             else ""
         )
-        crit_v_part = (
-            f", critical-voltage={_format_compact(self.critical_voltage)} V"
-            if self.critical_voltage is not None
+        hib_v_part = (
+            f", hibernate-voltage={_format_compact(self.hibernate_voltage)} V"
+            if self.hibernate_voltage is not None
             else ""
         )
         print(
@@ -1116,12 +1008,12 @@ class AutoSuspendController:
             flush=True,
         )
         print(
-            f"Thresholds: low={self.low_level}% ({low_energy_threshold:.4f} Wh), "
-            f"critical={self.critical_level}% ({critical_energy_threshold:.4f} Wh){crit_v_part}",
+            f"Thresholds: hibernate={self.hibernate_level}% "
+            f"({hibernate_energy_threshold:.4f} Wh){hib_v_part}",
             flush=True,
         )
 
-        # Standard percentage-level notifications (one per check, most urgent uncrossed level).
+        # Standard percentage-level reminders (one per check, most urgent uncrossed level).
         notified_levels: set[int] = set()
         if self.notified_file.is_file():
             for tok in self.notified_file.read_text(encoding="utf-8").split():
@@ -1143,11 +1035,11 @@ class AutoSuspendController:
                 self.reset_discharge_cycle()
                 return CheckOutcome(state=latest_state, poll_interval_seconds=None)
 
-            # Avoid sending a duplicate critical banner in the same tick that the
-            # escalating countdown notification is about to fire.
+            # Avoid sending a duplicate banner in the same tick that the escalating
+            # countdown notification fires at or below hibernateLevel.
             suppress_for_countdown = (
-                reading.percentage_int <= self.critical_level
-                and last_action != "critical"
+                reading.percentage_int <= self.hibernate_level
+                and not prior_hibernate
                 and self.countdown_enable
                 and bool(self.countdown_steps)
             )
@@ -1156,9 +1048,9 @@ class AutoSuspendController:
                     f"Battery crossed {notify_level}% threshold, sending notification",
                     flush=True,
                 )
-                if reading.percentage_int <= self.critical_level:
+                if reading.percentage_int <= self.hibernate_level:
                     urgency = "critical"
-                    if last_action == "critical":
+                    if prior_hibernate:
                         message = (
                             f"Battery critically low at {reading.percentage_int}%! "
                             "System will hibernate again in a few minutes unless plugged in."
@@ -1168,15 +1060,6 @@ class AutoSuspendController:
                             f"Battery critically low at {reading.percentage_int}%! "
                             "System will hibernate immediately."
                         )
-                elif reading.percentage_int <= self.low_level:
-                    urgency = "low"
-                    if last_action == "low":
-                        message = (
-                            f"Battery at {reading.percentage_int}%. "
-                            "Critical level will be reached soon."
-                        )
-                    else:
-                        message = f"Battery at {reading.percentage_int}%. System will suspend soon."
                 else:
                     urgency = "normal"
                     message = (
@@ -1184,6 +1067,7 @@ class AutoSuspendController:
                     )
 
                 self.send_notification("Low Battery", message, urgency)
+
             newly_marked = [
                 level
                 for level in self.notification_levels
@@ -1194,20 +1078,20 @@ class AutoSuspendController:
                     for level in newly_marked:
                         nf.write(f"{level}\n")
 
-        # Determine active triggers.
+        # Determine active hibernate triggers.
         cap_lower = reading.capacity_level.lower()
-        critical_by_level = cap_lower == "critical" or (
+        hibernate_by_level = cap_lower == "critical" or (
             reading.energy_wh is not None
-            and reading.energy_wh < critical_energy_threshold
+            and reading.energy_wh < hibernate_energy_threshold
         )
-        critical_by_voltage = (
-            self.critical_voltage is not None
+        hibernate_by_voltage = (
+            self.hibernate_voltage is not None
             and reading.voltage_v is not None
             and reading.voltage_v > 0
-            and reading.voltage_v <= self.critical_voltage
+            and reading.voltage_v <= self.hibernate_voltage
         )
-        critical_triggered = (
-            critical_by_level or critical_by_voltage or predicted_critical
+        hibernate_triggered = (
+            hibernate_by_level or hibernate_by_voltage or predicted_hibernate
         )
 
         emergency_triggered = False
@@ -1239,12 +1123,7 @@ class AutoSuspendController:
                 f"charge {reading.percentage_int}% <= emergency {self.emergency_level}%"
             )
 
-        low_by_level = cap_lower == "low" or (
-            reading.energy_wh is not None and reading.energy_wh < low_energy_threshold
-        )
-        low_triggered = low_by_level or predicted_low
-
-        # Estimate seconds until critical / low thresholds using sustained & instantaneous rates.
+        # Project seconds until preemptive hibernate using sustained & instantaneous rates.
         effective_watts: float | None = None
         if sustained_w is not None and sustained_w > 0:
             effective_watts = sustained_w
@@ -1253,26 +1132,27 @@ class AutoSuspendController:
             if effective_watts is None or sample_w > effective_watts:
                 effective_watts = sample_w
 
-        def project_seconds_to_threshold(
-            *,
-            target_energy_wh: float,
-            target_minutes_left: float,
-            watts: float | None,
-            pred_min_left: float | None,
+        def project_seconds(
+            *, watts: float | None, pred_min_left: float | None
         ) -> float | None:
             candidates: list[float] = []
             if pred_min_left is not None:
                 candidates.append(
-                    max(0.0, (pred_min_left - target_minutes_left) * 60.0)
+                    max(0.0, (pred_min_left - self.predictive_hibernate_minutes) * 60.0)
                 )
             if (
                 watts is not None
                 and watts > 0
                 and reading.energy_wh is not None
-                and target_energy_wh > 0
+                and hibernate_energy_threshold > 0
             ):
                 candidates.append(
-                    max(0.0, (reading.energy_wh - target_energy_wh) / watts * 3600.0)
+                    max(
+                        0.0,
+                        (reading.energy_wh - hibernate_energy_threshold)
+                        / watts
+                        * 3600.0,
+                    )
                 )
             if (
                 watts is not None
@@ -1286,54 +1166,25 @@ class AutoSuspendController:
                     reading.energy_full_wh * self.predictive_empty_percent / 100.0
                 )
                 sec_to_empty = max(0.0, (reading.energy_wh - empty_wh) / watts * 3600.0)
-                candidates.append(max(0.0, sec_to_empty - target_minutes_left * 60.0))
+                candidates.append(
+                    max(0.0, sec_to_empty - self.predictive_hibernate_minutes * 60.0)
+                )
             return min(candidates) if candidates else None
 
-        seconds_to_critical = project_seconds_to_threshold(
-            target_energy_wh=critical_energy_threshold,
-            target_minutes_left=self.predictive_critical_minutes,
-            watts=effective_watts,
-            pred_min_left=minutes_left,
+        seconds_to_hibernate = project_seconds(
+            watts=effective_watts, pred_min_left=minutes_left
         )
-        instant_seconds_to_critical = project_seconds_to_threshold(
-            target_energy_wh=critical_energy_threshold,
-            target_minutes_left=self.predictive_critical_minutes,
-            watts=instant_w,
-            pred_min_left=None,
+        instant_seconds_to_hibernate = project_seconds(
+            watts=instant_w, pred_min_left=None
         )
 
-        low_applicable = (
-            last_action not in ("low", "critical")
-            and self.countdown_apply_to_low
-            and not self._ssh_prompt_is_deferred(now)
-        )
-        seconds_to_low: float | None = None
-        instant_seconds_to_low: float | None = None
-        if low_applicable:
-            seconds_to_low = project_seconds_to_threshold(
-                target_energy_wh=low_energy_threshold,
-                target_minutes_left=self.predictive_low_minutes,
-                watts=effective_watts,
-                pred_min_left=minutes_left,
-            )
-            instant_seconds_to_low = project_seconds_to_threshold(
-                target_energy_wh=low_energy_threshold,
-                target_minutes_left=self.predictive_low_minutes,
-                watts=instant_w,
-                pred_min_left=None,
-            )
-
-        # Check critical repeat cooldown after resuming at critical charge.
+        # Check repeat cooldown after resuming while still at hibernate threshold.
         since = max(last_action_time, last_resume)
-        critical_in_cooldown = (
-            last_action == "critical"
-            and (int(now) - since) < self.critical_repeat_seconds
-        )
-        repeat_remaining = max(0.0, self.critical_repeat_seconds - (now - since))
+        in_cooldown = prior_hibernate and (int(now) - since) < self.repeat_seconds
+        repeat_remaining = max(0.0, self.repeat_seconds - (now - since))
 
-        # Helper to finalize sleep safely.
-        def execute_sleep(
-            action: str, verbs: list[str], reason_log: str, *, fast_drain_notice: bool
+        def execute_hibernate(
+            reason_log: str, *, fast_drain_notice: bool
         ) -> CheckOutcome:
             latest_state = self.current_state(reading)
             if latest_state != "discharging":
@@ -1362,30 +1213,27 @@ class AutoSuspendController:
                 self.send_notification(
                     "Low Battery",
                     f"Battery draining at {drain_per_min:.2f}%/min ({reading.percentage_int}%, "
-                    f"about {minutes_left:.1f} min left). Suspending now.",
+                    f"about {minutes_left:.1f} min left). Hibernating now.",
                     "critical",
                 )
 
-            if action == "critical" or self.tone_play_on_low:
-                self.play_tone()
-
+            self.play_tone()
             self.clear_countdown()
-            _atomic_write(self.state_file, f"{action} {int(now)}\n")
-            self._do_sleep(verbs)
+            _atomic_write(self.state_file, f"hibernate {int(now)}\n")
+            self._do_sleep(["hibernate", "suspend-then-hibernate", "suspend"])
             self.write_next_poll(self.poll_normal)
             return CheckOutcome(
                 state=reading.state,
                 poll_interval_seconds=self.poll_normal,
                 acted=True,
-                action=action,
             )
 
-        # ---- Branch 1: Critical triggered ----
-        if critical_triggered:
-            if critical_in_cooldown and not emergency_triggered:
+        # ---- Branch 1: Hibernate triggered ----
+        if hibernate_triggered:
+            if in_cooldown and not emergency_triggered:
                 print(
-                    f"Critical action ran or system resumed {int(now) - since}s ago; "
-                    f"repeating after {self.critical_repeat_seconds}s",
+                    f"Hibernate ran or system resumed {int(now) - since}s ago; "
+                    f"repeating after {self.repeat_seconds}s",
                     flush=True,
                 )
                 cd = self.load_countdown()
@@ -1393,10 +1241,7 @@ class AutoSuspendController:
                     max_step = self.countdown_steps[0].seconds_before_action
                     if repeat_remaining <= max_step:
                         if cd is None:
-                            cd = CountdownState(
-                                action="critical", reason="critical repeat"
-                            )
-                        cd.action = "critical"
+                            cd = CountdownState(reason="hibernate repeat")
                         cd.recovery_since = None
                         self._fire_countdown_step(
                             cd,
@@ -1407,33 +1252,29 @@ class AutoSuspendController:
                         )
                         self.save_countdown(cd)
                 poll_sec = self._compute_poll_interval(
-                    seconds_to_action=repeat_remaining,
-                    instant_seconds_to_action=repeat_remaining,
+                    seconds_to_hibernate=repeat_remaining,
+                    instant_seconds_to_hibernate=repeat_remaining,
                     countdown_active=cd is not None,
-                    low_triggered=low_triggered,
-                    critical_triggered=False,
+                    hibernate_triggered=False,
                     reading=reading,
-                    critical_energy_threshold=critical_energy_threshold,
+                    hibernate_energy_threshold=hibernate_energy_threshold,
                 )
                 self.write_next_poll(poll_sec)
                 return CheckOutcome(state=reading.state, poll_interval_seconds=poll_sec)
 
-            # Critical never waits for SSH sessions.
-            self.stop_ssh_prompt()
-
-            if critical_by_level:
+            if hibernate_by_level:
                 reason_log = (
                     f"Battery critical (capacity-level={reading.capacity_level} or "
-                    f"{_format_num(reading.energy_wh)} Wh < {critical_energy_threshold:.4f} Wh "
-                    f"[{self.critical_level}%]), hibernating"
+                    f"{_format_num(reading.energy_wh)} Wh < {hibernate_energy_threshold:.4f} Wh "
+                    f"[{self.hibernate_level}%]), hibernating"
                 )
-                short_reason = "critical battery level"
-            elif critical_by_voltage:
+                short_reason = "low battery energy"
+            elif hibernate_by_voltage:
                 reason_log = (
                     f"Battery voltage critical ({_format_compact(reading.voltage_v or 0.0)} V <= "
-                    f"{_format_compact(self.critical_voltage or 0.0)} V), hibernating"
+                    f"{_format_compact(self.hibernate_voltage or 0.0)} V), hibernating"
                 )
-                short_reason = "critical voltage sag"
+                short_reason = "voltage sag"
             else:
                 reason_log = (
                     f"Battery draining at {drain_per_min or 0.0:.2f}%/min, "
@@ -1456,24 +1297,19 @@ class AutoSuspendController:
                     timeout_ms=0,
                     replace_id=replace_id,
                 )
-                return execute_sleep(
-                    "critical",
-                    ["hibernate", "suspend-then-hibernate", "suspend"],
+                return execute_hibernate(
                     f"Emergency battery floor reached ({emergency_reason}), hibernating immediately",
                     fast_drain_notice=False,
                 )
 
             if not self.countdown_enable or not self.countdown_steps:
-                return execute_sleep(
-                    "critical",
-                    ["hibernate", "suspend-then-hibernate", "suspend"],
+                return execute_hibernate(
                     reason_log,
                     fast_drain_notice=(
-                        not critical_by_level and not critical_by_voltage
+                        not hibernate_by_level and not hibernate_by_voltage
                     ),
                 )
 
-            # Escalating countdown before preemptive hibernate.
             latest_state = self.current_state(reading)
             if latest_state != "discharging":
                 print(
@@ -1483,10 +1319,7 @@ class AutoSuspendController:
                 self.reset_discharge_cycle()
                 return CheckOutcome(state=latest_state, poll_interval_seconds=None)
 
-            cd = self.load_countdown() or CountdownState(
-                action="critical", reason=short_reason
-            )
-            cd.action = "critical"
+            cd = self.load_countdown() or CountdownState(reason=short_reason)
             cd.reason = short_reason
             cd.recovery_since = None
             deadline = self._arm_deadline(cd, now)
@@ -1501,12 +1334,7 @@ class AutoSuspendController:
             )
 
             if remaining <= 0.0:
-                return execute_sleep(
-                    "critical",
-                    ["hibernate", "suspend-then-hibernate", "suspend"],
-                    reason_log,
-                    fast_drain_notice=False,
-                )
+                return execute_hibernate(reason_log, fast_drain_notice=False)
 
             self.save_countdown(cd)
             print(
@@ -1519,110 +1347,8 @@ class AutoSuspendController:
                 state=reading.state, poll_interval_seconds=self.poll_countdown
             )
 
-        # ---- Branch 2: Low triggered ----
-        if low_triggered:
-            if last_action in ("low", "critical"):
-                print("Already suspended at low level, skipping", flush=True)
-                # Still check if we are approaching critical for countdown & polling!
-                return self._handle_approaching_or_idle(
-                    now=now,
-                    reading=reading,
-                    minutes_left=minutes_left,
-                    critical_energy_threshold=critical_energy_threshold,
-                    seconds_to_critical=seconds_to_critical,
-                    instant_seconds_to_critical=instant_seconds_to_critical,
-                    seconds_to_low=None,
-                    instant_seconds_to_low=None,
-                    low_triggered=True,
-                )
-
-            cd = self.load_countdown()
-            already_approved = bool(cd and cd.action == "low" and cd.ssh_approved)
-            if not already_approved and not self._ssh_prompt_allows_suspend(now):
-                poll_sec = self._compute_poll_interval(
-                    seconds_to_action=seconds_to_critical,
-                    instant_seconds_to_action=instant_seconds_to_critical,
-                    countdown_active=False,
-                    low_triggered=True,
-                    critical_triggered=False,
-                    reading=reading,
-                    critical_energy_threshold=critical_energy_threshold,
-                )
-                self.write_next_poll(poll_sec)
-                return CheckOutcome(state=reading.state, poll_interval_seconds=poll_sec)
-
-            if low_by_level:
-                reason_log = (
-                    f"Battery low (capacity-level={reading.capacity_level} or "
-                    f"{_format_num(reading.energy_wh)} Wh < {low_energy_threshold:.4f} Wh "
-                    f"[{self.low_level}%]), attempting suspend-then-hibernate"
-                )
-                short_reason = "low battery level"
-            else:
-                reason_log = (
-                    f"Battery draining at {drain_per_min or 0.0:.2f}%/min, "
-                    f"about {minutes_left or 0.0:.1f} min left, attempting suspend-then-hibernate"
-                )
-                short_reason = "rapid battery drain"
-
-            if (
-                not self.countdown_enable
-                or not self.countdown_apply_to_low
-                or not self.countdown_steps
-            ):
-                return execute_sleep(
-                    "low",
-                    ["suspend-then-hibernate", "hibernate", "suspend"],
-                    reason_log,
-                    fast_drain_notice=(not low_by_level),
-                )
-
-            latest_state = self.current_state(reading)
-            if latest_state != "discharging":
-                print(
-                    f"Battery is {latest_state}, cancelling discharge actions",
-                    flush=True,
-                )
-                self.reset_discharge_cycle()
-                return CheckOutcome(state=latest_state, poll_interval_seconds=None)
-
-            cd = cd or CountdownState(action="low", reason=short_reason)
-            cd.action = "low"
-            cd.reason = short_reason
-            cd.ssh_approved = True
-            cd.recovery_since = None
-            deadline = self._arm_deadline(cd, now)
-            remaining = max(0.0, deadline - now)
-
-            self._fire_countdown_step(
-                cd,
-                remaining,
-                reading=reading,
-                minutes_left=minutes_left,
-                now=now,
-            )
-
-            if remaining <= 0.0:
-                return execute_sleep(
-                    "low",
-                    ["suspend-then-hibernate", "hibernate", "suspend"],
-                    reason_log,
-                    fast_drain_notice=False,
-                )
-
-            self.save_countdown(cd)
-            print(
-                f"Low-battery suspend countdown active ({short_reason}): "
-                f"{remaining:.0f}s remaining",
-                flush=True,
-            )
-            self.write_next_poll(self.poll_countdown)
-            return CheckOutcome(
-                state=reading.state, poll_interval_seconds=self.poll_countdown
-            )
-
-        # ---- Branch 3: Above thresholds (approaching or healthy) ----
-        if cap_lower not in ("low", "critical") and last_action:
+        # ---- Branch 2: Above hibernate threshold (approaching or healthy) ----
+        if cap_lower != "critical" and last_action:
             print(
                 f"Battery recovered (capacity-level={reading.capacity_level}), clearing state",
                 flush=True,
@@ -1633,47 +1359,6 @@ class AutoSuspendController:
                 pass
             self.dismiss_notifications()
 
-        return self._handle_approaching_or_idle(
-            now=now,
-            reading=reading,
-            minutes_left=minutes_left,
-            critical_energy_threshold=critical_energy_threshold,
-            seconds_to_critical=seconds_to_critical,
-            instant_seconds_to_critical=instant_seconds_to_critical,
-            seconds_to_low=seconds_to_low,
-            instant_seconds_to_low=instant_seconds_to_low,
-            low_triggered=False,
-        )
-
-    def _handle_approaching_or_idle(
-        self,
-        *,
-        now: float,
-        reading: BatteryReading,
-        minutes_left: float | None,
-        critical_energy_threshold: float,
-        seconds_to_critical: float | None,
-        instant_seconds_to_critical: float | None,
-        seconds_to_low: float | None,
-        instant_seconds_to_low: float | None,
-        low_triggered: bool,
-    ) -> CheckOutcome:
-        # Select the nearest projected target action.
-        target_action = "critical"
-        seconds_to_action = seconds_to_critical
-        if seconds_to_low is not None and (
-            seconds_to_action is None or seconds_to_low < seconds_to_action
-        ):
-            target_action = "low"
-            seconds_to_action = seconds_to_low
-
-        instant_seconds_to_action = instant_seconds_to_critical
-        if instant_seconds_to_low is not None and (
-            instant_seconds_to_action is None
-            or instant_seconds_to_low < instant_seconds_to_action
-        ):
-            instant_seconds_to_action = instant_seconds_to_low
-
         cd = self.load_countdown()
         if self.countdown_enable and self.countdown_steps:
             max_step = self.countdown_steps[0].seconds_before_action
@@ -1681,7 +1366,7 @@ class AutoSuspendController:
                 self.countdown_lead_seconds + self.countdown_cancel_hysteresis
             )
 
-            if seconds_to_action is not None and seconds_to_action <= max_step:
+            if seconds_to_hibernate is not None and seconds_to_hibernate <= max_step:
                 latest_state = self.current_state(reading)
                 if latest_state != "discharging":
                     print(
@@ -1692,26 +1377,23 @@ class AutoSuspendController:
                     return CheckOutcome(state=latest_state, poll_interval_seconds=None)
 
                 if cd is None:
-                    cd = CountdownState(action=target_action, reason="projected drain")
+                    cd = CountdownState(reason="projected drain")
                 else:
-                    # Threshold is no longer breached; clear fixed deadline while keeping fired steps.
                     cd.deadline = None
-                    if target_action == "critical":
-                        cd.action = "critical"
                 cd.recovery_since = None
                 self._fire_countdown_step(
                     cd,
-                    seconds_to_action,
+                    seconds_to_hibernate,
                     reading=reading,
                     minutes_left=minutes_left,
                     now=now,
                 )
                 self.save_countdown(cd)
             elif cd is not None:
-                # Battery is no longer below threshold. Cancel countdown after sustained recovery.
                 cd.deadline = None
                 recovered = (
-                    seconds_to_action is None or seconds_to_action > cancel_threshold
+                    seconds_to_hibernate is None
+                    or seconds_to_hibernate > cancel_threshold
                 )
                 if recovered:
                     if cd.recovery_since is None:
@@ -1719,7 +1401,7 @@ class AutoSuspendController:
                         self.save_countdown(cd)
                     elif (now - cd.recovery_since) >= self.countdown_cancel_confirm:
                         print(
-                            "Battery drain recovered; cancelling preemptive sleep countdown",
+                            "Battery drain recovered; cancelling preemptive hibernate countdown",
                             flush=True,
                         )
                         replace_id = (
@@ -1745,13 +1427,12 @@ class AutoSuspendController:
                     self.save_countdown(cd)
 
         poll_sec = self._compute_poll_interval(
-            seconds_to_action=seconds_to_action,
-            instant_seconds_to_action=instant_seconds_to_action,
+            seconds_to_hibernate=seconds_to_hibernate,
+            instant_seconds_to_hibernate=instant_seconds_to_hibernate,
             countdown_active=cd is not None,
-            low_triggered=low_triggered,
-            critical_triggered=False,
+            hibernate_triggered=False,
             reading=reading,
-            critical_energy_threshold=critical_energy_threshold,
+            hibernate_energy_threshold=hibernate_energy_threshold,
         )
         self.write_next_poll(poll_sec)
         return CheckOutcome(state=reading.state, poll_interval_seconds=poll_sec)
@@ -1759,7 +1440,7 @@ class AutoSuspendController:
     def handle_power_state_event(
         self, *, run_check_inline: bool = False
     ) -> CheckOutcome:
-        """Handle a UPower device-changed event (mirrors handle-auto-suspend-power-state)."""
+        """Handle a UPower device-changed event."""
         reading = self.read_battery()
         if reading is None:
             return CheckOutcome(state=None, poll_interval_seconds=None)
@@ -1809,15 +1490,11 @@ class AutoSuspendController:
         if reading.state == previous_state:
             return CheckOutcome(state=reading.state, poll_interval_seconds=None)
 
-        # Transitioned off discharging: stop active checks/prompts and clear state.
         self._run([self.systemctl_bin, "stop", "auto-suspend-check.service"])
-        if self.ssh_prompt_unit:
-            self._run([self.systemctl_bin, "stop", self.ssh_prompt_unit])
         self.dismiss_notifications()
         for path in (
             self.state_file,
             self.notified_file,
-            self.ssh_prompt_file,
         ):
             try:
                 path.unlink()
@@ -1871,7 +1548,6 @@ class AutoSuspendController:
                 iterations += 1
 
                 if not events:
-                    # Adaptive polling tick while discharging.
                     outcome = self.check_once()
                     last_check_mono = time.monotonic()
                     if outcome.state and outcome.state != "discharging":
@@ -1880,7 +1556,6 @@ class AutoSuspendController:
 
                 chunk = proc.stdout.read()
                 if not chunk:
-                    # upower --monitor exited; let systemd restart us cleanly.
                     if proc.poll() is not None:
                         return proc.returncode or 1
                     continue
@@ -1910,7 +1585,7 @@ class AutoSuspendController:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
-        description="Adaptive battery auto-suspend controller"
+        description="Adaptive battery preemptive hibernate controller"
     )
     parser.add_argument(
         "--mode",

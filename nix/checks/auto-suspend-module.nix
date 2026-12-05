@@ -55,7 +55,7 @@ let
       exit
     fi
     if [ "$1" = "$TEST_SLEEP_IN_PROGRESS_VERB" ]; then
-      echo "Call to $1 failed: Action suspend-then-hibernate already in progress, refusing requested $1 operation." >&2
+      echo "Call to $1 failed: Action hibernate already in progress, refusing requested $1 operation." >&2
       exit 1
     fi
     case " $TEST_FAILING_VERBS " in
@@ -132,7 +132,6 @@ let
   '';
   noCountdown = {
     enable = false;
-    applyToLowAction = false;
     leadSeconds = null;
     replacePrevious = true;
     cancelHysteresisSeconds = 30;
@@ -142,48 +141,32 @@ let
   };
   checkBatteryScript = import ../../nixos-modules/auto-suspend-check-battery.nix {
     pkgs = testPkgs;
-    lowLevel = 20;
-    criticalLevel = 10;
+    hibernateLevel = 10;
     notificationLevels = [ 30 ];
-    countdown = noCountdown;
-    inherit dismissNotificationsScript sendNotificationScript;
-  };
-  checkBatteryWithPromptScript = import ../../nixos-modules/auto-suspend-check-battery.nix {
-    pkgs = testPkgs;
-    lowLevel = 20;
-    criticalLevel = 10;
-    notificationLevels = [ 30 ];
-    sshPromptUnit = "auto-suspend-ssh-prompt.service";
     countdown = noCountdown;
     inherit dismissNotificationsScript sendNotificationScript;
   };
   checkBatteryWithFloorsScript = import ../../nixos-modules/auto-suspend-check-battery.nix {
     pkgs = testPkgs;
-    lowLevel = 30;
-    criticalLevel = 20;
-    lowEnergyWh = 13.0;
-    criticalEnergyWh = 9.0;
-    criticalVoltage = 12.4;
+    hibernateLevel = 20;
+    hibernateEnergyWh = 9.0;
+    hibernateVoltage = 12.4;
     notificationLevels = [ 30 ];
-    sshPromptUnit = "auto-suspend-ssh-prompt.service";
     countdown = noCountdown;
     inherit dismissNotificationsScript sendNotificationScript;
   };
   checkBatteryCountdownScript = import ../../nixos-modules/auto-suspend-check-battery.nix {
     pkgs = testPkgs;
-    lowLevel = 30;
-    criticalLevel = 20;
-    lowEnergyWh = 13.0;
-    criticalEnergyWh = 9.0;
-    criticalVoltage = 12.4;
+    hibernateLevel = 20;
+    hibernateEnergyWh = 9.0;
+    hibernateVoltage = 12.4;
     emergencyEnergyWh = 8.2;
     emergencyVoltage = 12.0;
     notificationLevels = [ 30 ];
     hibernateTone = {
       enable = true;
-      volume = 0.7;
-      playOnLowAction = false;
-      resolvedSoundFile = "/fake/hibernate.wav";
+      volume = 0.85;
+      resolvedSoundFile = "/fake/goodbye-sweet-love.ogg";
     };
     inherit dismissNotificationsScript sendNotificationScript playToneScript;
   };
@@ -225,6 +208,7 @@ let
         system.stateVersion = "24.05";
         dev.johnrinehart.auto-suspend = {
           enable = true;
+          hibernateLevel = 20;
           polling = {
             normalIntervalSeconds = 45;
             elevatedIntervalSeconds = 4;
@@ -284,8 +268,8 @@ let
 in
 assert builtins.elem "multi-user.target" monitorService.wantedBy;
 assert monitorService.serviceConfig.Restart == "always";
-# UPower's backstop follows the module levels (defaults 15/10).
-assert evaluated.config.services.upower.percentageLow == 15;
+# UPower's backstop follows hibernateLevel (default 10 -> 20/10/5).
+assert evaluated.config.services.upower.percentageLow == 20;
 assert evaluated.config.services.upower.percentageCritical == 10;
 assert evaluated.config.services.upower.percentageAction == 5;
 assert evaluated.config.services.upower.criticalPowerAction == "Hibernate";
@@ -387,75 +371,25 @@ pkgs.runCommand "auto-suspend-module" { } ''
     ${handlePowerStateScript}
     test -e "$AUTO_SUSPEND_STATE_DIR/last-action"
     test -e "$AUTO_SUSPEND_STATE_DIR/notified-levels"
-    # Battery updates while discharging start a check...
     grep -Fx 'systemctl start --no-block auto-suspend-check.service' "$TEST_LOG"
     refute grep -q -e '^dismiss$' -e '^systemctl stop' "$TEST_LOG"
 
-    # ...but no more often than eventCheckIntervalSeconds.
     : > "$TEST_LOG"
     ${handlePowerStateScript}
     test ! -s "$TEST_LOG"
 
-    # Low level with SSH sessions: start the prompt unit and return at once.
-    reset_test
-    export TEST_POWER_MODE=discharging TEST_PERCENT=19
-    ${checkBatteryWithPromptScript}
-    grep -Fx 'systemctl start --no-block auto-suspend-ssh-prompt.service' "$TEST_LOG"
-    refute grep -qx 'systemctl \(suspend\|suspend-then-hibernate\|hibernate\)' "$TEST_LOG"
-    test ! -e "$AUTO_SUSPEND_STATE_DIR/last-action"
-
-    # A running prompt is not restarted, and does not block the check.
-    : > "$TEST_LOG"
-    export TEST_UNIT_ACTIVE=1
-    ${checkBatteryWithPromptScript}
-    refute grep -q '^systemctl start' "$TEST_LOG"
-
-    # Fresh activity defers the low action.
-    reset_test
-    export TEST_POWER_MODE=discharging TEST_PERCENT=19
-    echo "active $(date +%s)" > "$AUTO_SUSPEND_STATE_DIR/ssh-prompt"
-    ${checkBatteryWithPromptScript}
-    refute grep -q '^systemctl start' "$TEST_LOG"
-    refute grep -q 'suspend-then-hibernate' "$TEST_LOG"
-
-    # An idle answer lets the low action proceed and is consumed.
-    reset_test
-    export TEST_POWER_MODE=discharging TEST_PERCENT=19
-    echo "idle $(date +%s)" > "$AUTO_SUSPEND_STATE_DIR/ssh-prompt"
-    ${checkBatteryWithPromptScript}
-    grep -Fx 'systemctl suspend-then-hibernate' "$TEST_LOG"
-    test ! -e "$AUTO_SUSPEND_STATE_DIR/ssh-prompt"
-
-    # Critical stops a pending prompt and acts without waiting.
-    reset_test
-    export TEST_POWER_MODE=discharging TEST_PERCENT=9 TEST_UNIT_ACTIVE=1
-    ${checkBatteryWithPromptScript}
-    grep -Fx 'systemctl stop --no-block auto-suspend-ssh-prompt.service' "$TEST_LOG"
-    grep -q '^systemctl suspend-then-hibernate\|^systemctl hibernate' "$TEST_LOG"
-
-    # Fast drain above the low level: 40% -> 29% in 100 s is 6.6%/min,
-    # about 3.6 min until 5%, under lowMinutes (6).
+    # Fast drain above hibernateLevel: 40% -> 29% in 60 s is 11%/min,
+    # about 2.2 min until 5%, under hibernateMinutes (3) -> hibernates.
     reset_test
     export TEST_POWER_MODE=discharging
     mkdir -p "$AUTO_SUSPEND_RUNTIME_DIR"
     now=$(date +%s)
     export AUTO_SUSPEND_NOW="$now"
-    echo "$((now - 100)) 40" > "$AUTO_SUSPEND_RUNTIME_DIR/discharge-samples"
-    ${checkBatteryScript} | grep -F 'Draining 6.6'
-    grep -Fx 'systemctl suspend-then-hibernate' "$TEST_LOG"
-    grep -q '^notify Low Battery Battery draining at' "$TEST_LOG"
-    grep -q '^low [0-9]\+$' "$AUTO_SUSPEND_STATE_DIR/last-action"
-
-    # 40% -> 29% in 60 s is 11%/min, about 2.2 min left: critical, no prompt.
-    reset_test
-    export TEST_POWER_MODE=discharging TEST_UNIT_ACTIVE=1
-    mkdir -p "$AUTO_SUSPEND_RUNTIME_DIR"
-    now=$(date +%s)
-    export AUTO_SUSPEND_NOW="$now"
     echo "$((now - 60)) 40" > "$AUTO_SUSPEND_RUNTIME_DIR/discharge-samples"
-    ${checkBatteryWithPromptScript}
-    grep -Fx 'systemctl stop --no-block auto-suspend-ssh-prompt.service' "$TEST_LOG"
-    grep -q '^critical [0-9]\+$' "$AUTO_SUSPEND_STATE_DIR/last-action"
+    ${checkBatteryScript} | grep -F 'Draining 11.0'
+    grep -Fx 'systemctl hibernate' "$TEST_LOG"
+    grep -q '^notify Low Battery Battery draining at' "$TEST_LOG"
+    grep -q '^hibernate [0-9]\+$' "$AUTO_SUSPEND_STATE_DIR/last-action"
 
     # Samples under 45 s old, or older than a sleep gap, give no estimate.
     for age in 10 400; do
@@ -466,22 +400,13 @@ pkgs.runCommand "auto-suspend-module" { } ''
       ${checkBatteryScript}
       refute grep -qx 'systemctl \(suspend\|suspend-then-hibernate\|hibernate\)' "$TEST_LOG"
     done
-    # The stale sample was dropped; the current one was kept.
     test "$(wc -l < "$AUTO_SUSPEND_RUNTIME_DIR/discharge-samples")" = 1
-
-    # Low: a failed suspend-then-hibernate falls back to hibernate, not suspend.
-    reset_test
-    export TEST_POWER_MODE=discharging TEST_PERCENT=19 TEST_FAILING_VERBS=suspend-then-hibernate
-    ${checkBatteryScript}
-    grep -Fx 'systemctl hibernate' "$TEST_LOG"
-    refute grep -Fx 'systemctl suspend' "$TEST_LOG"
-    grep -q '^low [0-9]\+$' "$AUTO_SUSPEND_STATE_DIR/last-action"
 
     # A sleep already in progress counts as success: no fallback.
     reset_test
-    export TEST_POWER_MODE=discharging TEST_PERCENT=19 TEST_SLEEP_IN_PROGRESS_VERB=suspend-then-hibernate
+    export TEST_POWER_MODE=discharging TEST_PERCENT=9 TEST_SLEEP_IN_PROGRESS_VERB=hibernate
     ${checkBatteryScript} | grep -Fx 'A sleep operation is already in progress'
-    refute grep -Fx -e 'systemctl hibernate' -e 'systemctl suspend' "$TEST_LOG"
+    refute grep -Fx -e 'systemctl suspend-then-hibernate' -e 'systemctl suspend' "$TEST_LOG"
 
     # Plain suspend is the last resort, for hosts that cannot hibernate.
     reset_test
@@ -489,7 +414,7 @@ pkgs.runCommand "auto-suspend-module" { } ''
     ${checkBatteryScript}
     grep -Fx 'systemctl suspend' "$TEST_LOG"
 
-    # Critical hibernates directly.
+    # Preemptive hibernate calls systemctl hibernate directly.
     reset_test
     export TEST_POWER_MODE=discharging TEST_PERCENT=9
     ${checkBatteryScript}
@@ -504,17 +429,17 @@ pkgs.runCommand "auto-suspend-module" { } ''
     ${checkBatteryScript} | grep -F 'System slept during this check'
     refute grep -qx 'systemctl \(suspend\|suspend-then-hibernate\|hibernate\)' "$TEST_LOG"
 
-    # After a critical action, a resumed system gets criticalRepeatSeconds...
+    # After a hibernate action, a resumed system gets repeatSeconds...
     reset_test
     export TEST_POWER_MODE=discharging TEST_PERCENT=9
     mkdir -p "$AUTO_SUSPEND_RUNTIME_DIR"
     now=$(date +%s)
-    echo "critical $((now - 3600))" > "$AUTO_SUSPEND_STATE_DIR/last-action"
+    echo "hibernate $((now - 3600))" > "$AUTO_SUSPEND_STATE_DIR/last-action"
     echo $((now - 30)) > "$AUTO_SUSPEND_RUNTIME_DIR/last-resume"
     ${checkBatteryScript}
     refute grep -qx 'systemctl \(suspend\|suspend-then-hibernate\|hibernate\)' "$TEST_LOG"
 
-    # ...then the critical action repeats, also for the old one-word format.
+    # ...then repeats, including backward-compatible legacy "critical" state file format.
     echo $((now - 600)) > "$AUTO_SUSPEND_RUNTIME_DIR/last-resume"
     echo critical > "$AUTO_SUSPEND_STATE_DIR/last-action"
     : > "$TEST_LOG"
@@ -530,29 +455,19 @@ pkgs.runCommand "auto-suspend-module" { } ''
     exec 8>&-
     test ! -s "$TEST_LOG"
 
-    # Collapsed energy-full (26.86 Wh) with 8.04 Wh (30%): criticalEnergyWh (9 Wh)
-    # still hibernates immediately and stops any pending SSH prompt.
+    # Collapsed energy-full (26.86 Wh) with 8.04 Wh (30%): hibernateEnergyWh (9 Wh) hibernates.
     reset_test
-    export TEST_POWER_MODE=discharging TEST_PERCENT=30 TEST_ENERGY=8.04 TEST_ENERGY_FULL=26.86 TEST_VOLTAGE=15.0 TEST_UNIT_ACTIVE=1
+    export TEST_POWER_MODE=discharging TEST_PERCENT=30 TEST_ENERGY=8.04 TEST_ENERGY_FULL=26.86 TEST_VOLTAGE=15.0
     ${checkBatteryWithFloorsScript}
-    grep -Fx 'systemctl stop --no-block auto-suspend-ssh-prompt.service' "$TEST_LOG"
     grep -Fx 'systemctl hibernate' "$TEST_LOG"
 
-    # Collapsed energy-full with 12.0 Wh (45%): lowEnergyWh (13 Wh) triggers low.
+    # Pack voltage at or below hibernateVoltage hibernates even at 45%.
     reset_test
-    export TEST_POWER_MODE=discharging TEST_PERCENT=45 TEST_ENERGY=12.0 TEST_ENERGY_FULL=26.86 TEST_VOLTAGE=15.0
-    echo "idle $(date +%s)" > "$AUTO_SUSPEND_STATE_DIR/ssh-prompt"
-    ${checkBatteryWithFloorsScript}
-    grep -Fx 'systemctl suspend-then-hibernate' "$TEST_LOG"
-
-    # Pack voltage at or below criticalVoltage hibernates immediately even at 45%.
-    reset_test
-    export TEST_POWER_MODE=discharging TEST_PERCENT=45 TEST_ENERGY=20.0 TEST_ENERGY_FULL=44.0 TEST_VOLTAGE=12.3 TEST_UNIT_ACTIVE=1
+    export TEST_POWER_MODE=discharging TEST_PERCENT=45 TEST_ENERGY=20.0 TEST_ENERGY_FULL=44.0 TEST_VOLTAGE=12.3
     ${checkBatteryWithFloorsScript} | grep -F 'Battery voltage critical (12.3 V <= 12.4 V)'
-    grep -Fx 'systemctl stop --no-block auto-suspend-ssh-prompt.service' "$TEST_LOG"
     grep -Fx 'systemctl hibernate' "$TEST_LOG"
 
-    # Healthy voltage above criticalVoltage does not trigger critical.
+    # Healthy voltage and energy above floors do not trigger hibernate.
     reset_test
     export TEST_POWER_MODE=discharging TEST_PERCENT=45 TEST_ENERGY=20.0 TEST_ENERGY_FULL=44.0 TEST_VOLTAGE=14.5
     ${checkBatteryWithFloorsScript}
@@ -623,13 +538,12 @@ pkgs.runCommand "auto-suspend-module" { } ''
     ${checkBatteryCountdownScript}
     test "$(cat "$AUTO_SUSPEND_RUNTIME_DIR/next-poll-seconds")" = 30
 
-    # Heavy draw above lowEnergyWh (14.5 Wh, 45 W -> 120s to low, 440s to critical)
-    # accelerates polling from 30s to 5s immediately.
-    export TEST_ENERGY=14.5 TEST_ENERGY_RATE=45.0 AUTO_SUSPEND_NOW=10005
+    # Heavy draw projects hibernate within 300s (12 Wh at 45 W -> 240s to 9 Wh) -> polling accelerates to 5s.
+    export TEST_ENERGY=12.0 TEST_ENERGY_RATE=45.0 AUTO_SUSPEND_NOW=10005
     ${checkBatteryCountdownScript}
     test "$(cat "$AUTO_SUSPEND_RUNTIME_DIR/next-poll-seconds")" = 5
 
-    # Crossing critical energy (8.8 Wh < 9.0 Wh, above 8.2 Wh emergency) starts a 60s countdown.
+    # Crossing hibernateEnergyWh (8.8 Wh < 9.0 Wh, above 8.2 Wh emergency) starts a 60s countdown.
     : > "$TEST_LOG"
     export TEST_PERCENT=22 TEST_ENERGY=8.8 TEST_ENERGY_RATE=30.0 AUTO_SUSPEND_NOW=10100
     ${checkBatteryCountdownScript}
@@ -659,19 +573,19 @@ pkgs.runCommand "auto-suspend-module" { } ''
     grep -F 'notify Hibernating in 5s' "$TEST_LOG" | grep -F 'critical 0 42'
     refute grep -q '^systemctl hibernate' "$TEST_LOG"
 
-    # 0s remaining -> plays hibernate tone at configured volume, then hibernates.
+    # 0s remaining -> plays hibernate clip at configured volume, then hibernates.
     : > "$TEST_LOG"
     export AUTO_SUSPEND_NOW=10160
     ${checkBatteryCountdownScript}
-    grep -Fx 'tone /fake/hibernate.wav 0.700' "$TEST_LOG"
+    grep -Fx 'tone /fake/goodbye-sweet-love.ogg 0.850' "$TEST_LOG"
     grep -Fx 'systemctl hibernate' "$TEST_LOG"
 
-    # Emergency floor (8.1 Wh <= 8.2 Wh) bypasses remaining countdown, plays tone, and hibernates immediately.
+    # Emergency floor (8.1 Wh <= 8.2 Wh) bypasses remaining countdown, plays clip, and hibernates immediately.
     reset_test
     export TEST_POWER_MODE=discharging TEST_PERCENT=21 TEST_ENERGY=8.1 TEST_ENERGY_FULL=40.0 TEST_VOLTAGE=13.0 AUTO_SUSPEND_NOW=11000
     ${checkBatteryCountdownScript}
     grep -F 'notify Emergency Hibernate Now' "$TEST_LOG"
-    grep -Fx 'tone /fake/hibernate.wav 0.700' "$TEST_LOG"
+    grep -Fx 'tone /fake/goodbye-sweet-love.ogg 0.850' "$TEST_LOG"
     grep -Fx 'systemctl hibernate' "$TEST_LOG"
 
     # Adaptive handle-power-state tightens event spacing when next-poll-seconds is 1.

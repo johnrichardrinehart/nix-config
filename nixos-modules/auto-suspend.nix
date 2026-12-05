@@ -6,7 +6,6 @@
 }:
 let
   cfg = config.dev.johnrinehart.auto-suspend;
-  sshSessionLockCfg = config.dev.johnrinehart.sshSessionLock;
   notificationUser = config.dev.johnrinehart.users.primary;
 
   notificationIdsFile = "/var/lib/auto-suspend/notification-ids";
@@ -170,51 +169,18 @@ let
     fi
   '';
 
-  sshPromptEnabled = sshSessionLockCfg.enable;
-  sshPromptUnit = lib.optionalString sshPromptEnabled "auto-suspend-ssh-prompt.service";
-
-  # Runs outside auto-suspend-check.service, so checks keep running (and the
-  # critical action stays possible) while SSH sessions have time to answer.
-  sshPromptScript = pkgs.writeShellScript "auto-suspend-ssh-prompt" ''
-    set -u
-
-    confirm=${
-      lib.getExe (
-        pkgs.dev.johnrinehart.confirm-ssh-activity-before-suspend.override {
-          promptTimeoutSeconds = cfg.sshPromptTimeoutSeconds;
-        }
-      )
-    }
-    status=0
-    "$confirm" || status=$?
-
-    # Exit 1 means activity; any other failure must not block suspend.
-    result=idle
-    if [ "$status" -eq 1 ]; then
-      result=active
-    elif [ "$status" -ne 0 ]; then
-      echo "SSH prompt failed with status $status; treating sessions as idle"
-    fi
-
-    printf '%s %s\n' "$result" "$(${pkgs.coreutils}/bin/date +%s)" > /var/lib/auto-suspend/ssh-prompt
-    ${pkgs.systemd}/bin/systemctl start --no-block auto-suspend-check.service
-  '';
-
   sharedBatteryArgs = {
     inherit pkgs;
     inherit (cfg)
-      lowLevel
-      criticalLevel
-      lowEnergyWh
-      criticalEnergyWh
-      criticalVoltage
+      hibernateLevel
+      hibernateEnergyWh
+      hibernateVoltage
       emergencyEnergyWh
       emergencyVoltage
       emergencyLevel
       notificationLevels
-      sshActivityDeferSeconds
       predictive
-      criticalRepeatSeconds
+      repeatSeconds
       eventCheckIntervalSeconds
       polling
       countdown
@@ -223,15 +189,13 @@ let
       dismissNotificationsScript
       sendNotificationScript
       playToneScript
-      sshPromptUnit
       powerStateFile
       ;
     hibernateTone = {
-      inherit (cfg.hibernateTone) enable volume playOnLowAction;
-      inherit resolvedSoundFile;
+      inherit (cfg.hibernateTone) enable volume;
+      resolvedSoundFile = resolvedToneFile;
     };
   };
-  resolvedSoundFile = resolvedToneFile;
 
   checkBatteryScript = import ./auto-suspend-check-battery.nix (
     sharedBatteryArgs // { mode = "check"; }
@@ -266,56 +230,35 @@ let
 in
 {
   options.dev.johnrinehart.auto-suspend = {
-    enable = lib.mkEnableOption "automatic battery-based suspend";
+    enable = lib.mkEnableOption "automatic battery-based preemptive hibernation";
 
-    lowLevel = lib.mkOption {
-      type = lib.types.int;
-      default = 15;
-      description = ''
-        Battery percentage at which to suspend (default: 15%).
-        Internally converted to energy (Wh) based on battery capacity for more reliable detection.
-        Also triggers when UPower reports 'low' capacity-level.
-      '';
-    };
-
-    criticalLevel = lib.mkOption {
-      type = lib.types.int;
+    hibernateLevel = lib.mkOption {
+      type = lib.types.ints.between 2 90;
       default = 10;
       description = ''
-        Battery percentage at which to hibernate (default: 10%).
-        Internally converted to energy (Wh) based on battery capacity for more reliable detection.
-        Also triggers when UPower reports 'critical' capacity-level.
+        Battery percentage at which to preemptively hibernate (default: 10%).
+        Internally converted to energy (Wh) using `energy-full`. Also triggers
+        when UPower reports `critical` capacity-level.
       '';
     };
 
-    lowEnergyWh = lib.mkOption {
+    hibernateEnergyWh = lib.mkOption {
       type = lib.types.nullOr lib.types.number;
       default = null;
       description = ''
-        Optional absolute energy floor (Wh) for the low-battery action.
-        The effective low threshold is the larger of `lowLevel`% of
+        Optional absolute energy floor (Wh) for preemptive hibernation.
+        The effective hibernate threshold is the larger of `hibernateLevel`% of
         `energy-full` and this floor, preventing a collapsed `energy-full`
         reading on a worn battery from dragging the cutoff down.
       '';
     };
 
-    criticalEnergyWh = lib.mkOption {
-      type = lib.types.nullOr lib.types.number;
-      default = null;
-      description = ''
-        Optional absolute energy floor (Wh) for preemptive critical hibernation.
-        The effective critical threshold is the larger of `criticalLevel`% of
-        `energy-full` and this floor.
-      '';
-    };
-
-    criticalVoltage = lib.mkOption {
+    hibernateVoltage = lib.mkOption {
       type = lib.types.nullOr lib.types.number;
       default = null;
       description = ''
         Optional pack voltage floor (V) while discharging. At or below this
-        voltage, the system triggers critical hibernation without waiting for
-        the SSH prompt or percentage thresholds.
+        voltage, the system triggers preemptive hibernation.
       '';
     };
 
@@ -323,7 +266,7 @@ in
       type = lib.types.nullOr lib.types.number;
       default = null;
       description = ''
-        Optional hard energy floor (Wh) below `criticalEnergyWh`. At or below
+        Optional hard energy floor (Wh) below `hibernateEnergyWh`. At or below
         this floor, the system bypasses any remaining countdown delay, sends an
         urgent warning, plays the hibernate tone, and hibernates immediately.
       '';
@@ -333,7 +276,7 @@ in
       type = lib.types.nullOr lib.types.number;
       default = null;
       description = ''
-        Optional hard pack voltage floor (V) below `criticalVoltage`. At or
+        Optional hard pack voltage floor (V) below `hibernateVoltage`. At or
         below this voltage, the system bypasses any remaining countdown delay
         and hibernates immediately.
       '';
@@ -343,7 +286,7 @@ in
       type = lib.types.nullOr (lib.types.ints.between 0 100);
       default = null;
       description = ''
-        Optional hard battery percentage floor below `criticalLevel`. At or
+        Optional hard battery percentage floor below `hibernateLevel`. At or
         below this level, the system bypasses any remaining countdown delay and
         hibernates immediately.
       '';
@@ -365,7 +308,7 @@ in
         default = true;
         description = ''
           Also act on the discharge rate and sustained power draw. Each check
-          records the charge and power draw to project minutes left until
+          records charge and power draw to project minutes left until
           `emptyPercent`.
         '';
       };
@@ -379,16 +322,10 @@ in
         '';
       };
 
-      lowMinutes = lib.mkOption {
-        type = lib.types.ints.positive;
-        default = 6;
-        description = "Projected minutes left that trigger the low action (suspend-then-hibernate).";
-      };
-
-      criticalMinutes = lib.mkOption {
+      hibernateMinutes = lib.mkOption {
         type = lib.types.ints.positive;
         default = 3;
-        description = "Projected minutes left that trigger the critical action, without the SSH prompt.";
+        description = "Projected minutes left until `emptyPercent` that trigger preemptive hibernation.";
       };
 
       windowSeconds = lib.mkOption {
@@ -415,9 +352,9 @@ in
         type = lib.types.ints.positive;
         default = 5;
         description = ''
-          Polling interval in seconds when battery intervention is projected
-          soon (within `elevatedThresholdSeconds`, near energy or voltage
-          floors, or at low battery).
+          Polling interval in seconds when preemptive hibernation is projected
+          soon (within `elevatedThresholdSeconds` or near energy or voltage
+          floors).
         '';
       };
 
@@ -434,8 +371,8 @@ in
         type = lib.types.ints.positive;
         default = 300;
         description = ''
-          Projected seconds until sleep or hibernate at or below which polling
-          switches to `elevatedIntervalSeconds`.
+          Projected seconds until hibernate at or below which polling switches
+          to `elevatedIntervalSeconds`.
         '';
       };
 
@@ -443,9 +380,9 @@ in
         type = lib.types.nullOr lib.types.ints.positive;
         default = null;
         description = ''
-          Projected seconds until sleep or hibernate at or below which polling
-          switches to `countdownIntervalSeconds`. Defaults to 15 seconds above
-          the earliest countdown notification (minimum 75 seconds).
+          Projected seconds until hibernate at or below which polling switches
+          to `countdownIntervalSeconds`. Defaults to 15 seconds above the
+          earliest countdown notification (minimum 75 seconds).
         '';
       };
 
@@ -453,7 +390,7 @@ in
         type = lib.types.number;
         default = 2.0;
         description = ''
-          Energy margin in Wh above the effective critical threshold within
+          Energy margin in Wh above the effective hibernate threshold within
           which polling switches to `elevatedIntervalSeconds`.
         '';
       };
@@ -462,7 +399,7 @@ in
         type = lib.types.number;
         default = 0.4;
         description = ''
-          Voltage margin in V above `criticalVoltage` within which polling
+          Voltage margin in V above `hibernateVoltage` within which polling
           switches to `elevatedIntervalSeconds`.
         '';
       };
@@ -481,7 +418,7 @@ in
         default = 15;
         description = ''
           Minimum sample span in seconds before smoothed power draw triggers
-          predictive actions. Short CPU spikes still accelerate polling
+          predictive hibernation. Short CPU spikes still accelerate polling
           immediately without causing false hibernation.
         '';
       };
@@ -493,16 +430,7 @@ in
         default = true;
         description = ''
           Send a configurable sequence of escalating notifications before
-          preemptive hibernation (and optionally low-battery suspend).
-        '';
-      };
-
-      applyToLowAction = lib.mkOption {
-        type = lib.types.bool;
-        default = true;
-        description = ''
-          Also run the countdown notification sequence before low-battery
-          `suspend-then-hibernate` once SSH checks allow sleep.
+          preemptive hibernation.
         '';
       };
 
@@ -510,9 +438,9 @@ in
         type = lib.types.nullOr lib.types.ints.positive;
         default = null;
         description = ''
-          Grace countdown duration in seconds when a sleep or hibernate
-          threshold is crossed suddenly before approach notifications fired.
-          Defaults to the largest `secondsBeforeAction` in `notifications`.
+          Grace countdown duration in seconds when a hibernate threshold is
+          crossed suddenly before approach notifications fired. Defaults to the
+          largest `secondsBeforeAction` in `notifications`.
         '';
       };
 
@@ -529,8 +457,8 @@ in
         type = lib.types.ints.unsigned;
         default = 30;
         description = ''
-          Extra seconds above `leadSeconds` that projected time to action must
-          recover to before cancelling an active countdown.
+          Extra seconds above `leadSeconds` that projected time to hibernate
+          must recover to before cancelling an active countdown.
         '';
       };
 
@@ -558,7 +486,7 @@ in
             options = {
               secondsBeforeAction = lib.mkOption {
                 type = lib.types.ints.positive;
-                description = "Seconds before hibernate or suspend when this notification fires.";
+                description = "Seconds before hibernate when this notification fires.";
               };
               urgency = lib.mkOption {
                 type = lib.types.enum [
@@ -635,7 +563,7 @@ in
       enable = lib.mkOption {
         type = lib.types.bool;
         default = true;
-        description = "Play an audible tone right before preemptive hibernation.";
+        description = "Play an audible clip or tone right before preemptive hibernation.";
       };
 
       soundFile = lib.mkOption {
@@ -663,12 +591,6 @@ in
         type = lib.types.ints.positive;
         default = 5;
         description = "Maximum seconds to wait for tone playback before proceeding with hibernation.";
-      };
-
-      playOnLowAction = lib.mkOption {
-        type = lib.types.bool;
-        default = false;
-        description = "Also play the tone before low-battery `suspend-then-hibernate`.";
       };
 
       sampleRateHz = lib.mkOption {
@@ -726,12 +648,12 @@ in
       };
     };
 
-    criticalRepeatSeconds = lib.mkOption {
+    repeatSeconds = lib.mkOption {
       type = lib.types.ints.positive;
       default = 180;
       description = ''
-        After the critical action, how long a resumed system may run at
-        critical charge before it hibernates again. Gives time to plug in.
+        After preemptive hibernation, how long a resumed system may run below
+        hibernate thresholds before hibernating again. Gives time to plug in.
       '';
     };
 
@@ -740,28 +662,8 @@ in
       default = 15;
       description = ''
         Minimum spacing between battery checks started by UPower events in
-        normal polling mode. Adaptive polling can tighten this spacing when
-        intervention approaches.
-      '';
-    };
-
-    sshPromptTimeoutSeconds = lib.mkOption {
-      type = lib.types.ints.positive;
-      default = 120;
-      description = ''
-        How long SSH sessions may answer before a low-battery suspend, when
-        `dev.johnrinehart.sshSessionLock` is enabled. The prompt runs in its
-        own unit: checks continue meanwhile, and the critical action never
-        waits for it.
-      '';
-    };
-
-    sshActivityDeferSeconds = lib.mkOption {
-      type = lib.types.ints.unsigned;
-      default = 600;
-      description = ''
-        How long SSH activity found by the prompt defers the low-battery
-        suspend. The critical action ignores it.
+        normal polling mode. Adaptive polling tightens this spacing when
+        hibernation approaches.
       '';
     };
 
@@ -774,47 +676,30 @@ in
         5
       ];
       description = ''
-        Battery percentage levels that send notifications (default: [20 15 10 5]).
+        Battery percentage levels that send informational notifications.
         The module sends one notification for each level during a discharge cycle.
-        Warnings require a current discharging state.
-        It resets notified levels and dismisses warnings when charging starts.
-        It also dismisses active battery warnings after the system resumes.
+        Warnings require a current discharging state and reset on charging or resume.
       '';
       example = [
+        45
+        40
+        35
         30
+        25
         20
-        15
-        10
-        5
-        3
-        1
       ];
     };
-
   };
 
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        assertion = cfg.lowLevel > cfg.criticalLevel && cfg.criticalLevel > 1;
-        message = "dev.johnrinehart.auto-suspend: lowLevel must exceed criticalLevel, and criticalLevel must exceed 1.";
+        assertion = cfg.hibernateEnergyWh == null || cfg.hibernateEnergyWh > 0;
+        message = "dev.johnrinehart.auto-suspend: hibernateEnergyWh must be positive when set.";
       }
       {
-        assertion = cfg.lowEnergyWh == null || cfg.lowEnergyWh > 0;
-        message = "dev.johnrinehart.auto-suspend: lowEnergyWh must be positive when set.";
-      }
-      {
-        assertion = cfg.criticalEnergyWh == null || cfg.criticalEnergyWh > 0;
-        message = "dev.johnrinehart.auto-suspend: criticalEnergyWh must be positive when set.";
-      }
-      {
-        assertion =
-          cfg.lowEnergyWh == null || cfg.criticalEnergyWh == null || cfg.lowEnergyWh > cfg.criticalEnergyWh;
-        message = "dev.johnrinehart.auto-suspend: lowEnergyWh must exceed criticalEnergyWh when both are set.";
-      }
-      {
-        assertion = cfg.criticalVoltage == null || cfg.criticalVoltage > 0;
-        message = "dev.johnrinehart.auto-suspend: criticalVoltage must be positive when set.";
+        assertion = cfg.hibernateVoltage == null || cfg.hibernateVoltage > 0;
+        message = "dev.johnrinehart.auto-suspend: hibernateVoltage must be positive when set.";
       }
       {
         assertion = cfg.emergencyEnergyWh == null || cfg.emergencyEnergyWh > 0;
@@ -823,9 +708,9 @@ in
       {
         assertion =
           cfg.emergencyEnergyWh == null
-          || cfg.criticalEnergyWh == null
-          || cfg.emergencyEnergyWh < cfg.criticalEnergyWh;
-        message = "dev.johnrinehart.auto-suspend: emergencyEnergyWh must be lower than criticalEnergyWh when both are set.";
+          || cfg.hibernateEnergyWh == null
+          || cfg.emergencyEnergyWh < cfg.hibernateEnergyWh;
+        message = "dev.johnrinehart.auto-suspend: emergencyEnergyWh must be lower than hibernateEnergyWh when both are set.";
       }
       {
         assertion = cfg.emergencyVoltage == null || cfg.emergencyVoltage > 0;
@@ -834,13 +719,13 @@ in
       {
         assertion =
           cfg.emergencyVoltage == null
-          || cfg.criticalVoltage == null
-          || cfg.emergencyVoltage < cfg.criticalVoltage;
-        message = "dev.johnrinehart.auto-suspend: emergencyVoltage must be lower than criticalVoltage when both are set.";
+          || cfg.hibernateVoltage == null
+          || cfg.emergencyVoltage < cfg.hibernateVoltage;
+        message = "dev.johnrinehart.auto-suspend: emergencyVoltage must be lower than hibernateVoltage when both are set.";
       }
       {
-        assertion = cfg.emergencyLevel == null || cfg.emergencyLevel < cfg.criticalLevel;
-        message = "dev.johnrinehart.auto-suspend: emergencyLevel must be lower than criticalLevel when set.";
+        assertion = cfg.emergencyLevel == null || cfg.emergencyLevel < cfg.hibernateLevel;
+        message = "dev.johnrinehart.auto-suspend: emergencyLevel must be lower than hibernateLevel when set.";
       }
       {
         assertion =
@@ -885,43 +770,26 @@ in
       }
     ];
 
-    # UPower's own policy is the backstop if these checks fail to act. Its
-    # defaults (warn at 20/5%, hybrid-sleep at 2%) act too late for worn
-    # batteries that cut out early under load. Keep low > critical > action,
-    # as UPower expects.
+    # UPower's own policy is the backstop if these checks fail to act. Keep
+    # low > critical > action, as UPower expects.
     services.upower = {
       enable = true;
-      percentageLow = lib.mkDefault cfg.lowLevel;
-      percentageCritical = lib.mkDefault cfg.criticalLevel;
-      percentageAction = lib.mkDefault (lib.max 1 (cfg.criticalLevel - 5));
-      # Hibernate powers off after writing the image; HybridSleep would keep
-      # draining the battery in suspend. Hosts that cannot hibernate get
-      # UPower's PowerOff fallback either way.
+      percentageLow = lib.mkDefault (lib.min 95 (cfg.hibernateLevel + 10));
+      percentageCritical = lib.mkDefault cfg.hibernateLevel;
+      percentageAction = lib.mkDefault (lib.max 1 (cfg.hibernateLevel - 5));
       criticalPowerAction = lib.mkDefault "Hibernate";
     };
 
-    # Create state directory
     systemd.tmpfiles.rules = [
       "d /var/lib/auto-suspend 0755 root root -"
     ];
 
-    # Systemd service to check battery
     systemd.services.auto-suspend-check = {
-      description = "Check battery level and auto-suspend if needed";
+      description = "Check battery level and preemptively hibernate if needed";
       serviceConfig = {
         Type = "oneshot";
         ExecStart = "${checkBatteryScript}";
-        # Run as root to access systemctl suspend
         User = "root";
-      };
-    };
-
-    systemd.services.auto-suspend-ssh-prompt = lib.mkIf sshPromptEnabled {
-      description = "Ask SSH sessions before a low-battery suspend";
-      serviceConfig = {
-        # Simple, so `systemctl is-active` reports a running prompt.
-        Type = "simple";
-        ExecStart = "${sshPromptScript}";
       };
     };
 
@@ -934,7 +802,6 @@ in
       serviceConfig = {
         Type = "simple";
         RuntimeDirectory = "auto-suspend";
-        # Discharge samples, countdown state, and sleep stamps outlive monitor restarts.
         RuntimeDirectoryPreserve = "yes";
         ExecStart = "${powerMonitorScript}";
         Restart = "always";
@@ -957,7 +824,6 @@ in
       };
     };
 
-    # Timer to run the check periodically
     systemd.timers.auto-suspend-check = {
       description = "Timer for battery auto-suspend check";
       wantedBy = [ "timers.target" ];
