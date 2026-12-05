@@ -2,9 +2,10 @@
   pkgs,
   dismissNotificationsScript,
   stateDir ? "/var/lib/auto-suspend",
+  runtimeDir ? "/run/auto-suspend",
   powerStateFile ? "/run/auto-suspend/power-state",
   sshPromptUnit ? "",
-  # Minimum spacing between event-triggered battery checks.
+  # Minimum spacing between event-triggered battery checks in normal mode.
   eventCheckIntervalSeconds ? 15,
 }:
 
@@ -12,6 +13,7 @@ pkgs.writeShellScript "handle-auto-suspend-power-state" ''
   set -euo pipefail
 
   state_dir="''${AUTO_SUSPEND_STATE_DIR:-${stateDir}}"
+  runtime_dir="''${AUTO_SUSPEND_RUNTIME_DIR:-${runtimeDir}}"
   state_file="''${AUTO_SUSPEND_POWER_STATE_FILE:-${powerStateFile}}"
   battery_path=$(${pkgs.upower}/bin/upower -e | ${pkgs.gnugrep}/bin/grep -i battery | ${pkgs.coreutils}/bin/head -n1)
 
@@ -35,8 +37,7 @@ pkgs.writeShellScript "handle-auto-suspend-power-state" ''
   fi
 
   if [ "$state" = "discharging" ]; then
-    # UPower refreshes the battery every 10-30 s. Check on those updates
-    # rather than only on the timer: a busy laptop can lose 5% per minute.
+    # Use the adaptive poll interval when tighter than eventCheckIntervalSeconds.
     trigger_file="$state_file.last-check"
     now=$(${pkgs.coreutils}/bin/date +%s)
     last_check=0
@@ -46,7 +47,20 @@ pkgs.writeShellScript "handle-auto-suspend-power-state" ''
     case "$last_check" in
       "" | *[!0-9]*) last_check=0 ;;
     esac
-    if [ $((now - last_check)) -ge ${toString eventCheckIntervalSeconds} ]; then
+    min_spacing=${toString eventCheckIntervalSeconds}
+    next_poll_file="$runtime_dir/next-poll-seconds"
+    if [ -f "$next_poll_file" ]; then
+      adaptive_spacing=$(${pkgs.coreutils}/bin/cat "$next_poll_file")
+      case "$adaptive_spacing" in
+        "" | *[!0-9]*) ;;
+        *)
+          if [ "$adaptive_spacing" -gt 0 ] && [ "$adaptive_spacing" -lt "$min_spacing" ]; then
+            min_spacing="$adaptive_spacing"
+          fi
+          ;;
+      esac
+    fi
+    if [ "$state" != "$previous_state" ] || [ $((now - last_check)) -ge "$min_spacing" ]; then
       printf '%s\n' "$now" > "$trigger_file"
       ${pkgs.systemd}/bin/systemctl start --no-block auto-suspend-check.service
     fi
@@ -64,6 +78,13 @@ pkgs.writeShellScript "handle-auto-suspend-power-state" ''
     ${pkgs.systemd}/bin/systemctl stop "$ssh_prompt_unit" || true
   fi
   ${dismissNotificationsScript}
-  ${pkgs.coreutils}/bin/rm -f "$state_dir/last-action" "$state_dir/notified-levels" "$state_dir/ssh-prompt"
+  ${pkgs.coreutils}/bin/rm -f \
+    "$state_dir/last-action" \
+    "$state_dir/notified-levels" \
+    "$state_dir/ssh-prompt" \
+    "$runtime_dir/discharge-samples" \
+    "$runtime_dir/power-samples" \
+    "$runtime_dir/countdown.json" \
+    "$runtime_dir/next-poll-seconds"
   echo "Battery is $state; cancelled discharge actions and dismissed warnings"
 ''

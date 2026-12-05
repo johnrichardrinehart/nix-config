@@ -1,0 +1,519 @@
+#!/usr/bin/env python3
+"""Unit tests for auto-suspend adaptive polling, countdown notifications, and tone synthesis."""
+
+from __future__ import annotations
+
+import os
+import struct
+import tempfile
+import unittest
+import wave
+from pathlib import Path
+from unittest import mock
+
+import battery_monitor
+import generate_tone
+
+
+class ToneSynthesisTests(unittest.TestCase):
+    def test_synthesize_and_write_wav(self) -> None:
+        notes = [
+            {
+                "frequencyHz": 210.0,
+                "endFrequencyHz": 78.0,
+                "durationMs": 850,
+                "gapMs": 0,
+                "purrHz": 26.0,
+                "purrDepth": 0.42,
+            },
+        ]
+        samples = generate_tone.synthesize_samples(notes=notes, sample_rate_hz=48000)
+        # Total duration = 850 ms at 48 kHz = 40800 frames.
+        self.assertEqual(len(samples), 40800)
+        self.assertGreater(max(samples), 10000)
+        self.assertLess(min(samples), -10000)
+        # Starts and ends cleanly at zero (no click).
+        self.assertEqual(samples[0], 0)
+        self.assertEqual(samples[-1], 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wav_path = Path(tmp) / "tone.wav"
+            generate_tone.write_wav(wav_path, samples, sample_rate_hz=48000)
+            with wave.open(str(wav_path), "rb") as wf:
+                self.assertEqual(wf.getnchannels(), 1)
+                self.assertEqual(wf.getsampwidth(), 2)
+                self.assertEqual(wf.getframerate(), 48000)
+                self.assertEqual(wf.getnframes(), len(samples))
+                raw = wf.readframes(10)
+                decoded = struct.unpack("<10h", raw)
+                self.assertEqual(decoded[0], 0)
+
+
+class FakeAutoSuspendController(battery_monitor.AutoSuspendController):
+    """Test double that intercepts external binaries and clock deterministically."""
+
+    def __init__(
+        self, config: dict, *, reading: battery_monitor.BatteryReading, now_ts: float
+    ) -> None:
+        super().__init__(config)
+        self.fake_reading = reading
+        self.fake_now = now_ts
+        self.notifications: list[dict] = []
+        self.dismiss_count = 0
+        self.tones: list[tuple[str, float]] = []
+        self.systemctl_calls: list[list[str]] = []
+        self.next_notif_id = 100
+
+    def now(self) -> float:
+        return self.fake_now
+
+    def read_battery(
+        self, battery_path: str | None = None
+    ) -> battery_monitor.BatteryReading | None:
+        del battery_path
+        return self.fake_reading
+
+    def current_state(self, reading: battery_monitor.BatteryReading) -> str:
+        del reading
+        return self.fake_reading.state
+
+    def send_notification(
+        self,
+        title: str,
+        message: str,
+        urgency: str,
+        *,
+        timeout_ms: int | None = None,
+        replace_id: str | None = None,
+    ) -> str | None:
+        notif_id = replace_id if replace_id else str(self.next_notif_id)
+        if not replace_id:
+            self.next_notif_id += 1
+        self.notifications.append(
+            {
+                "id": notif_id,
+                "title": title,
+                "message": message,
+                "urgency": urgency,
+                "timeout_ms": timeout_ms,
+                "replace_id": replace_id,
+            }
+        )
+        return notif_id
+
+    def dismiss_notifications(self) -> None:
+        self.dismiss_count += 1
+
+    def play_tone(self) -> None:
+        if self.tone_enable and self.tone_volume > 0:
+            self.tones.append((self.tone_sound_file, self.tone_volume))
+
+    def _run(self, args: list[str], *, check: bool = False, capture: bool = True):
+        del check, capture
+        self.systemctl_calls.append(args)
+
+        class Result:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        return Result()
+
+
+def _base_config(tmp: Path) -> dict:
+    return {
+        "stateDir": str(tmp / "state"),
+        "runtimeDir": str(tmp / "run"),
+        "powerStateFile": str(tmp / "run" / "power-state"),
+        "sysfsDir": str(tmp / "sysfs"),
+        "lowLevel": 30,
+        "criticalLevel": 20,
+        "lowEnergyWh": 13.0,
+        "criticalEnergyWh": 9.0,
+        "criticalVoltage": 12.4,
+        "emergencyEnergyWh": 8.2,
+        "emergencyVoltage": 12.0,
+        "emergencyLevel": None,
+        "notificationLevels": [45, 40, 35, 30, 25, 20],
+        "sshPromptUnit": "",
+        "sshActivityDeferSeconds": 600,
+        "sshPromptResultMaxAgeSeconds": 300,
+        "criticalRepeatSeconds": 180,
+        "eventCheckIntervalSeconds": 15,
+        "predictive": {
+            "enable": True,
+            "emptyPercent": 10,
+            "lowMinutes": 6,
+            "criticalMinutes": 3,
+            "windowSeconds": 120,
+        },
+        "polling": {
+            "normalIntervalSeconds": 30,
+            "elevatedIntervalSeconds": 5,
+            "countdownIntervalSeconds": 1,
+            "elevatedThresholdSeconds": 300,
+            "countdownThresholdSeconds": None,
+            "energyMarginWh": 2.0,
+            "voltageMarginV": 0.4,
+            "powerSmoothingWindowSeconds": 20,
+            "minPowerSustainedSeconds": 15,
+        },
+        "countdown": {
+            "enable": True,
+            "applyToLowAction": False,
+            "leadSeconds": None,
+            "replacePrevious": True,
+            "cancelHysteresisSeconds": 30,
+            "cancelConfirmSeconds": 5,
+            "notifyOnCancel": True,
+            "notifications": [
+                {"secondsBeforeAction": 60, "urgency": "low", "timeoutMs": 15000},
+                {"secondsBeforeAction": 30, "urgency": "normal", "timeoutMs": 15000},
+                {"secondsBeforeAction": 15, "urgency": "normal", "timeoutMs": 12000},
+                {"secondsBeforeAction": 5, "urgency": "critical", "timeoutMs": 0},
+            ],
+        },
+        "hibernateTone": {
+            "enable": True,
+            "volume": 0.75,
+            "playOnLowAction": False,
+            "resolvedSoundFile": "/nix/store/fake-tone.wav",
+        },
+        "bins": {
+            "upower": "/bin/upower",
+            "systemctl": "/bin/systemctl",
+            "sendNotification": "/bin/notify",
+            "dismissNotifications": "/bin/dismiss",
+            "playTone": "/bin/play-tone",
+        },
+    }
+
+
+def _reading(
+    *,
+    state: str = "discharging",
+    percentage: float = 50.0,
+    energy_wh: float = 20.0,
+    energy_full_wh: float = 40.0,
+    energy_rate_w: float | None = 10.0,
+    voltage_v: float | None = 15.0,
+    capacity_level: str = "Normal",
+) -> battery_monitor.BatteryReading:
+    return battery_monitor.BatteryReading(
+        battery_path="/org/freedesktop/UPower/devices/battery_BAT1",
+        native_path="BAT1",
+        state=state,
+        percentage=percentage,
+        capacity_level=capacity_level,
+        energy_wh=energy_wh,
+        energy_full_wh=energy_full_wh,
+        energy_rate_w=energy_rate_w,
+        voltage_v=voltage_v,
+        source="sysfs",
+    )
+
+
+class BatteryMonitorTests(unittest.TestCase):
+    def setUp(self) -> None:
+        clean_env = {
+            k: v for k, v in os.environ.items() if not k.startswith("AUTO_SUSPEND_")
+        }
+        self._env_patch = mock.patch.dict(os.environ, clean_env, clear=True)
+        self._env_patch.start()
+        self.addCleanup(self._env_patch.stop)
+
+    def test_adaptive_polling_tiers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _base_config(Path(tmp))
+            # Comfortable battery at 10 W: ~3960s to critical -> normal 30s polling.
+            ctrl = FakeAutoSuspendController(
+                cfg, reading=_reading(energy_wh=20.0, energy_rate_w=10.0), now_ts=1000
+            )
+            out = ctrl.check_once()
+            self.assertEqual(out.poll_interval_seconds, 30)
+
+            # Heavy CPU spike at 60 W with 13.5 Wh (above 13 Wh low floor):
+            # (13.5 - 9.0) / 60 * 3600 = 270s <= 300s -> elevated 5s immediately!
+            ctrl.fake_reading = _reading(
+                percentage=34, energy_wh=13.5, energy_rate_w=60.0
+            )
+            ctrl.fake_now = 1005
+            out = ctrl.check_once()
+            self.assertEqual(out.poll_interval_seconds, 5)
+
+            # Voltage approaches criticalVoltage (12.4 + 0.3 = 12.7 V <= 12.8 V margin) -> elevated 5s.
+            ctrl.fake_reading = _reading(
+                percentage=50, energy_wh=20.0, energy_rate_w=10.0, voltage_v=12.7
+            )
+            ctrl.fake_now = 1010
+            out = ctrl.check_once()
+            self.assertEqual(out.poll_interval_seconds, 5)
+
+            # Already acted on low; approaching critical countdown window:
+            # 9.8 Wh at 45 W -> (9.8 - 9.0) / 45 * 3600 = 64s <= 75s -> countdown 1s polling!
+            ctrl.state_file.write_text("low 900\n", encoding="utf-8")
+            ctrl.fake_reading = _reading(
+                percentage=25, energy_wh=9.8, energy_rate_w=45.0
+            )
+            ctrl.fake_now = 1015
+            out = ctrl.check_once()
+            self.assertEqual(out.poll_interval_seconds, 1)
+
+    def test_gradual_approach_escalating_notifications_and_tone(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _base_config(Path(tmp))
+            # Mark percentage notifications already sent so we inspect countdown notifications cleanly.
+            ctrl = FakeAutoSuspendController(
+                cfg,
+                reading=_reading(percentage=26, energy_wh=10.2, energy_rate_w=36.0),
+                now_ts=1000,
+            )
+            ctrl.state_dir.mkdir(parents=True, exist_ok=True)
+            ctrl.state_file.write_text("low 900\n", encoding="utf-8")
+            # Seed sustained power draw over 20s (36 W = 0.01 Wh/s -> 0.6 Wh = 60s).
+            for dt, e in ((0, 10.2), (10, 10.1), (20, 10.0)):
+                ctrl.fake_now = 1000 + dt
+                ctrl.fake_reading = _reading(
+                    percentage=26, energy_wh=e, energy_rate_w=36.0
+                )
+                ctrl.check_once()
+            ctrl.notifications.clear()
+
+            # 9.60 Wh -> 60s to 9.00 Wh at 36 W -> Step 1 (low, 15000ms).
+            ctrl.fake_now = 1040
+            ctrl.fake_reading = _reading(
+                percentage=26, energy_wh=9.60, energy_rate_w=36.0
+            )
+            out = ctrl.check_once()
+            self.assertFalse(out.acted)
+            self.assertEqual(out.poll_interval_seconds, 1)
+            self.assertEqual(len(ctrl.notifications), 1)
+            self.assertEqual(ctrl.notifications[-1]["urgency"], "low")
+            self.assertEqual(ctrl.notifications[-1]["timeout_ms"], 15000)
+            first_id = ctrl.notifications[-1]["id"]
+
+            # 9.30 Wh -> 30s to 9.00 Wh -> Step 2 (normal, 15000ms, replaces previous).
+            ctrl.fake_now = 1070
+            ctrl.fake_reading = _reading(
+                percentage=26, energy_wh=9.30, energy_rate_w=36.0
+            )
+            out = ctrl.check_once()
+            self.assertFalse(out.acted)
+            self.assertEqual(len(ctrl.notifications), 2)
+            self.assertEqual(ctrl.notifications[-1]["urgency"], "normal")
+            self.assertEqual(ctrl.notifications[-1]["timeout_ms"], 15000)
+            self.assertEqual(ctrl.notifications[-1]["replace_id"], first_id)
+
+            # 9.15 Wh -> 15s to 9.00 Wh -> Step 3 (normal, 12000ms).
+            ctrl.fake_now = 1085
+            ctrl.fake_reading = _reading(
+                percentage=26, energy_wh=9.15, energy_rate_w=36.0
+            )
+            out = ctrl.check_once()
+            self.assertFalse(out.acted)
+            self.assertEqual(len(ctrl.notifications), 3)
+            self.assertEqual(ctrl.notifications[-1]["urgency"], "normal")
+            self.assertEqual(ctrl.notifications[-1]["timeout_ms"], 12000)
+
+            # 9.05 Wh -> 5s to 9.00 Wh -> Step 4 (critical, persistent timeout 0).
+            ctrl.fake_now = 1095
+            ctrl.fake_reading = _reading(
+                percentage=26, energy_wh=9.05, energy_rate_w=36.0
+            )
+            out = ctrl.check_once()
+            self.assertFalse(out.acted)
+            self.assertEqual(len(ctrl.notifications), 4)
+            self.assertEqual(ctrl.notifications[-1]["urgency"], "critical")
+            self.assertEqual(ctrl.notifications[-1]["timeout_ms"], 0)
+            self.assertEqual(ctrl.tones, [])
+
+            # 5 seconds later at 8.99 Wh (< 9.0 Wh critical) -> plays tone and hibernates immediately!
+            ctrl.fake_now = 1100
+            ctrl.fake_reading = _reading(
+                percentage=26, energy_wh=8.99, energy_rate_w=36.0
+            )
+            out = ctrl.check_once()
+            self.assertTrue(out.acted)
+            self.assertEqual(out.action, "critical")
+            self.assertEqual(ctrl.tones, [("/nix/store/fake-tone.wav", 0.75)])
+            self.assertIn(["/bin/systemctl", "hibernate"], ctrl.systemctl_calls)
+
+    def test_sudden_critical_runs_grace_countdown_then_hibernates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _base_config(Path(tmp))
+            # Unplugged directly at 8.8 Wh (< 9.0 Wh critical, > 8.2 Wh emergency).
+            ctrl = FakeAutoSuspendController(
+                cfg,
+                reading=_reading(percentage=22, energy_wh=8.8, energy_rate_w=20.0),
+                now_ts=2000,
+            )
+            # t=0: arms 60s countdown, fires 60s low notification, does not hibernate yet.
+            out = ctrl.check_once()
+            self.assertFalse(out.acted)
+            self.assertEqual(out.poll_interval_seconds, 1)
+            countdown_notifs = [
+                n for n in ctrl.notifications if "Hibernate" in n["title"]
+            ]
+            self.assertEqual(len(countdown_notifs), 1)
+            self.assertEqual(countdown_notifs[0]["urgency"], "low")
+
+            # t=30: fires 30s normal notification.
+            ctrl.fake_now = 2030
+            out = ctrl.check_once()
+            self.assertFalse(out.acted)
+            self.assertEqual(ctrl.notifications[-1]["urgency"], "normal")
+
+            # t=45: fires 15s normal notification.
+            ctrl.fake_now = 2045
+            out = ctrl.check_once()
+            self.assertFalse(out.acted)
+            self.assertEqual(ctrl.notifications[-1]["urgency"], "normal")
+            self.assertEqual(ctrl.notifications[-1]["timeout_ms"], 12000)
+
+            # t=55: fires 5s critical notification.
+            ctrl.fake_now = 2055
+            out = ctrl.check_once()
+            self.assertFalse(out.acted)
+            self.assertEqual(ctrl.notifications[-1]["urgency"], "critical")
+            self.assertEqual(ctrl.notifications[-1]["timeout_ms"], 0)
+            self.assertEqual(ctrl.tones, [])
+
+            # t=60: plays tone and hibernates.
+            ctrl.fake_now = 2060
+            out = ctrl.check_once()
+            self.assertTrue(out.acted)
+            self.assertEqual(ctrl.tones, [("/nix/store/fake-tone.wav", 0.75)])
+            self.assertIn(["/bin/systemctl", "hibernate"], ctrl.systemctl_calls)
+
+    def test_emergency_floor_bypasses_countdown_and_plays_tone(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _base_config(Path(tmp))
+            ctrl = FakeAutoSuspendController(
+                cfg,
+                reading=_reading(
+                    percentage=21, energy_wh=8.1, energy_rate_w=30.0, voltage_v=12.5
+                ),
+                now_ts=3000,
+            )
+            out = ctrl.check_once()
+            self.assertTrue(out.acted)
+            self.assertEqual(out.action, "critical")
+            self.assertEqual(ctrl.tones, [("/nix/store/fake-tone.wav", 0.75)])
+            self.assertIn(["/bin/systemctl", "hibernate"], ctrl.systemctl_calls)
+            self.assertTrue(
+                any("Emergency Hibernate Now" in n["title"] for n in ctrl.notifications)
+            )
+
+    def test_load_drop_cancels_countdown_after_confirm_window(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _base_config(Path(tmp))
+            # Voltage sag triggers countdown at 14 Wh (above energy floor).
+            ctrl = FakeAutoSuspendController(
+                cfg,
+                reading=_reading(
+                    percentage=35, energy_wh=14.0, energy_rate_w=45.0, voltage_v=12.3
+                ),
+                now_ts=4000,
+            )
+            out = ctrl.check_once()
+            self.assertFalse(out.acted)
+            self.assertTrue(ctrl.countdown_file.is_file())
+
+            # User kills heavy workload: voltage bounces to 14.8V and draw drops to 8W.
+            ctrl.fake_reading = _reading(
+                percentage=35, energy_wh=14.0, energy_rate_w=8.0, voltage_v=14.8
+            )
+            ctrl.fake_now = 4005
+            ctrl.check_once()
+            # Not cancelled on the very first recovery sample (confirm window = 5s).
+            self.assertTrue(ctrl.countdown_file.is_file())
+
+            ctrl.fake_now = 4010
+            ctrl.check_once()
+            self.assertFalse(ctrl.countdown_file.is_file())
+            self.assertTrue(
+                any(
+                    "Preemptive Hibernate Cancelled" in n["title"]
+                    for n in ctrl.notifications
+                )
+            )
+            self.assertEqual(ctrl.systemctl_calls, [])
+
+    def test_sysfs_charge_now_overlay(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = _base_config(tmp_path)
+            bat_dir = tmp_path / "sysfs" / "BAT1"
+            bat_dir.mkdir(parents=True)
+            (bat_dir / "status").write_text("Discharging\n", encoding="utf-8")
+            (bat_dir / "capacity").write_text("44\n", encoding="utf-8")
+            (bat_dir / "capacity_level").write_text("Normal\n", encoding="utf-8")
+            (bat_dir / "charge_now").write_text("1000000\n", encoding="utf-8")
+            (bat_dir / "charge_full").write_text("2500000\n", encoding="utf-8")
+            (bat_dir / "current_now").write_text("2000000\n", encoding="utf-8")
+            (bat_dir / "voltage_min_design").write_text("15400000\n", encoding="utf-8")
+            (bat_dir / "voltage_now").write_text("14200000\n", encoding="utf-8")
+
+            ctrl = battery_monitor.AutoSuspendController(cfg)
+            base = battery_monitor.BatteryReading(
+                battery_path="/org/freedesktop/UPower/devices/battery_BAT1",
+                native_path="BAT1",
+                state="charging",
+                percentage=99.0,
+                capacity_level="Normal",
+                energy_wh=50.0,
+                energy_full_wh=50.0,
+                energy_rate_w=0.0,
+                voltage_v=17.0,
+            )
+            live = ctrl._overlay_sysfs(base)
+            self.assertEqual(live.source, "sysfs")
+            self.assertEqual(live.state, "discharging")
+            self.assertEqual(live.percentage_int, 44)
+            self.assertAlmostEqual(live.energy_wh or 0.0, 15.4, places=3)
+            self.assertAlmostEqual(live.energy_full_wh or 0.0, 38.5, places=3)
+            self.assertAlmostEqual(live.energy_rate_w or 0.0, 30.8, places=3)
+            self.assertAlmostEqual(live.voltage_v or 0.0, 14.2, places=3)
+
+    def test_custom_step_templates_and_bad_template_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _base_config(Path(tmp))
+            cfg["countdown"]["notifications"] = [
+                {
+                    "secondsBeforeAction": 45,
+                    "urgency": "low",
+                    "timeoutMs": 9000,
+                    "title": "Custom {seconds}s ({percent}%)",
+                    "message": "Power {power}W, {energy}Wh",
+                    "playTone": True,
+                },
+                {
+                    "secondsBeforeAction": 10,
+                    "urgency": "critical",
+                    "timeoutMs": 0,
+                    "title": "Broken {unknown_key}",
+                    "message": None,
+                    "playTone": False,
+                },
+            ]
+            ctrl = FakeAutoSuspendController(
+                cfg,
+                reading=_reading(percentage=22, energy_wh=8.8, energy_rate_w=25.0),
+                now_ts=5000,
+            )
+            ctrl.check_once()
+            self.assertEqual(ctrl.notifications[-1]["title"], "Custom 45s (22%)")
+            self.assertEqual(ctrl.notifications[-1]["message"], "Power 25.0W, 8.8Wh")
+            self.assertEqual(ctrl.notifications[-1]["timeout_ms"], 9000)
+            # Step 1 had playTone=True.
+            self.assertEqual(len(ctrl.tones), 1)
+
+            # Advance to 10s remaining -> broken template falls back safely without crashing.
+            ctrl.fake_now = 5035
+            ctrl.check_once()
+            self.assertEqual(ctrl.notifications[-1]["title"], "Hibernating in 10s")
+            self.assertEqual(ctrl.notifications[-1]["urgency"], "critical")
+
+
+if __name__ == "__main__":
+    unittest.main()

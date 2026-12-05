@@ -40,10 +40,13 @@
   # framie's worn 4S pack (1,208 cycles) can drop its reported energy-full from
   # ~44 Wh to ~26.9 Wh and cut out near 8 Wh or under heavy voltage sag.
   # Absolute Wh and voltage floors keep critical hibernation independent of a
-  # collapsed fuel-gauge ceiling.
+  # collapsed fuel-gauge ceiling. Emergency floors bypass remaining countdown
+  # time if the pack approaches hardware cutoff.
   dev.johnrinehart.auto-suspend = {
     lowEnergyWh = 13.0;
     criticalEnergyWh = 9.0;
     criticalVoltage = 12.4;
+    emergencyEnergyWh = 8.2;
+    emergencyVoltage = 12.0;
   };
 }
