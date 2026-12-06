@@ -1,0 +1,94 @@
+diff --git a/src/terminal/osc.zig b/src/terminal/osc.zig
+index 1b4b0fe..0a9f8b0 100644
+--- a/src/terminal/osc.zig
++++ b/src/terminal/osc.zig
+@@ -155,7 +155,7 @@ pub const Command = union(Key) {
+     conemu_comment: [:0]const u8,
+ 
+     /// Kitty text sizing protocol (OSC 66)
+-    kitty_text_sizing: parsers.kitty_text_sizing.OSC,
++    kitty_text_sizing: KittyTextSizing,
+ 
+     kitty_clipboard_protocol: KittyClipboardProtocol,
+ 
+@@ -181,6 +181,8 @@ pub const Command = union(Key) {
+     pub const SemanticPrompt = parsers.semantic_prompt.Command;
+     pub const HierarchicalContext = parsers.hierarchical_context.Command;
+ 
++    pub const KittyTextSizing = parsers.kitty_text_sizing.OSC;
++
+     pub const KittyClipboardProtocol = parsers.kitty_clipboard_protocol.OSC;
+ 
+     pub const KittyDndProtocol = parsers.kitty_dnd_protocol.OSC;
+diff --git a/src/terminal/stream.zig b/src/terminal/stream.zig
+index 7110f65..853a552 100644
+--- a/src/terminal/stream.zig
++++ b/src/terminal/stream.zig
+@@ -131,6 +131,7 @@ pub const Action = union(Key) {
+     semantic_prompt: SemanticPrompt,
+     kitty_clipboard: KittyClipboard,
+     kitty_dnd: KittyDnd,
++    kitty_text_sizing: KittyTextSizing,
+     resize_window: ResizeWindow,
+     osc_unknown: osc.Command.Unknown,
+     mouse_shape_reset,
+@@ -243,6 +244,7 @@ pub const Action = union(Key) {
+             "semantic_prompt",
+             "kitty_clipboard",
+             "kitty_dnd",
++            "kitty_text_sizing",
+             "resize_window",
+             "osc_unknown",
+             "mouse_shape_reset",
+@@ -551,6 +553,8 @@ pub const Action = union(Key) {
+ 
+     pub const KittyDnd = osc.Command.KittyDndProtocol;
+ 
++    pub const KittyTextSizing = osc.Command.KittyTextSizing;
++
+     pub const ProgramStatus = osc.Command.ProgramStatus;
+ };
+ 
+@@ -3076,6 +3080,10 @@ pub fn Stream(comptime H: type) type {
+                     self.handler.vt(.kitty_dnd, v);
+                 },
+ 
++                .kitty_text_sizing => |v| {
++                    self.handler.vt(.kitty_text_sizing, v);
++                },
++
+                 .program_status => |v| {
+                     self.handler.vt(.program_status, v);
+                 },
+@@ -3094,7 +3102,6 @@ pub fn Stream(comptime H: type) type {
+                 .conemu_xterm_emulation,
+                 .conemu_output_environment_variable,
+                 .conemu_run_process,
+-                .kitty_text_sizing,
+                 .kitty_desktop_notification,
+                 .hierarchical_context,
+                 => {
+diff --git a/src/terminal/stream_terminal.zig b/src/terminal/stream_terminal.zig
+index d7ae637..29898b5 100644
+--- a/src/terminal/stream_terminal.zig
++++ b/src/terminal/stream_terminal.zig
+@@ -819,6 +819,7 @@ pub const Handler = struct {
+             // Have no terminal-modifying effect
+             .title_push,
+             .title_pop,
++            .kitty_text_sizing,
+             => {},
+         }
+     }
+diff --git a/src/termio/stream_handler.zig b/src/termio/stream_handler.zig
+index 6cc7010..fe9c1bf 100644
+--- a/src/termio/stream_handler.zig
++++ b/src/termio/stream_handler.zig
+@@ -384,6 +384,7 @@ pub const StreamHandler = struct {
+             .title_push,
+             .title_pop,
+             .kitty_dnd,
++            .kitty_text_sizing,
+             .osc_unknown,
+             .program_status,
+             => {},

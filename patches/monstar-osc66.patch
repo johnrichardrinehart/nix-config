@@ -1,0 +1,1634 @@
+diff --git a/src/App.zig b/src/App.zig
+index 83d314c..9434b82 100644
+--- a/src/App.zig
++++ b/src/App.zig
+@@ -38,6 +38,7 @@ const FrameDamageTracker = @import("FrameDamageTracker.zig");
+ const VulkanPresenter = @import("VulkanPresenter.zig");
+ const VulkanRenderer = @import("VulkanRenderer.zig");
+ const KittyImageCache = @import("KittyImageCache.zig");
++const TextSizing = @import("TextSizing.zig");
+ const ScrollbackSearch = @import("ScrollbackSearch.zig");
+ const ScrollDetector = @import("ScrollDetector.zig");
+ const TerminalLayout = @import("TerminalLayout.zig");
+@@ -139,6 +140,10 @@ async_job: AsyncJobSnapshot,
+ kitty_cache: KittyImageCache,
+ /// The kitty storage change counter at the last submitted frame.
+ kitty_dirty_seen: u64,
++/// OSC 66 text sizing blocks placed on primary and alternate screens.
++text_sizing: TextSizing.Storage = .empty,
++/// The text_sizing storage change counter at the last submitted frame.
++text_sizing_dirty_seen: u64 = 0,
+ /// The window geometry changed, so a repaint at the new size must
+ /// happen even while synchronized output has content frames frozen.
+ geometry_redraw: bool,
+@@ -451,16 +456,21 @@ const AppStreamHandler = struct {
+         comptime action: AppStream.Action.Tag,
+         value: AppStream.Action.Value(action),
+     ) void {
++        // Invalidate OSC 66 entries overwritten or erased by this VT action.
++        self.app.text_sizing.beforeVtAction(self.app.alloc, &self.app.term, action, value);
+         // Clipboard reads are asynchronous on Wayland. Keep libghostty's
+         // parsing, but route both clipboard protocols around its synchronous
+         // TerminalStream effect contract and through Monstar's poll loop.
+         switch (action) {
+-            .clipboard_contents, .kitty_clipboard => {},
++            .clipboard_contents, .kitty_clipboard, .kitty_text_sizing => {},
+             // libghostty implements only drops and refuses drag-out.
+             .kitty_dnd => if (!self.app.handleKittyDrag(value)) self.terminal_handler.vt(action, value),
+             else => self.terminal_handler.vt(action, value),
+         }
+         switch (action) {
++            .kitty_text_sizing => self.app.text_sizing.handleOsc66(self.app.alloc, &self.app.term, value) catch |err| {
++                log.warn("failed to handle OSC 66 command: {}", .{err});
++            },
+             .color_operation => self.app.handleOscColorOperation(&value.requests, value.terminator),
+             .kitty_color_report => self.app.answerKittySelectionColorQueries(value),
+             .clipboard_contents => self.app.setOsc52Clipboard(value.kind, value.data),
+@@ -1887,6 +1897,7 @@ pub fn deinit(self: *App) void {
+     self.scroll_detector.deinit(self.alloc);
+     self.render_state.deinit(self.alloc);
+     self.stream.deinit();
++    self.text_sizing.deinit(self.alloc, &self.term);
+     self.term.deinit(self.alloc);
+     self.font.deinit(self.alloc);
+     self.config_arena.deinit();
+@@ -3429,6 +3440,7 @@ test "mode 2031 reports only on query, not when enabled or restored" {
+     app.alloc = alloc;
+     app.term = try .init(std.testing.io, alloc, .{ .cols = 10, .rows = 3 });
+     defer app.term.deinit(alloc);
++    app.text_sizing = .empty;
+     app.stream = .init(.{
+         .allocator = alloc,
+         .handler = .{ .app = app, .terminal_handler = .init(&app.term) },
+@@ -4798,6 +4810,7 @@ test "ordinary STRING pastes and text drops decode Latin-1" {
+     app.alloc = alloc;
+     app.term = try .init(std.testing.io, alloc, .{ .cols = 10, .rows = 3 });
+     defer app.term.deinit(alloc);
++    app.text_sizing = .empty;
+     app.stream = .init(.{
+         .allocator = alloc,
+         .handler = .{ .app = app, .terminal_handler = .init(&app.term) },
+@@ -4842,6 +4855,7 @@ test "terminal paste is atomic at the PTY backlog limit" {
+     app.alloc = alloc;
+     app.term = try .init(std.testing.io, alloc, .{ .cols = 10, .rows = 3 });
+     defer app.term.deinit(alloc);
++    app.text_sizing = .empty;
+     app.stream = .init(.{
+         .allocator = alloc,
+         .handler = .{ .app = app, .terminal_handler = .init(&app.term) },
+@@ -7385,13 +7399,26 @@ fn startAsyncRender(self: *App) !AsyncRenderStart {
+             self.async_job.releaseKitty(self.alloc, &self.kitty_cache);
+         }
+         self.kitty_cache.sweep(self.alloc);
+-        // Kitty placements are not tracked per row, so any change to
+-        // the graphics — or any content change underneath them — is a
+-        // full render.
+-        if (kitty_changed or (has_kitty_graphics and self.render_state.dirty != .false)) {
++        const has_text_sizing = self.text_sizing.hasEntries(&self.term);
++        var text_sizing_changed = false;
++        if (has_text_sizing) {
++            text_sizing_changed = self.text_sizing.dirty != self.text_sizing_dirty_seen;
++            const snap = try self.text_sizing.collectRenderItems(self.alloc, &self.term, &self.render_state);
++            if (!Renderer.textSizingItemsEqual(self.async_job.text_sizing.items, snap.items)) text_sizing_changed = true;
++            self.async_job.replaceTextSizing(self.alloc, snap);
++        } else {
++            if (self.async_job.text_sizing.items.len > 0) text_sizing_changed = true;
++            self.async_job.releaseTextSizing(self.alloc);
++        }
++        // Kitty placements and OSC 66 blocks are not tracked per row, so any
++        // change to them — or any content change underneath them — is a full
++        // render.
++        if (kitty_changed or text_sizing_changed or
++            ((has_kitty_graphics or has_text_sizing) and self.render_state.dirty != .false))
++        {
+             self.render_state.dirty = .full;
+         }
+-        overlay_dirty = overlay_dirty or kitty_changed;
++        overlay_dirty = overlay_dirty or kitty_changed or text_sizing_changed;
+         if (overlay_dirty or (self.render_state.dirty != .full and !all_rows_dirty)) scroll = null;
+         // Nothing to draw: content is clean and every overlay input
+         // matches the previous job. Parse batches that only stream
+@@ -7467,6 +7494,7 @@ fn startAsyncRender(self: *App) !AsyncRenderStart {
+         .scrollbar = if (frozen) null else self.async_job.scrollbar,
+         .copy_brackets = if (frozen) null else self.async_job.copy_brackets,
+         .kitty_items = self.async_job.kitty,
++        .text_sizing_items = self.async_job.text_sizing.items,
+         .overlay_dirty = overlay_dirty,
+         .scroll_shift = if (scroll) |value| value.shift else null,
+         .scroll_offset = @min(self.render_scroll_offset, self.font.cell_height - 1),
+@@ -7479,6 +7507,7 @@ fn startAsyncRender(self: *App) !AsyncRenderStart {
+         return .deferred;
+     };
+     if (!frozen) self.kitty_dirty_seen = self.term.screens.active.kitty_images.dirty;
++    if (!frozen) self.text_sizing_dirty_seen = self.text_sizing.dirty;
+     if (!frozen) self.async_force_full = false;
+     if (self.window.telemetry) |telemetry| telemetry.renderSubmitted(telemetry_start);
+     return .submitted;
+@@ -8107,6 +8136,7 @@ fn applyTerminalSize(self: *App) !void {
+             },
+         });
+         if (cells_changed) self.refreshSearch();
++        if (cells_changed) self.text_sizing.onResize(self.alloc, &self.term);
+     }
+     try self.pty.setWinsize(.{
+         .row = rows,
+diff --git a/src/AsyncJobSnapshot.zig b/src/AsyncJobSnapshot.zig
+index 53e6c2e..f084c35 100644
+--- a/src/AsyncJobSnapshot.zig
++++ b/src/AsyncJobSnapshot.zig
+@@ -5,6 +5,7 @@ const AsyncJobSnapshot = @This();
+ const std = @import("std");
+ const Renderer = @import("Renderer.zig");
+ const KittyImageCache = @import("KittyImageCache.zig");
++const TextSizing = @import("TextSizing.zig");
+ 
+ preedit: ?[]u8 = null,
+ link_hint: ?[]u8 = null,
+@@ -17,6 +18,7 @@ scrollbar: ?Renderer.ScrollbarThumb = null,
+ copy_brackets: ?Renderer.CopyBrackets = null,
+ hyperlink_hints: bool = false,
+ kitty: []Renderer.KittyRenderItem = &.{},
++text_sizing: TextSizing.Snapshot = .{},
+ 
+ pub fn deinit(self: *AsyncJobSnapshot, alloc: std.mem.Allocator, cache: *KittyImageCache) void {
+     if (self.preedit) |value| alloc.free(value);
+@@ -24,6 +26,7 @@ pub fn deinit(self: *AsyncJobSnapshot, alloc: std.mem.Allocator, cache: *KittyIm
+     if (self.search) |value| alloc.free(value);
+     self.search_matches.deinit(alloc);
+     self.releaseKitty(alloc, cache);
++    self.releaseTextSizing(alloc);
+ }
+ 
+ pub fn replaceOverlays(
+@@ -82,3 +85,12 @@ pub fn replaceKitty(self: *AsyncJobSnapshot, alloc: std.mem.Allocator, cache: *K
+     self.releaseKitty(alloc, cache);
+     self.kitty = items;
+ }
++
++pub fn releaseTextSizing(self: *AsyncJobSnapshot, alloc: std.mem.Allocator) void {
++    self.text_sizing.deinit(alloc);
++}
++
++pub fn replaceTextSizing(self: *AsyncJobSnapshot, alloc: std.mem.Allocator, snapshot: TextSizing.Snapshot) void {
++    self.text_sizing.deinit(alloc);
++    self.text_sizing = snapshot;
++}
+diff --git a/src/AsyncRaster.zig b/src/AsyncRaster.zig
+index 0691ccc..4b5aa85 100644
+--- a/src/AsyncRaster.zig
++++ b/src/AsyncRaster.zig
+@@ -75,6 +75,8 @@ pub const Job = struct {
+     /// data repointed at cache-pinned copies; empty when no graphics are
+     /// visible.
+     kitty_items: []const Renderer.KittyRenderItem,
++    /// Visible OSC 66 text-sizing blocks resolved on the main thread.
++    text_sizing_items: []const Renderer.TextSizingRenderItem = &.{},
+     /// Any overlay input (kitty snapshot, preedit, link hint, hint
+     /// flag) differs from the previously submitted job. Unchanged
+     /// overlays over clean content need no repaint.
+@@ -96,7 +98,7 @@ pub const Job = struct {
+         return self.preedit != null or self.link_hint != null or
+             self.search != null or self.search_matches.len > 0 or
+             self.scrollbar != null or self.copy_brackets != null or
+-            self.kitty_items.len > 0;
++            self.kitty_items.len > 0 or self.text_sizing_items.len > 0;
+     }
+ };
+ 
+@@ -497,6 +499,7 @@ fn workerMain(self: *AsyncRaster) void {
+         self.renderer.search_matches = job.search_matches;
+         self.renderer.search_bg = job.search_background;
+         self.renderer.search_fg = job.search_foreground;
++        self.renderer.text_sizing_items = job.text_sizing_items;
+         var damage: Damage = .full;
+         const cpu_start = threadCpuNs();
+         const maybe_err: ?anyerror = if (self.renderJob(job, &damage)) |_| null else |e| e;
+diff --git a/src/Font.zig b/src/Font.zig
+index 526ffda..8240556 100644
+--- a/src/Font.zig
++++ b/src/Font.zig
+@@ -64,6 +64,8 @@ embedded_face: ?u16,
+ sprite_glyphs: std.AutoHashMapUnmanaged(SpriteGlyphKey, Glyph),
+ /// Text decoration sprites (underline styles, strikethrough, overline).
+ decoration_glyphs: std.AutoHashMapUnmanaged(sprite.Decoration, Glyph),
++/// Lazily created Font instances for OSC 66 text sizing scales.
++scaled_fonts: std.AutoHashMapUnmanaged(ScaledFontKey, *Font) = .empty,
+ sprite_metrics: sprite.Metrics,
+ size_px: f64,
+ 
+@@ -636,6 +638,12 @@ const ClusterFaceKey = struct {
+     cps: []const u21,
+ };
+ 
++const ScaledFontKey = struct {
++    scale: u3,
++    numerator: u4,
++    denominator: u4,
++};
++
+ const ClusterFaceContext = struct {
+     pub fn hash(_: ClusterFaceContext, key: ClusterFaceKey) u64 {
+         var hasher = std.hash.Wyhash.init(@backingInt(key.style));
+@@ -1108,10 +1116,13 @@ pub fn initOptions(
+ /// existing immutable discovery. The argument is borrowed for the call; on
+ /// success the returned Font retains its own reference until deinit.
+ pub fn initWithDiscovery(alloc: std.mem.Allocator, discovery_data: *Discovery) Error!Font {
++    return initWithDiscoveryAtSize(alloc, discovery_data, discovery_data.size_px);
++}
++
++fn initWithDiscoveryAtSize(alloc: std.mem.Allocator, discovery_data: *Discovery, size_px: f64) Error!Font {
+     discovery_data.ref();
+     errdefer discovery_data.unref();
+     const primary_patterns = discovery_data.primary_patterns;
+-    const size_px = discovery_data.size_px;
+ 
+     var ft_lib: c.FT_Library = undefined;
+     if (c.FT_Init_FreeType(&ft_lib) != 0) return error.FontLoadFailed;
+@@ -1308,6 +1319,12 @@ pub fn deinit(self: *Font, alloc: std.mem.Allocator) void {
+     var deco_it = self.decoration_glyphs.valueIterator();
+     while (deco_it.next()) |g| alloc.free(g.bitmap);
+     self.decoration_glyphs.deinit(alloc);
++    var scaled_it = self.scaled_fonts.valueIterator();
++    while (scaled_it.next()) |child| {
++        child.*.deinit(alloc);
++        alloc.destroy(child.*);
++    }
++    self.scaled_fonts.deinit(alloc);
+     _ = c.FT_Done_FreeType(self.ft_lib);
+     self.discovery_data.unref();
+     self.* = undefined;
+@@ -1326,6 +1343,42 @@ pub fn face(self: *Font, index: u16) *Face {
+     return &self.faces.items[index];
+ }
+ 
++/// Return a cached Font rasterizing at the OSC 66 scale factor
++/// `scale * (numerator / denominator)` (or `scale` when unfractionated).
++/// Returned pointers remain valid until `self.deinit`.
++pub fn scaledFont(
++    self: *Font,
++    alloc: std.mem.Allocator,
++    scale: u3,
++    numerator: u4,
++    denominator: u4,
++) Error!*Font {
++    const frac = denominator > 0 and numerator > 0 and numerator < denominator;
++    const norm_n: u4 = if (frac) numerator else 0;
++    const norm_d: u4 = if (frac) denominator else 0;
++    if (scale <= 1 and !frac) return self;
++
++    const key: ScaledFontKey = .{
++        .scale = scale,
++        .numerator = norm_n,
++        .denominator = norm_d,
++    };
++    const gop = try self.scaled_fonts.getOrPut(alloc, key);
++    if (gop.found_existing) return gop.value_ptr.*;
++    errdefer _ = self.scaled_fonts.remove(key);
++
++    const factor: f64 = if (frac)
++        @as(f64, @floatFromInt(scale)) * @as(f64, @floatFromInt(norm_n)) / @as(f64, @floatFromInt(norm_d))
++    else
++        @as(f64, @floatFromInt(scale));
++    const child_size = @max(1.0, self.size_px * factor);
++    const child = try alloc.create(Font);
++    errdefer alloc.destroy(child);
++    child.* = try initWithDiscoveryAtSize(alloc, self.discovery_data, child_size);
++    gop.value_ptr.* = child;
++    return child;
++}
++
+ fn faceCoversPrintableAscii(candidate: *const Face) bool {
+     for (0x20..0x7f) |cp| {
+         if (!candidate.hasCodepoint(@intCast(cp))) return false;
+diff --git a/src/Renderer.zig b/src/Renderer.zig
+index 67ad45d..f61b3e1 100644
+--- a/src/Renderer.zig
++++ b/src/Renderer.zig
+@@ -17,6 +17,7 @@ const Config = @import("Config.zig");
+ const Font = @import("Font.zig");
+ const GpuDrawList = @import("GpuDrawList.zig");
+ const TextShaper = @import("TextShaper.zig");
++const TextSizing = @import("TextSizing.zig");
+ const glyph_constraints = @import("glyph_constraints.zig");
+ const kitty_graphics = @import("kitty_graphics.zig");
+ const pixel_copy = @import("pixel_copy.zig");
+@@ -47,6 +48,8 @@ pub const CopyBrackets = struct {
+ pub const KittyRenderItem = kitty_graphics.KittyRenderItem;
+ pub const collectKittyPlacements = kitty_graphics.collectKittyPlacements;
+ pub const kittyItemsEqual = kitty_graphics.kittyItemsEqual;
++pub const TextSizingRenderItem = TextSizing.RenderItem;
++pub const textSizingItemsEqual = TextSizing.itemsEqual;
+ 
+ const PixelRange = pixel_raster.PixelRange;
+ const argb = pixel_raster.argb;
+@@ -89,6 +92,8 @@ search_range: ?LinkRange = null,
+ /// Every visible scrollback-search match as a row-major cell mask. The
+ /// selected match takes precedence over this dimmed highlight.
+ search_matches: []const bool = &.{},
++/// Visible OSC 66 text-sizing blocks for this frame.
++text_sizing_items: []const TextSizingRenderItem = &.{},
+ /// Per-cell resolved foreground colors for the row being rendered.
+ fg_scratch: std.ArrayList(vt.color.RGB),
+ /// Per-cell font face indices for the row being rendered.
+@@ -325,6 +330,9 @@ pub fn draw(
+             self.backgroundPixel(state.colors.background),
+         );
+     }
++    if (self.text_sizing_items.len > 0) {
++        try self.renderTextSizingItems(state, canvas);
++    }
+     if (self.track_cell_damage) try self.snapshotCellFingerprints(state);
+ }
+ 
+@@ -459,6 +467,9 @@ pub fn drawWithKittyItems(
+         );
+     }
+ 
++    if (self.text_sizing_items.len > 0) {
++        try self.renderTextSizingItems(state, canvas);
++    }
+     try self.renderKittyItems(items, canvas, .above_text);
+     if (self.track_cell_damage) try self.snapshotCellFingerprints(state);
+ }
+@@ -2434,6 +2445,297 @@ fn overlayCodepoints(self: *Renderer, text: []const u8) ![]const u21 {
+     return self.codepoint_scratch.items;
+ }
+ 
++const TextSizingCluster = struct {
++    cp_start: usize,
++    cp_len: usize,
++    base_col: i32,
++    width: usize,
++    face_index: u16,
++};
++
++fn renderTextSizingItems(
++    self: *Renderer,
++    state: *const vt.RenderState,
++    canvas: Canvas,
++) !void {
++    const cell_w: i32 = self.font.cell_width;
++    const cell_h: i32 = self.font.cell_height;
++    if (cell_w == 0 or cell_h == 0 or canvas.width == 0 or canvas.height == 0) return;
++
++    const colors = &state.colors;
++    const rows = state.row_data.slice();
++    const all_selections = rows.items(.selection);
++    const hb_buf = self.text_shaper.hb_buf;
++
++    var clusters: std.ArrayList(TextSizingCluster) = .empty;
++    defer clusters.deinit(self.alloc);
++    var all_cps: std.ArrayList(u21) = .empty;
++    defer all_cps.deinit(self.alloc);
++
++    for (self.text_sizing_items) |item| {
++        const box_x: i32 = item.viewport_col * cell_w;
++        const box_y: i32 = item.viewport_row * cell_h;
++        const box_w: i32 = @as(i32, item.cols) * cell_w;
++        const box_h: i32 = @as(i32, item.scale) * cell_h;
++        if (box_w <= 0 or box_h <= 0) continue;
++        if (box_x + box_w <= 0 or box_x >= canvas.width or box_y + box_h <= 0 or box_y >= canvas.height) continue;
++
++        const y_top: u31 = @intCast(@max(0, box_y));
++        const y_bot: u31 = @intCast(@min(@as(i32, canvas.height), box_y + box_h));
++        if (y_bot <= y_top) continue;
++
++        const x_clip_start: i32 = @max(0, box_x);
++        const x_clip_end: i32 = @min(@as(i32, canvas.width), box_x + box_w);
++        if (x_clip_end <= x_clip_start) continue;
++        const clip_x: PixelRange = .{ .start = x_clip_start, .end = x_clip_end };
++        const item_canvas = canvas.view(0, y_top, canvas.width, y_bot - y_top);
++
++        const sfont = self.font.scaledFont(self.alloc, item.scale, item.numerator, item.denominator) catch |err| switch (err) {
++            error.FontNotFound, error.FontLoadFailed => self.font,
++            else => |e| return e,
++        };
++        const face_style: Font.FaceStyle = .init(item.style.flags.bold, item.style.flags.italic);
++
++        // Resolve foreground color (matching prepareRow's style & selection rules).
++        const blank_cell: vt.Cell = .{};
++        var fg = item.style.fg(.{ .default = colors.foreground, .palette = &colors.palette });
++        var bg = item.style.bg(&blank_cell, &colors.palette);
++        if (item.style.flags.inverse) {
++            const old_fg = fg;
++            fg = bg orelse colors.background;
++            bg = old_fg;
++        }
++        if (item.style.flags.faint) fg = blendRgb(fg, bg orelse colors.background, faint_alpha);
++        if (item.viewport_row >= 0 and item.viewport_row < state.rows and item.viewport_col >= 0) {
++            if (all_selections[@intCast(item.viewport_row)]) |sel| {
++                const col_u16: u16 = @intCast(item.viewport_col);
++                if (col_u16 >= sel[0] and col_u16 <= sel[1]) {
++                    fg = self.selection_fg orelse colors.foreground;
++                }
++            }
++        }
++        const fg_argb = argb(fg);
++        const thicken_lvl = sfont.thickenLevel(fg);
++
++        const frac = item.denominator > 0 and item.numerator > 0 and item.numerator < item.denominator;
++        const y_off: i32 = switch (item.valign) {
++            .top => 0,
++            .bottom => box_h - @as(i32, sfont.cell_height),
++            .center => @divTrunc(box_h - @as(i32, sfont.cell_height), 2),
++        };
++        const local_baseline_y: i32 = box_y + y_off + @as(i32, sfont.baseline) - @as(i32, y_top);
++
++        // Segment payload into grapheme clusters and resolve faces in `sfont`.
++        clusters.clearRetainingCapacity();
++        all_cps.clearRetainingCapacity();
++        var pos: usize = 0;
++        var base_col: i32 = 0;
++        while (pos < item.text.len) {
++            const cl = TextSizing.nextCluster(item.text, pos);
++            pos = cl.end;
++            const cp_start = all_cps.items.len;
++            var view = std.unicode.Utf8View.initUnchecked(item.text[cl.start..cl.end]).iterator();
++            while (view.nextCodepoint()) |cp| {
++                try all_cps.append(self.alloc, cp);
++            }
++            const cp_len = all_cps.items.len - cp_start;
++            if (cp_len == 0) continue;
++            const cps = all_cps.items[cp_start .. cp_start + cp_len];
++            const face_idx = sfont.faceForCluster(self.alloc, cps, face_style);
++            try clusters.append(self.alloc, .{
++                .cp_start = cp_start,
++                .cp_len = cp_len,
++                .base_col = base_col,
++                .width = cl.width,
++                .face_index = face_idx,
++            });
++            base_col += @intCast(cl.width);
++        }
++
++        if (item.explicit_width) {
++            // Measure total HarfBuzz advance across face runs so halign works cleanly.
++            var total_adv: i64 = 0;
++            var run_i: usize = 0;
++            while (run_i < clusters.items.len) {
++                const face_idx = clusters.items[run_i].face_index;
++                var run_end = run_i + 1;
++                while (run_end < clusters.items.len and clusters.items[run_end].face_index == face_idx) : (run_end += 1) {}
++
++                c.hb_buffer_clear_contents(hb_buf);
++                for (run_i..run_end) |ci| {
++                    const cl = clusters.items[ci];
++                    for (all_cps.items[cl.cp_start .. cl.cp_start + cl.cp_len]) |cp| {
++                        c.hb_buffer_add(hb_buf, cp, @intCast(ci));
++                    }
++                }
++                c.hb_buffer_set_content_type(hb_buf, c.HB_BUFFER_CONTENT_TYPE_UNICODE);
++                c.hb_buffer_guess_segment_properties(hb_buf);
++                sfont.face(face_idx).shape(hb_buf);
++
++                var glyph_count: c_uint = 0;
++                const positions = c.hb_buffer_get_glyph_positions(hb_buf, &glyph_count);
++                for (positions[0..glyph_count]) |p| total_adv += p.x_advance;
++                run_i = run_end;
++            }
++
++            const slack: i64 = @max(0, @as(i64, box_w) * 64 - total_adv);
++            const h_off: i64 = switch (item.halign) {
++                .left => 0,
++                .right => slack,
++                .center => @divTrunc(slack, 2),
++            };
++            var pen_x: i64 = @as(i64, box_x) * 64 + h_off;
++
++            run_i = 0;
++            while (run_i < clusters.items.len) {
++                const face_idx = clusters.items[run_i].face_index;
++                var run_end = run_i + 1;
++                while (run_end < clusters.items.len and clusters.items[run_end].face_index == face_idx) : (run_end += 1) {}
++
++                c.hb_buffer_clear_contents(hb_buf);
++                for (run_i..run_end) |ci| {
++                    const cl = clusters.items[ci];
++                    for (all_cps.items[cl.cp_start .. cl.cp_start + cl.cp_len]) |cp| {
++                        c.hb_buffer_add(hb_buf, cp, @intCast(ci));
++                    }
++                }
++                c.hb_buffer_set_content_type(hb_buf, c.HB_BUFFER_CONTENT_TYPE_UNICODE);
++                c.hb_buffer_guess_segment_properties(hb_buf);
++                const face = sfont.face(face_idx);
++                face.shape(hb_buf);
++
++                var glyph_count: c_uint = 0;
++                const infos = c.hb_buffer_get_glyph_infos(hb_buf, &glyph_count);
++                const positions = c.hb_buffer_get_glyph_positions(hb_buf, &glyph_count);
++                for (infos[0..glyph_count], positions[0..glyph_count]) |info, p| {
++                    const origin_x = Font.splitPosition(pen_x + p.x_offset);
++                    const origin_y = Font.splitPosition(-@as(i64, p.y_offset));
++                    const g = face.glyphPhase(
++                        self.alloc,
++                        info.codepoint,
++                        1,
++                        false,
++                        .{ .x = origin_x.phase, .y = origin_y.phase },
++                        thicken_lvl,
++                    ) catch |err| switch (err) {
++                        error.FontLoadFailed => {
++                            pen_x += p.x_advance;
++                            continue;
++                        },
++                        else => |e| return e,
++                    };
++                    try item_canvas.blitGlyph(
++                        g,
++                        origin_x.pixel + g.bearing_x,
++                        local_baseline_y + origin_y.pixel - g.bearing_y,
++                        fg_argb,
++                        item.style.flags.inverse,
++                        clip_x,
++                    );
++                    pen_x += p.x_advance;
++                }
++                run_i = run_end;
++            }
++        } else {
++            // w == 0: snap each cluster to its `scale * cell_w` grid slot.
++            var run_i: usize = 0;
++            while (run_i < clusters.items.len) {
++                const face_idx = clusters.items[run_i].face_index;
++                var run_end = run_i + 1;
++                while (run_end < clusters.items.len and clusters.items[run_end].face_index == face_idx) : (run_end += 1) {}
++
++                c.hb_buffer_clear_contents(hb_buf);
++                for (run_i..run_end) |ci| {
++                    const cl = clusters.items[ci];
++                    for (all_cps.items[cl.cp_start .. cl.cp_start + cl.cp_len]) |cp| {
++                        c.hb_buffer_add(hb_buf, cp, @intCast(ci));
++                    }
++                }
++                c.hb_buffer_set_content_type(hb_buf, c.HB_BUFFER_CONTENT_TYPE_UNICODE);
++                c.hb_buffer_guess_segment_properties(hb_buf);
++                const face = sfont.face(face_idx);
++                face.shape(hb_buf);
++
++                var glyph_count: c_uint = 0;
++                const infos = c.hb_buffer_get_glyph_infos(hb_buf, &glyph_count);
++                const positions = c.hb_buffer_get_glyph_positions(hb_buf, &glyph_count);
++                var pen_x: i64 = 0;
++                var cur_cluster: u32 = std.math.maxInt(u32);
++                for (infos[0..glyph_count], positions[0..glyph_count]) |info, p| {
++                    if (info.cluster != cur_cluster) {
++                        cur_cluster = info.cluster;
++                        const cl = clusters.items[cur_cluster];
++                        const slot_x: i32 = box_x + cl.base_col * @as(i32, item.scale) * cell_w;
++                        const slot_w: i32 = @as(i32, @intCast(@max(1, cl.width))) * @as(i32, item.scale) * cell_w;
++                        const frac_off: i32 = if (frac) blk: {
++                            const nat_w: i32 = @as(i32, @intCast(@max(1, cl.width))) * @as(i32, sfont.cell_width);
++                            const slack = @max(0, slot_w - nat_w);
++                            break :blk switch (item.halign) {
++                                .left => 0,
++                                .right => slack,
++                                .center => @divTrunc(slack, 2),
++                            };
++                        } else 0;
++                        pen_x = @as(i64, slot_x + frac_off) * 64;
++                    }
++                    const origin_x = Font.splitPosition(pen_x + p.x_offset);
++                    const origin_y = Font.splitPosition(-@as(i64, p.y_offset));
++                    const g = face.glyphPhase(
++                        self.alloc,
++                        info.codepoint,
++                        1,
++                        false,
++                        .{ .x = origin_x.phase, .y = origin_y.phase },
++                        thicken_lvl,
++                    ) catch |err| switch (err) {
++                        error.FontLoadFailed => {
++                            pen_x += p.x_advance;
++                            continue;
++                        },
++                        else => |e| return e,
++                    };
++                    try item_canvas.blitGlyph(
++                        g,
++                        origin_x.pixel + g.bearing_x,
++                        local_baseline_y + origin_y.pixel - g.bearing_y,
++                        fg_argb,
++                        item.style.flags.inverse,
++                        clip_x,
++                    );
++                    pen_x += p.x_advance;
++                }
++                run_i = run_end;
++            }
++        }
++
++        // Scaled text decorations across the item's box.
++        const draw_x0: u31 = @intCast(x_clip_start);
++        const draw_w: u31 = @intCast(x_clip_end - x_clip_start);
++        if (item.style.flags.underline != .none) {
++            const u_color = argb(item.style.underlineColor(&colors.palette) orelse fg);
++            const uy = box_y + y_off + @as(i32, @intCast(sfont.sprite_metrics.underline_position)) - @as(i32, y_top);
++            const uh: u31 = @intCast(@max(1, sfont.sprite_metrics.underline_thickness));
++            if (uy >= 0 and uy < item_canvas.height) {
++                try item_canvas.fillRect(draw_x0, @intCast(uy), draw_w, uh, u_color);
++            }
++        }
++        if (item.style.flags.strikethrough) {
++            const sy = box_y + y_off + @as(i32, @intCast(sfont.sprite_metrics.strikethrough_position)) - @as(i32, y_top);
++            const sh: u31 = @intCast(@max(1, sfont.sprite_metrics.strikethrough_thickness));
++            if (sy >= 0 and sy < item_canvas.height) {
++                try item_canvas.fillRect(draw_x0, @intCast(sy), draw_w, sh, fg_argb);
++            }
++        }
++        if (item.style.flags.overline) {
++            const oy = box_y + y_off - @as(i32, y_top);
++            const oh: u31 = @intCast(@max(1, sfont.sprite_metrics.overline_thickness));
++            if (oy >= 0 and oy < item_canvas.height) {
++                try item_canvas.fillRect(draw_x0, @intCast(oy), draw_w, oh, fg_argb);
++            }
++        }
++    }
++}
++
+ /// Copy pixels into a buffer the CPU will not read back (a wl_shm
+ /// buffer). Large copies use non-temporal stores on x86_64: they skip
+ /// the read-for-ownership of every destination cache line (about a
+@@ -4252,3 +4554,68 @@ test "fractional pen accumulates within clusters and reanchors at grid cells" {
+     try renderer.render(&state, actual, width, height);
+     try std.testing.expectEqualSlices(u32, expected, actual);
+ }
++
++test "OSC 66 renders scaled text across CPU and GPU canvases" {
++    const testing = std.testing;
++    const alloc = testing.allocator;
++    var font: Font = try .init(alloc, "DejaVu Sans Mono", 16, .{}, null);
++    defer font.deinit(alloc);
++    var renderer: Renderer = try .init(alloc, &font, .{});
++    defer renderer.deinit();
++
++    var term: vt.Terminal = try .init(testing.io, alloc, .{ .cols = 20, .rows = 6 });
++    defer term.deinit(alloc);
++    var storage: TextSizing.Storage = .empty;
++    defer storage.deinit(alloc, &term);
++
++    try storage.handleOsc66(alloc, &term, .{ .scale = 3, .text = "HI" });
++    term.screens.active.cursorAbsolute(0, 3);
++    try storage.handleOsc66(alloc, &term, .{
++        .scale = 2,
++        .width = 3,
++        .numerator = 3,
++        .denominator = 4,
++        .text = "Head",
++    });
++
++    var state: vt.RenderState = .empty;
++    defer state.deinit(alloc);
++    try state.update(alloc, &term);
++    var snap = try storage.collectRenderItems(alloc, &term, &state);
++    defer snap.deinit(alloc);
++    try testing.expectEqual(@as(usize, 2), snap.items.len);
++
++    renderer.text_sizing_items = snap.items;
++    const width = font.cell_width * 20;
++    const height = font.cell_height * 6;
++    const pixels = try alloc.alloc(u32, @as(usize, width) * height);
++    defer alloc.free(pixels);
++    try renderer.render(&state, pixels, width, height);
++
++    const bg = argb(state.colors.background);
++    // Verify the s=3 heading drew ink into both top and lower rows of its 3-row box.
++    var row0_ink: usize = 0;
++    var row1_ink: usize = 0;
++    var row3_ink: usize = 0;
++    for (0..font.cell_height) |dy| {
++        for (0..font.cell_width * 6) |dx| {
++            if (pixels[dy * width + dx] != bg) row0_ink += 1;
++            if (pixels[(font.cell_height + dy) * width + dx] != bg) row1_ink += 1;
++            if (pixels[(font.cell_height * 3 + dy) * width + dx] != bg) row3_ink += 1;
++        }
++    }
++    try testing.expect(row0_ink > 0);
++    try testing.expect(row1_ink > 0);
++    try testing.expect(row3_ink > 0);
++
++    // Verify GPU draw list records scaled glyph ops cleanly without error.
++    var draw_list: GpuDrawList = .init(alloc);
++    defer draw_list.deinit();
++    draw_list.begin();
++    try renderer.draw(&state, .gpu(&draw_list, width, height));
++    var text_ops: usize = 0;
++    for (draw_list.ops.items) |op| {
++        if (op.kind == .text) text_ops += 1;
++    }
++    try testing.expect(text_ops >= 6);
++}
+diff --git a/src/TextSizing.zig b/src/TextSizing.zig
+new file mode 100644
+index 0000000..2f30102
+--- /dev/null
++++ b/src/TextSizing.zig
+@@ -0,0 +1,897 @@
++//! Kitty text sizing protocol (OSC 66) storage and viewport snapshot.
++//!
++//! Tracks placed OSC 66 text blocks on each screen using libghostty-vt
++//! PageList pins so sized text scrolls with history, isolates primary and
++//! alternate screens, and reaps automatically when evicted from scrollback.
++
++const TextSizing = @This();
++
++const std = @import("std");
++const uucode = @import("uucode");
++const vt = @import("ghostty-vt");
++
++pub const Osc = vt.osc.Command.KittyTextSizing;
++pub const VAlign = @FieldType(Osc, "valign");
++pub const HAlign = @FieldType(Osc, "halign");
++
++/// A placed OSC 66 text block anchored to a screen via a tracked PageList pin
++/// at its top-left cell.
++pub const Entry = struct {
++    pin: *vt.PageList.Pin,
++    /// Height in terminal rows (`s`, 1..7).
++    scale: u3,
++    /// Width in terminal columns (`s * w_cells`, >= 1).
++    cols: u16,
++    /// Fractional scale numerator (0..15). Active when `denominator > 0`.
++    numerator: u4,
++    /// Fractional scale denominator (0..15). Must be `> numerator` when active.
++    denominator: u4,
++    valign: VAlign,
++    halign: HAlign,
++    /// Active SGR style when written.
++    style: vt.Style,
++    /// Owned UTF-8 text payload.
++    text: []u8,
++    /// True when explicit `w > 0` was provided (fit all text into `cols`);
++    /// false when `w == 0` (each grapheme cluster snaps to its scaled grid).
++    explicit_width: bool,
++};
++
++/// Thread-safe snapshot of one visible OSC 66 text block for Renderer.
++pub const RenderItem = struct {
++    viewport_col: i32,
++    viewport_row: i32,
++    scale: u3,
++    cols: u16,
++    numerator: u4,
++    denominator: u4,
++    valign: VAlign,
++    halign: HAlign,
++    style: vt.Style,
++    text: []const u8,
++    explicit_width: bool,
++};
++
++/// Owned snapshot slice handed to AsyncJobSnapshot.
++pub const Snapshot = struct {
++    items: []RenderItem = &.{},
++
++    pub fn deinit(self: *Snapshot, alloc: std.mem.Allocator) void {
++        for (self.items) |item| alloc.free(item.text);
++        alloc.free(self.items);
++        self.items = &.{};
++    }
++};
++
++pub const Storage = struct {
++    primary: std.ArrayList(Entry) = .empty,
++    alternate: std.ArrayList(Entry) = .empty,
++    alt_generation: usize = 0,
++    dirty: u64 = 0,
++
++    pub const empty: Storage = .{};
++
++    pub fn deinit(self: *Storage, alloc: std.mem.Allocator, term: *vt.Terminal) void {
++        self.syncAlternateGeneration(alloc, term);
++        if (term.screens.get(.primary)) |screen| {
++            clearList(alloc, screen, &self.primary);
++        } else {
++            freeListTextOnly(alloc, &self.primary);
++        }
++        if (term.screens.get(.alternate)) |screen| {
++            clearList(alloc, screen, &self.alternate);
++        } else {
++            freeListTextOnly(alloc, &self.alternate);
++        }
++        self.primary.deinit(alloc);
++        self.alternate.deinit(alloc);
++        self.* = undefined;
++    }
++
++    pub fn hasEntries(self: *const Storage, term: *const vt.Terminal) bool {
++        return switch (term.screens.active_key) {
++            .primary => self.primary.items.len > 0,
++            .alternate => self.alternate.items.len > 0 and
++                self.alt_generation == (term.screens.generations.get(.alternate) orelse 0),
++        };
++    }
++
++    fn activeList(self: *Storage, alloc: std.mem.Allocator, term: *vt.Terminal) *std.ArrayList(Entry) {
++        self.syncAlternateGeneration(alloc, term);
++        return switch (term.screens.active_key) {
++            .primary => &self.primary,
++            .alternate => &self.alternate,
++        };
++    }
++
++    fn syncAlternateGeneration(self: *Storage, alloc: std.mem.Allocator, term: *const vt.Terminal) void {
++        const gen = term.screens.generations.get(.alternate) orelse 0;
++        if (gen == self.alt_generation) return;
++        // The old alternate screen (and its PageList pin pool) was destroyed.
++        freeListTextOnly(alloc, &self.alternate);
++        self.alt_generation = gen;
++        self.dirty +%= 1;
++    }
++
++    /// Process an OSC 66 command on `term`'s active screen.
++    pub fn handleOsc66(self: *Storage, alloc: std.mem.Allocator, term: *vt.Terminal, cmd: Osc) !void {
++        const scale: u3 = cmd.scale;
++        if (scale == 0) return;
++
++        // Per spec, `d` must be strictly greater than `n` when non-zero.
++        if (cmd.denominator > 0 and cmd.numerator >= cmd.denominator) return;
++        const frac_num: u4 = if (cmd.denominator > 0 and cmd.numerator > 0) cmd.numerator else 0;
++        const frac_den: u4 = if (frac_num > 0) cmd.denominator else 0;
++
++        const screen_cols: usize = term.cols;
++        const screen_rows: usize = term.rows;
++        if (screen_cols == 0 or screen_rows == 0) return;
++        if (scale > screen_rows or scale > screen_cols) return;
++        if (cmd.text.len == 0) return;
++
++        self.reapGarbage(alloc, term);
++
++        if (cmd.width > 0) {
++            const block_cols: usize = @as(usize, scale) * @as(usize, cmd.width);
++            if (block_cols > screen_cols) return;
++            try self.placeBlock(
++                alloc,
++                term,
++                block_cols,
++                scale,
++                frac_num,
++                frac_den,
++                cmd.valign,
++                cmd.halign,
++                cmd.text,
++                true,
++            );
++            return;
++        }
++
++        // w == 0: segment UTF-8 into grapheme clusters and lay out across lines.
++        const text: []const u8 = cmd.text;
++        var pos: usize = 0;
++        var seg_start: usize = 0;
++        var seg_base_cells: usize = 0;
++
++        while (pos < text.len) {
++            const cluster = nextCluster(text, pos);
++            pos = cluster.end;
++            if (cluster.width == 0) continue;
++
++            const cluster_cols: usize = @as(usize, scale) * cluster.width;
++            if (cluster_cols > screen_cols) {
++                // Flush anything before this oversized cluster and skip it.
++                if (seg_base_cells > 0) {
++                    try self.placeBlock(
++                        alloc,
++                        term,
++                        @as(usize, scale) * seg_base_cells,
++                        scale,
++                        frac_num,
++                        frac_den,
++                        cmd.valign,
++                        cmd.halign,
++                        text[seg_start..cluster.start],
++                        false,
++                    );
++                    seg_base_cells = 0;
++                }
++                seg_start = pos;
++                continue;
++            }
++
++            const screen = term.screens.active;
++            const cur_x: usize = if (screen.cursor.pending_wrap and term.modes.get(.wraparound))
++                0
++            else
++                screen.cursor.x;
++            const projected = cur_x + (seg_base_cells + cluster.width) * @as(usize, scale);
++
++            if (projected > screen_cols) {
++                if (seg_base_cells > 0) {
++                    try self.placeBlock(
++                        alloc,
++                        term,
++                        @as(usize, scale) * seg_base_cells,
++                        scale,
++                        frac_num,
++                        frac_den,
++                        cmd.valign,
++                        cmd.halign,
++                        text[seg_start..cluster.start],
++                        false,
++                    );
++                    seg_base_cells = 0;
++                }
++                seg_start = cluster.start;
++                if (term.modes.get(.wraparound)) {
++                    try self.wrapDown(term, scale);
++                } else {
++                    const target_x: u16 = @intCast(screen_cols - cluster_cols);
++                    term.screens.active.cursorAbsolute(target_x, term.screens.active.cursor.y);
++                }
++            }
++
++            if (seg_base_cells == 0) seg_start = cluster.start;
++            seg_base_cells += cluster.width;
++        }
++
++        if (seg_base_cells > 0) {
++            try self.placeBlock(
++                alloc,
++                term,
++                @as(usize, scale) * seg_base_cells,
++                scale,
++                frac_num,
++                frac_den,
++                cmd.valign,
++                cmd.halign,
++                text[seg_start..],
++                false,
++            );
++        }
++    }
++
++    fn wrapDown(self: *Storage, term: *vt.Terminal, rows: u3) !void {
++        _ = self;
++        const screen = term.screens.active;
++        screen.cursor.pending_wrap = false;
++        screen.cursorAbsolute(0, screen.cursor.y);
++        for (0..rows) |_| {
++            try term.index();
++        }
++    }
++
++    fn placeBlock(
++        self: *Storage,
++        alloc: std.mem.Allocator,
++        term: *vt.Terminal,
++        block_cols: usize,
++        block_rows: u3,
++        numerator: u4,
++        denominator: u4,
++        valign: VAlign,
++        halign: HAlign,
++        text: []const u8,
++        explicit_width: bool,
++    ) !void {
++        const screen_cols: usize = term.cols;
++        const screen_rows: usize = term.rows;
++        if (block_cols == 0 or block_cols > screen_cols or block_rows > screen_rows) return;
++
++        // Resolve pending wrap or line overflow before placing.
++        if (term.screens.active.cursor.pending_wrap and term.modes.get(.wraparound)) {
++            term.screens.active.cursor.pending_wrap = false;
++            term.screens.active.cursorAbsolute(0, term.screens.active.cursor.y);
++            try term.index();
++        }
++        if (@as(usize, term.screens.active.cursor.x) + block_cols > screen_cols) {
++            if (term.modes.get(.wraparound)) {
++                term.screens.active.cursor.pending_wrap = false;
++                term.screens.active.cursorAbsolute(0, term.screens.active.cursor.y);
++                try term.index();
++            } else {
++                const target_x: u16 = @intCast(screen_cols - block_cols);
++                term.screens.active.cursorAbsolute(target_x, term.screens.active.cursor.y);
++            }
++        }
++
++        // Ensure `block_rows` fit vertically by scrolling up if needed.
++        const cur_y: usize = term.screens.active.cursor.y;
++        if (cur_y + block_rows > screen_rows) {
++            const need = cur_y + block_rows - screen_rows;
++            const saved_x = term.screens.active.cursor.x;
++            for (0..need) |_| try term.index();
++            const new_y: u16 = @intCast(term.screens.active.cursor.y -| need);
++            term.screens.active.cursorAbsolute(saved_x, new_y);
++        }
++
++        const start_x: u16 = term.screens.active.cursor.x;
++        const start_y: u16 = term.screens.active.cursor.y;
++        const active_style = term.screens.active.cursor.style;
++
++        self.removeIntersectingActive(
++            alloc,
++            term,
++            start_x,
++            start_x + @as(u16, @intCast(block_cols)),
++            start_y,
++            start_y + @as(u16, block_rows),
++        );
++
++        // Fill the underlying cell rectangle with spaces carrying the active
++        // SGR style so cell backgrounds, selections, and cursor inversion
++        // cover the full multicell area without drawing duplicate 1x glyphs.
++        const saved_wrap = term.modes.get(.wraparound);
++        term.modes.set(.wraparound, false);
++        defer term.modes.set(.wraparound, saved_wrap);
++
++        for (0..block_rows) |r| {
++            term.screens.active.cursorAbsolute(start_x, start_y + @as(u16, @intCast(r)));
++            for (0..block_cols) |_| {
++                try term.print(' ');
++            }
++        }
++
++        // Position cursor after the block on its top row, per spec.
++        const end_x = @as(usize, start_x) + block_cols;
++        if (end_x < screen_cols) {
++            term.screens.active.cursorAbsolute(@intCast(end_x), start_y);
++            term.screens.active.cursor.pending_wrap = false;
++        } else {
++            term.screens.active.cursorAbsolute(@intCast(screen_cols - 1), start_y);
++            term.screens.active.cursor.pending_wrap = true;
++        }
++
++        const has_decoration = active_style.flags.underline != .none or
++            active_style.flags.strikethrough or
++            active_style.flags.overline;
++        if (!hasVisibleInk(text) and !has_decoration) return;
++
++        const screen = term.screens.active;
++        const base_pin = screen.pages.pin(.{ .active = .{
++            .x = start_x,
++            .y = start_y,
++        } }) orelse return;
++        const tracked = try screen.pages.trackPin(base_pin);
++        errdefer screen.pages.untrackPin(tracked);
++
++        const owned_text = try alloc.dupe(u8, text);
++        errdefer alloc.free(owned_text);
++
++        const list = self.activeList(alloc, term);
++        try list.append(alloc, .{
++            .pin = tracked,
++            .scale = block_rows,
++            .cols = @intCast(block_cols),
++            .numerator = numerator,
++            .denominator = denominator,
++            .valign = valign,
++            .halign = halign,
++            .style = active_style,
++            .text = owned_text,
++            .explicit_width = explicit_width,
++        });
++        self.dirty +%= 1;
++    }
++
++    /// Invalidate OSC 66 entries affected by a VT action before `term` executes it.
++    pub fn beforeVtAction(
++        self: *Storage,
++        alloc: std.mem.Allocator,
++        term: *vt.Terminal,
++        comptime action: anytype,
++        value: anytype,
++    ) void {
++        if (!self.hasEntries(term)) return;
++        const cols: u16 = term.cols;
++        const rows: u16 = term.rows;
++        const cx: u16 = term.screens.active.cursor.x;
++        const cy: u16 = term.screens.active.cursor.y;
++
++        switch (action) {
++            .full_reset => {
++                self.syncAlternateGeneration(alloc, term);
++                if (term.screens.get(.primary)) |screen| {
++                    if (self.primary.items.len > 0) {
++                        clearList(alloc, screen, &self.primary);
++                        self.dirty +%= 1;
++                    }
++                }
++                if (term.screens.get(.alternate)) |screen| {
++                    if (self.alternate.items.len > 0) {
++                        clearList(alloc, screen, &self.alternate);
++                        self.dirty +%= 1;
++                    }
++                }
++            },
++            .erase_display_below => {
++                self.removeIntersectingActive(alloc, term, cx, cols, cy, cy +| 1);
++                if (cy + 1 < rows) {
++                    self.removeIntersectingActive(alloc, term, 0, cols, cy + 1, rows);
++                }
++            },
++            .erase_display_above => {
++                if (cy > 0) {
++                    self.removeIntersectingActive(alloc, term, 0, cols, 0, cy);
++                }
++                self.removeIntersectingActive(alloc, term, 0, @min(cols, cx +| 1), cy, cy +| 1);
++            },
++            .erase_display_complete => {
++                self.removeIntersectingActive(alloc, term, 0, cols, 0, rows);
++            },
++            .erase_display_scrollback => {
++                self.removeScrollback(alloc, term);
++            },
++            .erase_display_scroll_complete => {
++                const list = self.activeList(alloc, term);
++                if (list.items.len > 0) {
++                    clearList(alloc, term.screens.active, list);
++                    self.dirty +%= 1;
++                }
++            },
++            .erase_line_right, .erase_line_right_unless_pending_wrap => {
++                self.removeIntersectingActive(alloc, term, cx, cols, cy, cy +| 1);
++            },
++            .erase_line_left => {
++                self.removeIntersectingActive(alloc, term, 0, @min(cols, cx +| 1), cy, cy +| 1);
++            },
++            .erase_line_complete => {
++                self.removeIntersectingActive(alloc, term, 0, cols, cy, cy +| 1);
++            },
++            .erase_chars => {
++                const count: u16 = @intCast(@min(value, cols));
++                self.removeIntersectingActive(alloc, term, cx, @min(cols, cx +| @max(1, count)), cy, cy +| 1);
++            },
++            .delete_chars, .insert_blanks => {
++                self.removeIntersectingActive(alloc, term, cx, cols, cy, cy +| 1);
++            },
++            .delete_lines, .insert_lines => {
++                const bottom: u16 = @min(rows, term.scrolling_region.bottom +| 1);
++                self.removeIntersectingActive(alloc, term, 0, cols, cy, bottom);
++            },
++            .print => {
++                self.removeIntersectingActive(alloc, term, cx, @min(cols, cx +| 2), cy, cy +| 1);
++            },
++            .print_slice => {
++                // Overwriting any active block along the written span removes it.
++                const len: usize = value.cps.len;
++                const end_col: u16 = @intCast(@min(@as(usize, cols), @as(usize, cx) + len * 2));
++                self.removeIntersectingActive(alloc, term, cx, end_col, cy, cy +| 1);
++                if (@as(usize, cx) + len > cols and term.modes.get(.wraparound)) {
++                    const extra_rows: u16 = @intCast(@min(@as(usize, rows), ((@as(usize, cx) + len) / @max(1, @as(usize, cols))) + 1));
++                    self.removeIntersectingActive(alloc, term, 0, cols, cy, @min(rows, cy +| extra_rows));
++                }
++            },
++            .print_repeat => {
++                const count: usize = value;
++                const end_col: u16 = @intCast(@min(@as(usize, cols), @as(usize, cx) + count * 2));
++                self.removeIntersectingActive(alloc, term, cx, end_col, cy, cy +| 1);
++            },
++            else => {},
++        }
++    }
++
++    /// Reap entries that became invalid or too large after terminal resize.
++    pub fn onResize(self: *Storage, alloc: std.mem.Allocator, term: *vt.Terminal) void {
++        self.syncAlternateGeneration(alloc, term);
++        if (term.screens.get(.primary)) |screen| {
++            pruneForSize(alloc, screen, &self.primary, term.cols, term.rows, &self.dirty);
++        }
++        if (term.screens.get(.alternate)) |screen| {
++            pruneForSize(alloc, screen, &self.alternate, term.cols, term.rows, &self.dirty);
++        }
++    }
++
++    /// Collect visible OSC 66 render items for the current RenderState viewport.
++    pub fn collectRenderItems(
++        self: *Storage,
++        alloc: std.mem.Allocator,
++        term: *vt.Terminal,
++        state: *const vt.RenderState,
++    ) !Snapshot {
++        self.reapGarbage(alloc, term);
++        const list = self.activeList(alloc, term);
++        if (list.items.len == 0 or state.rows == 0 or state.cols == 0) return .{};
++
++        const pages = &term.screens.active.pages;
++        const vp_top_pt = pages.pointFromPin(.screen, pages.getTopLeft(.viewport)) orelse return .{};
++        const vp_top: i64 = @intCast(vp_top_pt.screen.y);
++        const vp_start: i64 = @intCast(state.viewportStart());
++        const total_rows: i64 = @as(i64, state.rows) + state.overscan.above + state.overscan.below;
++
++        var items: std.ArrayList(RenderItem) = .empty;
++        errdefer {
++            for (items.items) |item| alloc.free(item.text);
++            items.deinit(alloc);
++        }
++
++        for (list.items) |entry| {
++            if (entry.pin.garbage) continue;
++            const pt = pages.pointFromPin(.screen, entry.pin.*) orelse continue;
++            const viewport_row = @as(i64, @intCast(pt.screen.y)) - vp_top + vp_start;
++            if (viewport_row + entry.scale <= 0 or viewport_row >= total_rows) continue;
++            const viewport_col: i32 = @intCast(pt.screen.x);
++            if (viewport_col >= state.cols) continue;
++
++            const text_copy = try alloc.dupe(u8, entry.text);
++            errdefer alloc.free(text_copy);
++            try items.append(alloc, .{
++                .viewport_col = viewport_col,
++                .viewport_row = @intCast(viewport_row),
++                .scale = entry.scale,
++                .cols = entry.cols,
++                .numerator = entry.numerator,
++                .denominator = entry.denominator,
++                .valign = entry.valign,
++                .halign = entry.halign,
++                .style = entry.style,
++                .text = text_copy,
++                .explicit_width = entry.explicit_width,
++            });
++        }
++
++        return .{ .items = try items.toOwnedSlice(alloc) };
++    }
++
++    fn reapGarbage(self: *Storage, alloc: std.mem.Allocator, term: *vt.Terminal) void {
++        const list = self.activeList(alloc, term);
++        const screen = term.screens.active;
++        var i: usize = 0;
++        while (i < list.items.len) {
++            if (list.items[i].pin.garbage) {
++                removeAt(alloc, screen, list, i);
++                self.dirty +%= 1;
++            } else {
++                i += 1;
++            }
++        }
++    }
++
++    fn removeIntersectingActive(
++        self: *Storage,
++        alloc: std.mem.Allocator,
++        term: *vt.Terminal,
++        x0: u16,
++        x1: u16,
++        y0: u16,
++        y1: u16,
++    ) void {
++        if (x0 >= x1 or y0 >= y1) return;
++        const list = self.activeList(alloc, term);
++        if (list.items.len == 0) return;
++
++        const screen = term.screens.active;
++        const pages = &screen.pages;
++        var i: usize = 0;
++        while (i < list.items.len) {
++            const entry = list.items[i];
++            if (entry.pin.garbage) {
++                removeAt(alloc, screen, list, i);
++                self.dirty +%= 1;
++                continue;
++            }
++            const pt = pages.pointFromPin(.active, entry.pin.*) orelse {
++                // Anchor is in scrollback; check if its lower rows still reach active area.
++                const scr = pages.pointFromPin(.screen, entry.pin.*) orelse {
++                    removeAt(alloc, screen, list, i);
++                    self.dirty +%= 1;
++                    continue;
++                };
++                const active_top = (pages.pointFromPin(.screen, pages.getTopLeft(.active)) orelse {
++                    i += 1;
++                    continue;
++                }).screen.y;
++                const entry_bottom = @as(i64, @intCast(scr.screen.y)) + entry.scale;
++                const active_y0 = @as(i64, @intCast(active_top)) + y0;
++                const active_y1 = @as(i64, @intCast(active_top)) + y1;
++                const ex0: u16 = scr.screen.x;
++                const ex1: u16 = ex0 +| entry.cols;
++                if (entry_bottom > active_y0 and @as(i64, @intCast(scr.screen.y)) < active_y1 and ex0 < x1 and ex1 > x0) {
++                    removeAt(alloc, screen, list, i);
++                    self.dirty +%= 1;
++                    continue;
++                }
++                i += 1;
++                continue;
++            };
++            const ex0: u16 = pt.active.x;
++            const ex1: u16 = ex0 +| entry.cols;
++            const ey0: u16 = @intCast(pt.active.y);
++            const ey1: u16 = ey0 +| entry.scale;
++            if (ex0 < x1 and ex1 > x0 and ey0 < y1 and ey1 > y0) {
++                removeAt(alloc, screen, list, i);
++                self.dirty +%= 1;
++            } else {
++                i += 1;
++            }
++        }
++    }
++
++    fn removeScrollback(self: *Storage, alloc: std.mem.Allocator, term: *vt.Terminal) void {
++        const list = self.activeList(alloc, term);
++        const screen = term.screens.active;
++        const pages = &screen.pages;
++        var i: usize = 0;
++        while (i < list.items.len) {
++            const entry = list.items[i];
++            if (entry.pin.garbage or pages.pointFromPin(.active, entry.pin.*) == null) {
++                removeAt(alloc, screen, list, i);
++                self.dirty +%= 1;
++            } else {
++                i += 1;
++            }
++        }
++    }
++};
++
++pub fn itemsEqual(a: []const RenderItem, b: []const RenderItem) bool {
++    if (a.len != b.len) return false;
++    for (a, b) |x, y| {
++        if (x.viewport_col != y.viewport_col or
++            x.viewport_row != y.viewport_row or
++            x.scale != y.scale or
++            x.cols != y.cols or
++            x.numerator != y.numerator or
++            x.denominator != y.denominator or
++            x.valign != y.valign or
++            x.halign != y.halign or
++            x.explicit_width != y.explicit_width or
++            !std.meta.eql(x.style, y.style) or
++            !std.mem.eql(u8, x.text, y.text))
++        {
++            return false;
++        }
++    }
++    return true;
++}
++
++const Cluster = struct {
++    start: usize,
++    end: usize,
++    width: usize,
++};
++
++/// Advance one extended grapheme cluster from `text[pos..]`, returning its byte
++/// range and terminal cell width (0, 1, or 2).
++pub fn nextCluster(text: []const u8, pos: usize) Cluster {
++    std.debug.assert(pos < text.len);
++    const first_len = std.unicode.utf8ByteSequenceLength(text[pos]) catch return .{
++        .start = pos,
++        .end = pos + 1,
++        .width = 1,
++    };
++    if (pos + first_len > text.len) return .{
++        .start = pos,
++        .end = text.len,
++        .width = 1,
++    };
++    const first_cp = std.unicode.utf8Decode(text[pos .. pos + first_len]) catch return .{
++        .start = pos,
++        .end = pos + first_len,
++        .width = 1,
++    };
++
++    var end: usize = pos + first_len;
++    var prev_cp: u21 = first_cp;
++    var break_state: uucode.grapheme.BreakState = .default;
++    var width: usize = codepointWidth(first_cp);
++
++    while (end < text.len) {
++        const next_len = std.unicode.utf8ByteSequenceLength(text[end]) catch break;
++        if (end + next_len > text.len) break;
++        const next_cp = std.unicode.utf8Decode(text[end .. end + next_len]) catch break;
++        if (uucode.grapheme.isBreak(prev_cp, next_cp, &break_state)) break;
++        if (next_cp == 0xFE0F and width == 1) {
++            if (first_cp <= uucode.config.max_code_point and uucode.get(.is_emoji_vs_base, first_cp)) {
++                width = 2;
++            }
++        } else if (next_cp == 0xFE0E and width == 2) {
++            if (first_cp <= uucode.config.max_code_point and uucode.get(.is_emoji_vs_base, first_cp)) {
++                width = 1;
++            }
++        }
++        prev_cp = next_cp;
++        end += next_len;
++    }
++
++    return .{ .start = pos, .end = end, .width = width };
++}
++
++pub fn codepointWidth(cp: u21) usize {
++    if (cp < 0x20 or (cp >= 0x7f and cp <= 0x9f)) return 0;
++    if (cp <= 0x7e) return 1;
++    if (cp > uucode.config.max_code_point) return 1;
++    return uucode.get(.width, cp);
++}
++
++fn hasVisibleInk(text: []const u8) bool {
++    for (text) |b| {
++        if (b != ' ') return true;
++    }
++    return false;
++}
++
++fn removeAt(alloc: std.mem.Allocator, screen: *vt.Screen, list: *std.ArrayList(Entry), index: usize) void {
++    const entry = list.swapRemove(index);
++    screen.pages.untrackPin(entry.pin);
++    alloc.free(entry.text);
++}
++
++fn clearList(alloc: std.mem.Allocator, screen: *vt.Screen, list: *std.ArrayList(Entry)) void {
++    for (list.items) |entry| {
++        screen.pages.untrackPin(entry.pin);
++        alloc.free(entry.text);
++    }
++    list.clearRetainingCapacity();
++}
++
++fn freeListTextOnly(alloc: std.mem.Allocator, list: *std.ArrayList(Entry)) void {
++    for (list.items) |entry| alloc.free(entry.text);
++    list.clearRetainingCapacity();
++}
++
++fn pruneForSize(
++    alloc: std.mem.Allocator,
++    screen: *vt.Screen,
++    list: *std.ArrayList(Entry),
++    cols: u16,
++    rows: u16,
++    dirty: *u64,
++) void {
++    var i: usize = 0;
++    while (i < list.items.len) {
++        const entry = list.items[i];
++        if (entry.pin.garbage or entry.cols > cols or entry.scale > rows) {
++            removeAt(alloc, screen, list, i);
++            dirty.* +%= 1;
++        } else {
++            i += 1;
++        }
++    }
++}
++
++test "OSC 66 probe advances cursor by w cells without retaining blank entry" {
++    const testing = std.testing;
++    const alloc = testing.allocator;
++    var term: vt.Terminal = try .init(testing.io, alloc, .{ .cols = 80, .rows = 24 });
++    defer term.deinit(alloc);
++    var storage: Storage = .empty;
++    defer storage.deinit(alloc, &term);
++
++    try testing.expectEqual(@as(u16, 0), term.screens.active.cursor.x);
++    try storage.handleOsc66(alloc, &term, .{ .width = 2, .text = " " });
++    try testing.expectEqual(@as(u16, 2), term.screens.active.cursor.x);
++    try testing.expectEqual(@as(u16, 0), term.screens.active.cursor.y);
++    try testing.expect(!storage.hasEntries(&term));
++
++    try storage.handleOsc66(alloc, &term, .{ .scale = 2, .text = " " });
++    try testing.expectEqual(@as(u16, 4), term.screens.active.cursor.x);
++    try testing.expectEqual(@as(u16, 0), term.screens.active.cursor.y);
++    try testing.expect(!storage.hasEntries(&term));
++}
++
++test "OSC 66 s=3 and fractional s=2:n=3:d=4:w=3 store entries and advance cursor" {
++    const testing = std.testing;
++    const alloc = testing.allocator;
++    var term: vt.Terminal = try .init(testing.io, alloc, .{ .cols = 80, .rows = 24 });
++    defer term.deinit(alloc);
++    var storage: Storage = .empty;
++    defer storage.deinit(alloc, &term);
++
++    try storage.handleOsc66(alloc, &term, .{ .scale = 3, .text = "Hello" });
++    try testing.expectEqual(@as(u16, 15), term.screens.active.cursor.x);
++    try testing.expectEqual(@as(u16, 0), term.screens.active.cursor.y);
++    try testing.expectEqual(@as(usize, 1), storage.primary.items.len);
++    try testing.expectEqual(@as(u16, 15), storage.primary.items[0].cols);
++    try testing.expectEqual(@as(u3, 3), storage.primary.items[0].scale);
++
++    term.screens.active.cursorAbsolute(0, 4);
++    try storage.handleOsc66(alloc, &term, .{
++        .scale = 2,
++        .width = 3,
++        .numerator = 3,
++        .denominator = 4,
++        .text = "Head",
++    });
++    try testing.expectEqual(@as(u16, 6), term.screens.active.cursor.x);
++    try testing.expectEqual(@as(u16, 4), term.screens.active.cursor.y);
++    try testing.expectEqual(@as(usize, 2), storage.primary.items.len);
++    try testing.expectEqual(@as(u16, 6), storage.primary.items[1].cols);
++    try testing.expectEqual(@as(u4, 3), storage.primary.items[1].numerator);
++    try testing.expectEqual(@as(u4, 4), storage.primary.items[1].denominator);
++    try testing.expect(storage.primary.items[1].explicit_width);
++}
++
++test "OSC 66 scrolls up at bottom of screen and tracks pins into scrollback" {
++    const testing = std.testing;
++    const alloc = testing.allocator;
++    var term: vt.Terminal = try .init(testing.io, alloc, .{ .cols = 40, .rows = 6 });
++    defer term.deinit(alloc);
++    var storage: Storage = .empty;
++    defer storage.deinit(alloc, &term);
++
++    term.screens.active.cursorAbsolute(0, 5);
++    try storage.handleOsc66(alloc, &term, .{ .scale = 3, .text = "Bot" });
++    try testing.expectEqual(@as(u16, 9), term.screens.active.cursor.x);
++    try testing.expectEqual(@as(u16, 3), term.screens.active.cursor.y);
++
++    var state: vt.RenderState = .empty;
++    defer state.deinit(alloc);
++    try state.update(alloc, &term);
++    var snap = try storage.collectRenderItems(alloc, &term, &state);
++    defer snap.deinit(alloc);
++    try testing.expectEqual(@as(usize, 1), snap.items.len);
++    try testing.expectEqual(@as(i32, 3), snap.items[0].viewport_row);
++
++    // Scroll 4 lines so top row of the 3-row heading scrolls partially off top (-1).
++    term.screens.active.cursorAbsolute(0, 5);
++    for (0..4) |_| try term.index();
++    try state.update(alloc, &term);
++    var snap2 = try storage.collectRenderItems(alloc, &term, &state);
++    defer snap2.deinit(alloc);
++    try testing.expectEqual(@as(usize, 1), snap2.items.len);
++    try testing.expectEqual(@as(i32, -1), snap2.items[0].viewport_row);
++}
++
++test "OSC 66 entries clear on overwrite, erase, and invalid fraction" {
++    const testing = std.testing;
++    const alloc = testing.allocator;
++    var term: vt.Terminal = try .init(testing.io, alloc, .{ .cols = 40, .rows = 10 });
++    defer term.deinit(alloc);
++    var storage: Storage = .empty;
++    defer storage.deinit(alloc, &term);
++
++    // Invalid fraction (n >= d with d > 0) is discarded.
++    try storage.handleOsc66(alloc, &term, .{ .scale = 2, .numerator = 4, .denominator = 4, .text = "Bad" });
++    try testing.expect(!storage.hasEntries(&term));
++
++    try storage.handleOsc66(alloc, &term, .{ .scale = 2, .text = "Hi" });
++    try testing.expectEqual(@as(usize, 1), storage.primary.items.len);
++
++    // Printing over row 1 of the 2-row block removes it.
++    term.screens.active.cursorAbsolute(1, 1);
++    storage.beforeVtAction(alloc, &term, .print, .{ .cp = 'x' });
++    try testing.expectEqual(@as(usize, 0), storage.primary.items.len);
++}
++
++test "vt.Stream dispatches OSC 66 probe and headings end-to-end" {
++    const testing = std.testing;
++    const alloc = testing.allocator;
++    var term: vt.Terminal = try .init(testing.io, alloc, .{ .cols = 80, .rows = 24 });
++    defer term.deinit(alloc);
++
++    const ghostty_vt = vt;
++    const ProbeHandler = struct {
++        alloc: std.mem.Allocator,
++        term: *ghostty_vt.Terminal,
++        storage: Storage = .empty,
++        cpr_cols: std.ArrayList(u16) = .empty,
++
++        pub fn deinit(self: *@This()) void {
++            self.storage.deinit(self.alloc, self.term);
++            self.cpr_cols.deinit(self.alloc);
++        }
++
++        pub fn vt(
++            self: *@This(),
++            comptime action: ghostty_vt.Stream(@This()).Action.Tag,
++            value: ghostty_vt.Stream(@This()).Action.Value(action),
++        ) void {
++            self.storage.beforeVtAction(self.alloc, self.term, action, value);
++            switch (action) {
++                .kitty_text_sizing => self.storage.handleOsc66(self.alloc, self.term, value) catch unreachable,
++                .device_status => if (value.request == .cursor_position) {
++                    self.cpr_cols.append(self.alloc, self.term.screens.active.cursor.x + 1) catch unreachable;
++                },
++                .carriage_return => self.term.carriageReturn(),
++                .linefeed => self.term.linefeed() catch unreachable,
++                else => {},
++            }
++        }
++    };
++
++    var stream: vt.Stream(ProbeHandler) = .init(.{
++        .allocator = alloc,
++        .handler = .{ .alloc = alloc, .term = &term },
++    });
++    defer stream.deinit();
++
++    // Exact probe sequence sent by glow v3.1.0 utils/textsize.go.
++    stream.nextSlice("\r\x1b[6n\x1b]66;w=2; \x07\x1b[6n\r");
++    try testing.expectEqualSlices(u16, &.{ 1, 3 }, stream.handler.cpr_cols.items);
++    try testing.expect(!stream.handler.storage.hasEntries(&term));
++
++    // Exact heading sequences emitted by glow v3.1.0 for H1 (3x), H2 (2x), H3 (1.5x).
++    stream.nextSlice("\x1b]66;s=3;SL6801\x1b\\\n\n\n\x1b]66;s=2;Daily\x1b\\\n\n\x1b]66;s=2:n=3:d=4:w=3;Head\x1b\\");
++    try testing.expectEqual(@as(usize, 3), stream.handler.storage.primary.items.len);
++    try testing.expectEqualStrings("SL6801", stream.handler.storage.primary.items[0].text);
++    try testing.expectEqual(@as(u3, 3), stream.handler.storage.primary.items[0].scale);
++    try testing.expectEqualStrings("Daily", stream.handler.storage.primary.items[1].text);
++    try testing.expectEqual(@as(u3, 2), stream.handler.storage.primary.items[1].scale);
++    try testing.expectEqualStrings("Head", stream.handler.storage.primary.items[2].text);
++    try testing.expectEqual(@as(u4, 3), stream.handler.storage.primary.items[2].numerator);
++    try testing.expectEqual(@as(u4, 4), stream.handler.storage.primary.items[2].denominator);
++}
+diff --git a/src/main.zig b/src/main.zig
+index 4b5040b..f11e847 100644
+--- a/src/main.zig
++++ b/src/main.zig
+@@ -613,6 +613,7 @@ test {
+     _ = @import("sprite/draw/symbols_for_legacy_computing_supplement.zig");
+     _ = @import("sprite/draw/special.zig");
+     _ = @import("TextShaper.zig");
++    _ = @import("TextSizing.zig");
+     _ = Window;
+ }
+ 

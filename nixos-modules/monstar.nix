@@ -26,9 +26,11 @@ in
     ../patches/monstar-synthetic-italic.patch
     ../patches/monstar-kitty-block-shades.patch
     ../patches/monstar-ssh.patch
+    ../patches/monstar-osc66.patch
   ];
   config.dev.johnrinehart.monstar.libghosttyVtPatches = lib.mkBefore [
     ../patches/libghostty-vt-kitty-placeholder-crop.patch
+    ../patches/libghostty-vt-kitty-text-sizing-dispatch.patch
   ];
 
   config.nixpkgs.overlays = lib.mkAfter [
