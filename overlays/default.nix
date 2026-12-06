@@ -11,6 +11,7 @@ inputs: {
         "mbp-apple-silicon-qemu-vm.nix"
         "nixos-installer-boot.nix"
         "provision-mac.nix"
+        "psi-tui.nix"
         "secretspec"
         "serial-provisioner.nix"
         "shotedit"

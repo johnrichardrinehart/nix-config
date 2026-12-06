@@ -72,6 +72,11 @@
       flake = false;
     };
 
+    psi-zig = {
+      url = "github:johnrichardrinehart/psi/zig-rewrite";
+      flake = false;
+    };
+
     psi-plugins = {
       url = "github:johnrichardrinehart/psi-plugins";
       inputs.nixpkgs.follows = "nixpkgs";
