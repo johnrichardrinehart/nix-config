@@ -1,5 +1,5 @@
 diff --git a/src/App.zig b/src/App.zig
-index 83d314c..9434b82 100644
+index 83d314c..1b564e8 100644
 --- a/src/App.zig
 +++ b/src/App.zig
 @@ -38,6 +38,7 @@ const FrameDamageTracker = @import("FrameDamageTracker.zig");
@@ -21,11 +21,22 @@ index 83d314c..9434b82 100644
  /// The window geometry changed, so a repaint at the new size must
  /// happen even while synchronized output has content frames frozen.
  geometry_redraw: bool,
-@@ -451,16 +456,21 @@ const AppStreamHandler = struct {
+@@ -451,16 +456,32 @@ const AppStreamHandler = struct {
          comptime action: AppStream.Action.Tag,
          value: AppStream.Action.Value(action),
      ) void {
-+        // Invalidate OSC 66 entries overwritten or erased by this VT action.
++        // Handle OSC 66 overwrite Rule 4 and invalidation before forwarding.
++        if (action == .print_slice and self.app.text_sizing.hasLowerRowOnLine(
++            self.app.alloc,
++            &self.app.term,
++            self.app.term.screens.active.cursor.y,
++        )) {
++            for (value.cps) |cp| {
++                self.app.text_sizing.beforeVtAction(self.app.alloc, &self.app.term, .print, .{ .cp = @as(u21, @intCast(cp)) });
++                self.terminal_handler.vt(.print, .{ .cp = @as(u21, @intCast(cp)) });
++            }
++            return;
++        }
 +        self.app.text_sizing.beforeVtAction(self.app.alloc, &self.app.term, action, value);
          // Clipboard reads are asynchronous on Wayland. Keep libghostty's
          // parsing, but route both clipboard protocols around its synchronous
@@ -44,7 +55,7 @@ index 83d314c..9434b82 100644
              .color_operation => self.app.handleOscColorOperation(&value.requests, value.terminator),
              .kitty_color_report => self.app.answerKittySelectionColorQueries(value),
              .clipboard_contents => self.app.setOsc52Clipboard(value.kind, value.data),
-@@ -1887,6 +1897,7 @@ pub fn deinit(self: *App) void {
+@@ -1887,6 +1908,7 @@ pub fn deinit(self: *App) void {
      self.scroll_detector.deinit(self.alloc);
      self.render_state.deinit(self.alloc);
      self.stream.deinit();
@@ -52,7 +63,7 @@ index 83d314c..9434b82 100644
      self.term.deinit(self.alloc);
      self.font.deinit(self.alloc);
      self.config_arena.deinit();
-@@ -3429,6 +3440,7 @@ test "mode 2031 reports only on query, not when enabled or restored" {
+@@ -3429,6 +3451,7 @@ test "mode 2031 reports only on query, not when enabled or restored" {
      app.alloc = alloc;
      app.term = try .init(std.testing.io, alloc, .{ .cols = 10, .rows = 3 });
      defer app.term.deinit(alloc);
@@ -60,7 +71,7 @@ index 83d314c..9434b82 100644
      app.stream = .init(.{
          .allocator = alloc,
          .handler = .{ .app = app, .terminal_handler = .init(&app.term) },
-@@ -4798,6 +4810,7 @@ test "ordinary STRING pastes and text drops decode Latin-1" {
+@@ -4798,6 +4821,7 @@ test "ordinary STRING pastes and text drops decode Latin-1" {
      app.alloc = alloc;
      app.term = try .init(std.testing.io, alloc, .{ .cols = 10, .rows = 3 });
      defer app.term.deinit(alloc);
@@ -68,7 +79,7 @@ index 83d314c..9434b82 100644
      app.stream = .init(.{
          .allocator = alloc,
          .handler = .{ .app = app, .terminal_handler = .init(&app.term) },
-@@ -4842,6 +4855,7 @@ test "terminal paste is atomic at the PTY backlog limit" {
+@@ -4842,6 +4866,7 @@ test "terminal paste is atomic at the PTY backlog limit" {
      app.alloc = alloc;
      app.term = try .init(std.testing.io, alloc, .{ .cols = 10, .rows = 3 });
      defer app.term.deinit(alloc);
@@ -76,7 +87,7 @@ index 83d314c..9434b82 100644
      app.stream = .init(.{
          .allocator = alloc,
          .handler = .{ .app = app, .terminal_handler = .init(&app.term) },
-@@ -7385,13 +7399,26 @@ fn startAsyncRender(self: *App) !AsyncRenderStart {
+@@ -7385,13 +7410,26 @@ fn startAsyncRender(self: *App) !AsyncRenderStart {
              self.async_job.releaseKitty(self.alloc, &self.kitty_cache);
          }
          self.kitty_cache.sweep(self.alloc);
@@ -108,7 +119,7 @@ index 83d314c..9434b82 100644
          if (overlay_dirty or (self.render_state.dirty != .full and !all_rows_dirty)) scroll = null;
          // Nothing to draw: content is clean and every overlay input
          // matches the previous job. Parse batches that only stream
-@@ -7467,6 +7494,7 @@ fn startAsyncRender(self: *App) !AsyncRenderStart {
+@@ -7467,6 +7505,7 @@ fn startAsyncRender(self: *App) !AsyncRenderStart {
          .scrollbar = if (frozen) null else self.async_job.scrollbar,
          .copy_brackets = if (frozen) null else self.async_job.copy_brackets,
          .kitty_items = self.async_job.kitty,
@@ -116,7 +127,7 @@ index 83d314c..9434b82 100644
          .overlay_dirty = overlay_dirty,
          .scroll_shift = if (scroll) |value| value.shift else null,
          .scroll_offset = @min(self.render_scroll_offset, self.font.cell_height - 1),
-@@ -7479,6 +7507,7 @@ fn startAsyncRender(self: *App) !AsyncRenderStart {
+@@ -7479,6 +7518,7 @@ fn startAsyncRender(self: *App) !AsyncRenderStart {
          return .deferred;
      };
      if (!frozen) self.kitty_dirty_seen = self.term.screens.active.kitty_images.dirty;
@@ -124,7 +135,7 @@ index 83d314c..9434b82 100644
      if (!frozen) self.async_force_full = false;
      if (self.window.telemetry) |telemetry| telemetry.renderSubmitted(telemetry_start);
      return .submitted;
-@@ -8107,6 +8136,7 @@ fn applyTerminalSize(self: *App) !void {
+@@ -8107,6 +8147,7 @@ fn applyTerminalSize(self: *App) !void {
              },
          });
          if (cells_changed) self.refreshSearch();
@@ -719,10 +730,10 @@ index 67ad45d..f61b3e1 100644
 +}
 diff --git a/src/TextSizing.zig b/src/TextSizing.zig
 new file mode 100644
-index 0000000..2f30102
+index 0000000..3815f07
 --- /dev/null
 +++ b/src/TextSizing.zig
-@@ -0,0 +1,897 @@
+@@ -0,0 +1,1056 @@
 +//! Kitty text sizing protocol (OSC 66) storage and viewport snapshot.
 +//!
 +//! Tracks placed OSC 66 text blocks on each screen using libghostty-vt
@@ -986,6 +997,9 @@ index 0000000..2f30102
 +        const screen_rows: usize = term.rows;
 +        if (block_cols == 0 or block_cols > screen_cols or block_rows > screen_rows) return;
 +
++        // Rule 4: if cursor is on a lower row of an existing multicell, skip past it.
++        _ = self.skipLowerRowBeforePrint(alloc, term);
++
 +        // Resolve pending wrap or line overflow before placing.
 +        if (term.screens.active.cursor.pending_wrap and term.modes.get(.wraparound)) {
 +            term.screens.active.cursor.pending_wrap = false;
@@ -1082,6 +1096,111 @@ index 0000000..2f30102
 +        self.dirty +%= 1;
 +    }
 +
++    /// Return the column right past an active OSC 66 entry whose lower row
++    /// (`entry_y < cy < entry_y + scale`) covers `(cx, cy)`, or null if none.
++    fn lowerRowEntryEnd(
++        self: *Storage,
++        alloc: std.mem.Allocator,
++        term: *vt.Terminal,
++        cx: u16,
++        cy: u16,
++    ) ?u16 {
++        const list = self.activeList(alloc, term);
++        if (list.items.len == 0) return null;
++        const pages = &term.screens.active.pages;
++        const active_top: i64 = @intCast((pages.pointFromPin(.screen, pages.getTopLeft(.active)) orelse return null).screen.y);
++        const target_y: i64 = active_top + cy;
++        for (list.items) |entry| {
++            if (entry.pin.garbage) continue;
++            const scr = pages.pointFromPin(.screen, entry.pin.*) orelse continue;
++            const ey0: i64 = @intCast(scr.screen.y);
++            const ey1: i64 = ey0 + entry.scale;
++            if (target_y <= ey0 or target_y >= ey1) continue;
++            const ex0: u16 = scr.screen.x;
++            const ex1: u16 = ex0 +| entry.cols;
++            if (cx >= ex0 and cx < ex1) return ex1;
++        }
++        return null;
++    }
++
++    /// True if any active OSC 66 entry has a non-first row (`entry_y < cy < entry_y + scale`) on `cy`.
++    pub fn hasLowerRowOnLine(self: *Storage, alloc: std.mem.Allocator, term: *vt.Terminal, cy: u16) bool {
++        const list = self.activeList(alloc, term);
++        if (list.items.len == 0) return false;
++        const pages = &term.screens.active.pages;
++        const active_top: i64 = @intCast((pages.pointFromPin(.screen, pages.getTopLeft(.active)) orelse return false).screen.y);
++        const target_y: i64 = active_top + cy;
++        for (list.items) |entry| {
++            if (entry.pin.garbage) continue;
++            const scr = pages.pointFromPin(.screen, entry.pin.*) orelse continue;
++            const ey0: i64 = @intCast(scr.screen.y);
++            const ey1: i64 = ey0 + entry.scale;
++            if (target_y > ey0 and target_y < ey1) return true;
++        }
++        return false;
++    }
++
++    /// Kitty OSC 66 overwrite rule 4: when writing text on a row after the
++    /// first row of a multicell character, move the cursor past the multicell
++    /// cells on that row instead of erasing the multicell character.
++    pub fn skipLowerRowBeforePrint(self: *Storage, alloc: std.mem.Allocator, term: *vt.Terminal) bool {
++        if (!self.hasEntries(term)) return false;
++        var skipped = false;
++        var guard: usize = 0;
++        while (guard < 64) : (guard += 1) {
++            const screen = term.screens.active;
++            const end_x = self.lowerRowEntryEnd(alloc, term, screen.cursor.x, screen.cursor.y) orelse break;
++            skipped = true;
++            screen.cursor.pending_wrap = false;
++            if (end_x < term.cols) {
++                screen.cursorAbsolute(end_x, screen.cursor.y);
++            } else {
++                screen.cursorAbsolute(0, screen.cursor.y);
++                term.index() catch break;
++            }
++        }
++        return skipped;
++    }
++
++    /// Erase any active OSC 66 entry whose topmost row (`entry_y == cy`)
++    /// intersects `[x0, x1)`.
++    pub fn removeTopRowIntersecting(
++        self: *Storage,
++        alloc: std.mem.Allocator,
++        term: *vt.Terminal,
++        x0: u16,
++        x1: u16,
++        cy: u16,
++    ) void {
++        if (x0 >= x1) return;
++        const list = self.activeList(alloc, term);
++        if (list.items.len == 0) return;
++
++        const screen = term.screens.active;
++        const pages = &screen.pages;
++        var i: usize = 0;
++        while (i < list.items.len) {
++            const entry = list.items[i];
++            if (entry.pin.garbage) {
++                removeAt(alloc, screen, list, i);
++                self.dirty +%= 1;
++                continue;
++            }
++            const pt = pages.pointFromPin(.active, entry.pin.*) orelse {
++                i += 1;
++                continue;
++            };
++            const ex0: u16 = pt.active.x;
++            const ex1: u16 = ex0 +| entry.cols;
++            if (pt.active.y == cy and ex0 < x1 and ex1 > x0) {
++                removeAt(alloc, screen, list, i);
++                self.dirty +%= 1;
++            } else {
++                i += 1;
++            }
++        }
++    }
++
 +    /// Invalidate OSC 66 entries affected by a VT action before `term` executes it.
 +    pub fn beforeVtAction(
 +        self: *Storage,
@@ -1158,22 +1277,33 @@ index 0000000..2f30102
 +                self.removeIntersectingActive(alloc, term, 0, cols, cy, bottom);
 +            },
 +            .print => {
-+                self.removeIntersectingActive(alloc, term, cx, @min(cols, cx +| 2), cy, cy +| 1);
++                _ = self.skipLowerRowBeforePrint(alloc, term);
++                const nx = term.screens.active.cursor.x;
++                const ny = term.screens.active.cursor.y;
++                self.removeTopRowIntersecting(alloc, term, nx, @min(cols, nx +| 2), ny);
 +            },
 +            .print_slice => {
-+                // Overwriting any active block along the written span removes it.
++                _ = self.skipLowerRowBeforePrint(alloc, term);
++                const nx = term.screens.active.cursor.x;
++                const ny = term.screens.active.cursor.y;
 +                const len: usize = value.cps.len;
-+                const end_col: u16 = @intCast(@min(@as(usize, cols), @as(usize, cx) + len * 2));
-+                self.removeIntersectingActive(alloc, term, cx, end_col, cy, cy +| 1);
-+                if (@as(usize, cx) + len > cols and term.modes.get(.wraparound)) {
-+                    const extra_rows: u16 = @intCast(@min(@as(usize, rows), ((@as(usize, cx) + len) / @max(1, @as(usize, cols))) + 1));
-+                    self.removeIntersectingActive(alloc, term, 0, cols, cy, @min(rows, cy +| extra_rows));
++                const end_col: u16 = @intCast(@min(@as(usize, cols), @as(usize, nx) + len * 2));
++                self.removeTopRowIntersecting(alloc, term, nx, end_col, ny);
++                if (@as(usize, nx) + len > cols and term.modes.get(.wraparound)) {
++                    const extra_rows: u16 = @intCast(@min(@as(usize, rows), ((@as(usize, nx) + len) / @max(1, @as(usize, cols))) + 1));
++                    for (1..extra_rows) |dr| {
++                        const ry = ny +| @as(u16, @intCast(dr));
++                        if (ry < rows) self.removeTopRowIntersecting(alloc, term, 0, cols, ry);
++                    }
 +                }
 +            },
 +            .print_repeat => {
++                _ = self.skipLowerRowBeforePrint(alloc, term);
++                const nx = term.screens.active.cursor.x;
++                const ny = term.screens.active.cursor.y;
 +                const count: usize = value;
-+                const end_col: u16 = @intCast(@min(@as(usize, cols), @as(usize, cx) + count * 2));
-+                self.removeIntersectingActive(alloc, term, cx, end_col, cy, cy +| 1);
++                const end_col: u16 = @intCast(@min(@as(usize, cols), @as(usize, nx) + count * 2));
++                self.removeTopRowIntersecting(alloc, term, nx, end_col, ny);
 +            },
 +            else => {},
 +        }
@@ -1556,10 +1686,50 @@ index 0000000..2f30102
 +    try storage.handleOsc66(alloc, &term, .{ .scale = 2, .text = "Hi" });
 +    try testing.expectEqual(@as(usize, 1), storage.primary.items.len);
 +
-+    // Printing over row 1 of the 2-row block removes it.
++    // Rule 4: printing on row 1 (a lower row) of an s=2 block skips past it
++    // without erasing the block.
 +    term.screens.active.cursorAbsolute(1, 1);
 +    storage.beforeVtAction(alloc, &term, .print, .{ .cp = 'x' });
++    try testing.expectEqual(@as(usize, 1), storage.primary.items.len);
++    try testing.expectEqual(@as(u16, 4), term.screens.active.cursor.x);
++    try testing.expectEqual(@as(u16, 1), term.screens.active.cursor.y);
++
++    // Printing on row 0 (top row) of the s=2 block erases it (Rule 2/3).
++    term.screens.active.cursorAbsolute(1, 0);
++    storage.beforeVtAction(alloc, &term, .print, .{ .cp = 'x' });
 +    try testing.expectEqual(@as(usize, 0), storage.primary.items.len);
++}
++
++test "OSC 66 Rule 4 preserves glow H2 heading across glamour row y+1 padding spaces" {
++    const testing = std.testing;
++    const alloc = testing.allocator;
++    var term: vt.Terminal = try .init(testing.io, alloc, .{ .cols = 140, .rows = 24 });
++    defer term.deinit(alloc);
++    var storage: Storage = .empty;
++    defer storage.deinit(alloc, &term);
++
++    // Reproduce exact glow/glamour H2 layout: 2-space margin + two adjacent s=2
++    // chunks, followed by CRLF and 78 padding spaces on row y+1.
++    try term.print(' ');
++    try term.print(' ');
++    try storage.handleOsc66(alloc, &term, .{
++        .scale = 2,
++        .text = "1. Fresh Empty-FAT32 Boot & Provisioning",
++    });
++    try storage.handleOsc66(alloc, &term, .{
++        .scale = 2,
++        .text = " Flow",
++    });
++    term.carriageReturn();
++    try term.linefeed();
++    for (0..78) |_| {
++        storage.beforeVtAction(alloc, &term, .print, .{ .cp = ' ' });
++        try term.print(' ');
++    }
++
++    try testing.expectEqual(@as(usize, 2), storage.primary.items.len);
++    try testing.expectEqualStrings("1. Fresh Empty-FAT32 Boot & Provisioning", storage.primary.items[0].text);
++    try testing.expectEqualStrings(" Flow", storage.primary.items[1].text);
 +}
 +
 +test "vt.Stream dispatches OSC 66 probe and headings end-to-end" {
