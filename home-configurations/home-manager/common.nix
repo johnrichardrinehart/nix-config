@@ -240,6 +240,14 @@ in
         palette = 14=#8BD5CA
         palette = 15=#A5ADCB
       '';
+      ".config/glow/glow.yml".text = ''
+        style: "auto"
+        mouse: false
+        pager: false
+        width: 0
+        imageMaxRows: 0
+        all: false
+      '';
       ".config/powerline/themes/gruvbox.theme".source = ./gruvbox.theme;
       # The face label runs only at start and on SIGUSR2 (update:0:1). The
       # Niri face-scan keybinding sends SIGUSR2 when a scan starts and ends.

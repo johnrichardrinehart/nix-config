@@ -7,6 +7,7 @@
   buildGo127Module,
   fetchFromGitHub,
   installShellFiles,
+  makeWrapper,
   stdenv,
 }:
 
@@ -27,7 +28,10 @@ buildGo127Module (finalAttrs: {
 
   vendorHash = "sha256-YgfNleFT9/i18CCdKxg+bUX9pYlAsr6hCa1CJuurT4w=";
 
-  nativeBuildInputs = [ installShellFiles ];
+  nativeBuildInputs = [
+    installShellFiles
+    makeWrapper
+  ];
 
   ldflags = [
     "-s"
@@ -41,12 +45,17 @@ buildGo127Module (finalAttrs: {
     "-run=TestProtocolFromEnvironment|TestParseQueryResponse|TestHasDA1Response|TestFileBaseURL|TestGraphicsQuery|TestApplyTextSizing|TestAddHeadingSizeMarkers"
   ];
 
-  postInstall = lib.optionalString (stdenv.buildPlatform.canExecute stdenv.hostPlatform) ''
-    installShellCompletion --cmd glow \
-      --bash <($out/bin/glow completion bash) \
-      --fish <($out/bin/glow completion fish) \
-      --zsh <($out/bin/glow completion zsh)
-  '';
+  postInstall =
+    lib.optionalString (stdenv.buildPlatform.canExecute stdenv.hostPlatform) ''
+      installShellCompletion --cmd glow \
+        --bash <($out/bin/glow completion bash) \
+        --fish <($out/bin/glow completion fish) \
+        --zsh <($out/bin/glow completion zsh)
+    ''
+    + ''
+      wrapProgram $out/bin/glow \
+        --set-default GLOW_TEXT_SIZING off
+    '';
 
   meta = {
     description = "Render markdown on the CLI, with pizzazz";
