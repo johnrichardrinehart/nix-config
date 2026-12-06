@@ -1,0 +1,60 @@
+diff --git a/utils/graphics.go b/utils/graphics.go
+index 5aeaa80..4f2aae3 100644
+--- a/utils/graphics.go
++++ b/utils/graphics.go
+@@ -71,8 +71,14 @@ func DetectImageProtocol() ansi.ImageProtocol {
+ 	}
+ 
+ 	if !term.IsTerminal(int(in.Fd())) {
+-		// No way to read query responses, e.g. when rendering from stdin.
+-		return ansi.ImageProtocolNone
++		// Stdin is piped; query the controlling terminal directly so inline
++		// images work on piped input as well as files.
++		tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
++		if err != nil {
++			return ansi.ImageProtocolNone
++		}
++		defer func() { _ = tty.Close() }()
++		out, in = tty, tty
+ 	}
+ 
+ 	resp, err := queryTerminal(out, in, graphicsQuery(), queryTimeout)
+@@ -100,6 +106,8 @@ func protocolFromEnvironment() (ansi.ImageProtocol, bool) {
+ 		return ansi.ImageProtocolKitty, true
+ 	case strings.Contains(termVar, "ghostty"), os.Getenv("GHOSTTY_RESOURCES_DIR") != "":
+ 		return ansi.ImageProtocolKitty, true
++	case termVar == "monstar" || strings.HasPrefix(termVar, "monstar-"):
++		return ansi.ImageProtocolKitty, true
+ 	case os.Getenv("TERM_PROGRAM") == "WezTerm":
+ 		return ansi.ImageProtocolKitty, true
+ 	case strings.HasPrefix(termVar, "foot"):
+diff --git a/utils/graphics_test.go b/utils/graphics_test.go
+index bf22114..365b212 100644
+--- a/utils/graphics_test.go
++++ b/utils/graphics_test.go
+@@ -45,6 +45,12 @@ func TestProtocolFromEnvironment(t *testing.T) {
+ 			protocol: ansi.ImageProtocolKitty,
+ 			known:    true,
+ 		},
++		{
++			name:     "monstar via TERM",
++			env:      map[string]string{"TERM": "monstar"},
++			protocol: ansi.ImageProtocolKitty,
++			known:    true,
++		},
+ 		{
+ 			name:     "wezterm via TERM_PROGRAM",
+ 			env:      map[string]string{"TERM": "xterm-256color", "TERM_PROGRAM": "WezTerm"},
+diff --git a/utils/utils.go b/utils/utils.go
+index 1ada0fd..b427e18 100644
+--- a/utils/utils.go
++++ b/utils/utils.go
+@@ -167,7 +167,7 @@ func SupportsHyperlinks(env []string) bool {
+ 	if get("VTE_VERSION") != "" { // GNOME Terminal, Tilix, etc.
+ 		return true
+ 	}
+-	if get("TERM") == "xterm-kitty" {
++	if termVar := get("TERM"); termVar == "xterm-kitty" || termVar == "monstar" || strings.HasPrefix(termVar, "monstar-") {
+ 		return true
+ 	}
+ 	return false

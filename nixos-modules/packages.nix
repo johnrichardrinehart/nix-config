@@ -83,6 +83,7 @@ in
         pkgs.bc
         pkgs.htop
         pkgs.tree
+        pkgs.dev.johnrinehart.glow
         pkgs.dev.johnrinehart.git-local-namespace
         pkgs.dev.johnrinehart.repo-manager
         pkgs.dev.johnrinehart.git-patch-wormhole
