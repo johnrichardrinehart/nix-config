@@ -60,6 +60,8 @@ class FakeAutoSuspendController(battery_monitor.AutoSuspendController):
         self.dismiss_count = 0
         self.tones: list[tuple[str, float]] = []
         self.systemctl_calls: list[list[str]] = []
+        self.block_inhibitor_active = False
+        self.failing_verbs: set[str] = set()
         self.next_notif_id = 100
 
     def now(self) -> float:
@@ -109,13 +111,26 @@ class FakeAutoSuspendController(battery_monitor.AutoSuspendController):
     def _run(self, args: list[str], *, check: bool = False, capture: bool = True):
         del check, capture
         self.systemctl_calls.append(args)
+        ignore_inhibitors = "--check-inhibitors=no" in args
+        verb = args[-1] if args else ""
 
         class Result:
             returncode = 0
             stdout = ""
             stderr = ""
 
-        return Result()
+        res = Result()
+        if (
+            self.block_inhibitor_active
+            and not ignore_inhibitors
+            and verb in ("hibernate", "suspend-then-hibernate", "suspend")
+        ):
+            res.returncode = 1
+            res.stderr = "Call to Hibernate failed: Operation denied due to active block inhibitor\n"
+        elif verb in self.failing_verbs:
+            res.returncode = 1
+            res.stderr = f"Call to {verb} failed: Sleep verb not supported\n"
+        return res
 
 
 def _base_config(tmp: Path) -> dict:
@@ -373,12 +388,64 @@ class BatteryMonitorTests(unittest.TestCase):
                 ),
                 now_ts=3000,
             )
+            ctrl.block_inhibitor_active = True
             out = ctrl.check_once()
             self.assertTrue(out.acted)
             self.assertEqual(ctrl.tones, [("/nix/store/fake-tone.ogg", 0.85)])
-            self.assertIn(["/bin/systemctl", "hibernate"], ctrl.systemctl_calls)
+            self.assertEqual(
+                ctrl.systemctl_calls,
+                [["/bin/systemctl", "--check-inhibitors=no", "hibernate"]],
+            )
             self.assertTrue(
                 any("Emergency Hibernate Now" in n["title"] for n in ctrl.notifications)
+            )
+
+    def test_emergency_floor_overrides_inhibitors_while_normal_respects_them(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _base_config(Path(tmp))
+            cfg["countdown"]["enable"] = False
+            ctrl = FakeAutoSuspendController(
+                cfg,
+                reading=_reading(
+                    percentage=22, energy_wh=8.8, energy_rate_w=20.0, voltage_v=13.5
+                ),
+                now_ts=3500,
+            )
+            ctrl.block_inhibitor_active = True
+
+            # Normal preemptive hibernate respects active block inhibitors.
+            out = ctrl.check_once()
+            self.assertTrue(out.acted)
+            self.assertEqual(
+                ctrl.systemctl_calls,
+                [
+                    ["/bin/systemctl", "hibernate"],
+                    ["/bin/systemctl", "suspend-then-hibernate"],
+                    ["/bin/systemctl", "suspend"],
+                ],
+            )
+
+            # Emergency floor overrides active inhibitors and propagates the flag on fallback.
+            ctrl.systemctl_calls.clear()
+            ctrl.failing_verbs.add("hibernate")
+            ctrl.fake_now = 3530
+            ctrl.fake_reading = _reading(
+                percentage=20, energy_wh=8.1, energy_rate_w=20.0, voltage_v=13.5
+            )
+            out = ctrl.check_once()
+            self.assertTrue(out.acted)
+            self.assertEqual(
+                ctrl.systemctl_calls,
+                [
+                    ["/bin/systemctl", "--check-inhibitors=no", "hibernate"],
+                    [
+                        "/bin/systemctl",
+                        "--check-inhibitors=no",
+                        "suspend-then-hibernate",
+                    ],
+                ],
             )
 
     def test_load_drop_cancels_countdown_after_confirm_window(self) -> None:

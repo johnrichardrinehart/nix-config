@@ -554,8 +554,12 @@ class AutoSuspendController:
                     return True
         return False
 
-    def _request_sleep(self, verb: str) -> bool:
-        proc = self._run([self.systemctl_bin, verb])
+    def _request_sleep(self, verb: str, *, ignore_inhibitors: bool = False) -> bool:
+        cmd = [self.systemctl_bin]
+        if ignore_inhibitors:
+            cmd.append("--check-inhibitors=no")
+        cmd.append(verb)
+        proc = self._run(cmd)
         if proc.returncode == 0:
             print(f"Successfully initiated {verb}", flush=True)
             return True
@@ -567,9 +571,9 @@ class AutoSuspendController:
             return True
         return False
 
-    def _do_sleep(self, verbs: list[str]) -> bool:
+    def _do_sleep(self, verbs: list[str], *, ignore_inhibitors: bool = False) -> bool:
         for verb in verbs:
-            if self._request_sleep(verb):
+            if self._request_sleep(verb, ignore_inhibitors=ignore_inhibitors):
                 return True
             print(f"{verb} failed", flush=True)
         return False
@@ -1184,7 +1188,10 @@ class AutoSuspendController:
         repeat_remaining = max(0.0, self.repeat_seconds - (now - since))
 
         def execute_hibernate(
-            reason_log: str, *, fast_drain_notice: bool
+            reason_log: str,
+            *,
+            fast_drain_notice: bool,
+            ignore_inhibitors: bool = False,
         ) -> CheckOutcome:
             latest_state = self.current_state(reading)
             if latest_state != "discharging":
@@ -1220,7 +1227,10 @@ class AutoSuspendController:
             self.play_tone()
             self.clear_countdown()
             _atomic_write(self.state_file, f"hibernate {int(now)}\n")
-            self._do_sleep(["hibernate", "suspend-then-hibernate", "suspend"])
+            self._do_sleep(
+                ["hibernate", "suspend-then-hibernate", "suspend"],
+                ignore_inhibitors=ignore_inhibitors,
+            )
             self.write_next_poll(self.poll_normal)
             return CheckOutcome(
                 state=reading.state,
@@ -1229,7 +1239,7 @@ class AutoSuspendController:
             )
 
         # ---- Branch 1: Hibernate triggered ----
-        if hibernate_triggered:
+        if hibernate_triggered or emergency_triggered:
             if in_cooldown and not emergency_triggered:
                 print(
                     f"Hibernate ran or system resumed {int(now) - since}s ago; "
@@ -1300,6 +1310,7 @@ class AutoSuspendController:
                 return execute_hibernate(
                     f"Emergency battery floor reached ({emergency_reason}), hibernating immediately",
                     fast_drain_notice=False,
+                    ignore_inhibitors=True,
                 )
 
             if not self.countdown_enable or not self.countdown_steps:

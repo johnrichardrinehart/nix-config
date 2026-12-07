@@ -267,8 +267,9 @@ in
       default = null;
       description = ''
         Optional hard energy floor (Wh) below `hibernateEnergyWh`. At or below
-        this floor, the system bypasses any remaining countdown delay, sends an
-        urgent warning, plays the hibernate tone, and hibernates immediately.
+        this floor, the system bypasses remaining countdown time and active
+        sleep inhibitors, sends an urgent warning, plays the hibernate tone,
+        and hibernates immediately.
       '';
     };
 
@@ -277,8 +278,8 @@ in
       default = null;
       description = ''
         Optional hard pack voltage floor (V) below `hibernateVoltage`. At or
-        below this voltage, the system bypasses any remaining countdown delay
-        and hibernates immediately.
+        below this voltage, the system bypasses remaining countdown time and
+        active sleep inhibitors and hibernates immediately.
       '';
     };
 
@@ -287,8 +288,8 @@ in
       default = null;
       description = ''
         Optional hard battery percentage floor below `hibernateLevel`. At or
-        below this level, the system bypasses any remaining countdown delay and
-        hibernates immediately.
+        below this level, the system bypasses remaining countdown time and
+        active sleep inhibitors and hibernates immediately.
       '';
     };
 

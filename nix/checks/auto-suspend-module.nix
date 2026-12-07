@@ -50,17 +50,41 @@ let
   '';
   mockSystemd = pkgs.writeShellScriptBin "systemctl" ''
     printf 'systemctl %s\n' "$*" >> "$TEST_LOG"
-    if [ "$1" = "is-active" ]; then
+    ignore_inhibitors=0
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --check-inhibitors=no|-i)
+          ignore_inhibitors=1
+          shift
+          ;;
+        --*)
+          shift
+          ;;
+        *)
+          break
+          ;;
+      esac
+    done
+    verb="''${1:-}"
+    if [ "$verb" = "is-active" ]; then
       [ "''${TEST_UNIT_ACTIVE:-0}" = 1 ]
       exit
     fi
-    if [ "$1" = "$TEST_SLEEP_IN_PROGRESS_VERB" ]; then
-      echo "Call to $1 failed: Action hibernate already in progress, refusing requested $1 operation." >&2
+    if [ "''${TEST_BLOCK_INHIBITOR:-0}" = 1 ] && [ "$ignore_inhibitors" != 1 ]; then
+      case "$verb" in
+        hibernate|suspend-then-hibernate|suspend)
+          echo "Call to $verb failed: Operation denied due to active block inhibitor" >&2
+          exit 1
+          ;;
+      esac
+    fi
+    if [ "$verb" = "$TEST_SLEEP_IN_PROGRESS_VERB" ]; then
+      echo "Call to $verb failed: Action hibernate already in progress, refusing requested $verb operation." >&2
       exit 1
     fi
     case " $TEST_FAILING_VERBS " in
-      *" $1 "*)
-        echo "Call to $1 failed: Sleep verb not supported" >&2
+      *" $verb "*)
+        echo "Call to $verb failed: Sleep verb not supported" >&2
         exit 1
         ;;
     esac
@@ -307,7 +331,7 @@ pkgs.runCommand "auto-suspend-module" { } ''
       mkdir -p "$AUTO_SUSPEND_STATE_DIR"
       rm -f "$AUTO_SUSPEND_POWER_STATE_FILE" "$TEST_UPOWER_COUNTER"
       : > "$TEST_LOG"
-      unset TEST_PERCENT TEST_ENERGY TEST_ENERGY_FULL TEST_VOLTAGE TEST_ENERGY_RATE TEST_UNIT_ACTIVE TEST_PRINT_NOTIFY_ID AUTO_SUSPEND_NOW
+      unset TEST_PERCENT TEST_ENERGY TEST_ENERGY_FULL TEST_VOLTAGE TEST_ENERGY_RATE TEST_UNIT_ACTIVE TEST_PRINT_NOTIFY_ID TEST_BLOCK_INHIBITOR AUTO_SUSPEND_NOW
       export TEST_FAILING_VERBS="" TEST_SLEEP_IN_PROGRESS_VERB=""
     }
 
@@ -580,13 +604,15 @@ pkgs.runCommand "auto-suspend-module" { } ''
     grep -Fx 'tone /fake/goodbye-sweet-love.ogg 0.850' "$TEST_LOG"
     grep -Fx 'systemctl hibernate' "$TEST_LOG"
 
-    # Emergency floor (8.1 Wh <= 8.2 Wh) bypasses remaining countdown, plays clip, and hibernates immediately.
+    # Emergency floor (8.1 Wh <= 8.2 Wh) bypasses remaining countdown and active
+    # sleep inhibitors, plays clip, and hibernates immediately.
     reset_test
-    export TEST_POWER_MODE=discharging TEST_PERCENT=21 TEST_ENERGY=8.1 TEST_ENERGY_FULL=40.0 TEST_VOLTAGE=13.0 AUTO_SUSPEND_NOW=11000
+    export TEST_POWER_MODE=discharging TEST_PERCENT=21 TEST_ENERGY=8.1 TEST_ENERGY_FULL=40.0 TEST_VOLTAGE=13.0 TEST_BLOCK_INHIBITOR=1 AUTO_SUSPEND_NOW=11000
     ${checkBatteryCountdownScript}
     grep -F 'notify Emergency Hibernate Now' "$TEST_LOG"
     grep -Fx 'tone /fake/goodbye-sweet-love.ogg 0.850' "$TEST_LOG"
-    grep -Fx 'systemctl hibernate' "$TEST_LOG"
+    grep -Fx 'systemctl --check-inhibitors=no hibernate' "$TEST_LOG"
+    refute grep -Fx 'systemctl --check-inhibitors=no suspend-then-hibernate' "$TEST_LOG"
 
     # Adaptive handle-power-state tightens event spacing when next-poll-seconds is 1.
     reset_test
