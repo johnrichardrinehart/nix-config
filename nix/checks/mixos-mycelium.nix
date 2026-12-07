@@ -48,7 +48,9 @@ assert lib.assertMsg (
 ) "shared fleet slotImage name mismatch: ${cfg0.system.build.slotImage.name}";
 assert lib.assertMsg (
   cfg0.uz801.authorizedKeys == [ ]
-) "uz801 fleet must not bake static authorizedKeys (Nebula peer auth only)";
+  && cfg0.uz801.rootPassword == null
+  && cfg0.uz801.rootPasswordHashFile == null
+) "uz801 fleet must not bake authorizedKeys or password auth (Mycelium peer none auth only)";
 pkgs.runCommand "mixos-mycelium-check" { } ''
   # Shared fleet image checks (identical for uz801-0 and uz801-1)
   grep -q '^uz801$' ${hostNameFile}
@@ -98,8 +100,7 @@ pkgs.runCommand "mixos-mycelium-check" { } ''
   test ! -e ${cfg0.dev.johnrinehart.mycelium.package}/bin/nebula-cert
   grep -q 'nebula-ca' ${cfg0.sops.deployManifest}
   grep -q 'cloudflare-api-token' ${cfg0.sops.deployManifest}
-  grep -q 'root-password-hash' ${cfg0.sops.deployManifest}
-  grep -q '/state/secrets/root-password-hash' ${cfg0.init.uz801-accounts.process}
+  ! grep -q 'root-password-hash' ${cfg0.sops.deployManifest}
   sh -n ${cfg0.init.uz801-accounts.process}
   grep -q 'uz801-0' ${cfg0.sops.stateManifest}
   grep -q '10.77.0.10' ${cfg0.sops.stateManifest}
@@ -111,14 +112,13 @@ pkgs.runCommand "mixos-mycelium-check" { } ''
   grep -q '4244' ${cfg2.sops.stateManifest}
   sh -n ${cfg0.services.uz801-portal.run}
 
-  # Password SSH on LAN/USB (via /state/secrets/root-password-hash), trusted
-  # Nebula peer SSH on nebula.mycelium, 6-bit LED mask, syntax checks, and zero
-  # bash in the shared closure
+  # Strictly Mycelium peer none auth on nebula.mycelium (no passwords, no
+  # authorized_keys), 6-bit LED mask, syntax checks, and zero bash in closure
   grep -q 'port: .*2222' ${nebulaCfg}
   grep -q 'port: .*8022' ${nebulaCfg}
   grep -q -- '-T 3' ${cfg0.services.dropbear.run}
   grep -q -- '-N nebula.mycelium' ${cfg0.services.dropbear.run}
-  ! grep -q -- ' -s ' ${cfg0.services.dropbear.run}
+  grep -q -- ' -s ' ${cfg0.services.dropbear.run}
   grep -q 'getty-ttyGS0.fails' ${cfg0.services.usb-console.run}
   sh -n ${cfg0.services.usb-console.run}
   grep -q 'rp_filter' ${nebulaRun}
