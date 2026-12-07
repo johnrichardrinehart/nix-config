@@ -189,6 +189,12 @@ in
           endpoint = "uz801-1.nebula.johnrinehart.dev:4243";
           relay = true;
         }
+        {
+          name = "lighthouse-uz801-2";
+          address = "10.77.0.14";
+          endpoint = "uz801-2.nebula.johnrinehart.dev:4244";
+          relay = true;
+        }
       ];
       description = "Additional Mycelium lighthouses contacted by peers.";
     };

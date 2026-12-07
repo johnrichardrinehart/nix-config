@@ -104,6 +104,7 @@ in
         lighthouse = "10.77.0.1";
         lighthouse-uz801-0 = "10.77.0.10";
         lighthouse-uz801-1 = "10.77.0.12";
+        lighthouse-uz801-2 = "10.77.0.14";
       };
     };
   };

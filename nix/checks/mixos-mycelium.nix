@@ -6,6 +6,7 @@
 let
   cfg0 = inputs.self.mixosConfigurations.uz801-0.config;
   cfg1 = inputs.self.mixosConfigurations.uz801-1.config;
+  cfg2 = inputs.self.mixosConfigurations.uz801-2.config;
   nebulaCfg = cfg0.etc."nebula/config.yml".source;
   nebulaRun = cfg0.services.nebula.run;
   lhCfg = cfg0.etc."nebula/lighthouse.yml".source;
@@ -36,7 +37,9 @@ let
 in
 assert lib.assertMsg (
   cfg0.system.build.slotImage == cfg1.system.build.slotImage
-) "uz801-0 and uz801-1 must evaluate to the exact same slotImage store path!";
+  && cfg0.system.build.slotImage == cfg2.system.build.slotImage
+) "uz801-0, uz801-1, and uz801-2 must evaluate to the exact same slotImage store path!";
+assert lib.assertMsg cfg0.uz801.captivePortal.enable "uz801 fleet must enable captivePortal";
 assert lib.assertMsg (
   cfg0.uz801.hostName == "uz801"
 ) "shared fleet hostName mismatch: ${cfg0.uz801.hostName}";
@@ -55,6 +58,7 @@ pkgs.runCommand "mixos-mycelium-check" { } ''
   grep -q 'nebula-lighthouse.johnrinehart.dev:4242' ${nebulaCfg}
   grep -q 'uz801-0.nebula.johnrinehart.dev:4242' ${nebulaCfg}
   grep -q 'uz801-1.nebula.johnrinehart.dev:4243' ${nebulaCfg}
+  grep -q 'uz801-2.nebula.johnrinehart.dev:4244' ${nebulaCfg}
   grep -q '/state/secrets/nebula-ca' ${nebulaCfg}
   grep -q '/state/secrets/nebula-cert' ${nebulaCfg}
   grep -q '/state/secrets/nebula-key' ${nebulaCfg}
@@ -78,6 +82,17 @@ pkgs.runCommand "mixos-mycelium-check" { } ''
   ' ${nebulaCfg} > rew1.yml
   grep -q '127.0.0.1:4243' rew1.yml
   grep -q 'uz801-0.nebula.johnrinehart.dev:4242' rew1.yml
+  grep -q 'uz801-2.nebula.johnrinehart.dev:4244' rew1.yml
+
+  awk -v ip="10.77.0.14" -v ep="127.0.0.1:4244" '
+    $0 ~ "^  " ip ":$" || $0 ~ "^  \"" ip "\":$" { hit=1; print; next }
+    hit && $0 ~ "^  - " { print "  - " ep; hit=0; next }
+    hit && $0 ~ "^    - " { print "    - " ep; hit=0; next }
+    { hit=0; print }
+  ' ${nebulaCfg} > rew2.yml
+  grep -q '127.0.0.1:4244' rew2.yml
+  grep -q 'uz801-0.nebula.johnrinehart.dev:4242' rew2.yml
+  grep -q 'uz801-1.nebula.johnrinehart.dev:4243' rew2.yml
 
   # No sops binary on-device; nebula package is stripped cmd/nebula-only (no nebula-cert)
   test ! -e ${cfg0.dev.johnrinehart.mycelium.package}/bin/nebula-cert
@@ -91,6 +106,10 @@ pkgs.runCommand "mixos-mycelium-check" { } ''
   grep -q 'uz801-1' ${cfg1.sops.stateManifest}
   grep -q '10.77.0.12' ${cfg1.sops.stateManifest}
   grep -q '4243' ${cfg1.sops.stateManifest}
+  grep -q 'uz801-2' ${cfg2.sops.stateManifest}
+  grep -q '10.77.0.14' ${cfg2.sops.stateManifest}
+  grep -q '4244' ${cfg2.sops.stateManifest}
+  sh -n ${cfg0.services.uz801-portal.run}
 
   # Password SSH on LAN/USB (via /state/secrets/root-password-hash), trusted
   # Nebula peer SSH on nebula.mycelium, 6-bit LED mask, syntax checks, and zero
@@ -139,6 +158,7 @@ pkgs.runCommand "mixos-mycelium-check" { } ''
   grep -q '"localDnsPort":53' ${regCfg} || grep -q '"localDnsPort": 53' ${regCfg}
   grep -q '"10.77.0.10"' ${regCfg}
   grep -q '"10.77.0.12"' ${regCfg}
+  grep -q '"10.77.0.14"' ${regCfg}
   grep -q '"/state/secrets/nebula-registry-tls-cert"' ${regCfg}
   grep -q '"/state/secrets/nebula-registry-tls-key"' ${regCfg}
   grep -q '"/sbin/dbclient"' ${regCfg}
