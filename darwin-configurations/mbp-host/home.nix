@@ -111,6 +111,8 @@ in
 
     home.file.".omp/agent/skills/nix-config-refresh".source =
       ../../home-configurations/home-manager/skills/nix-config-refresh;
+    home.file.".omp/agent/skills/grill-me".source =
+      ../../home-configurations/home-manager/skills/grill-me;
     # omp loads every module in ~/.omp/agent/extensions at start-up.
     home.file.".omp/agent/extensions/refuseless.ts".source =
       ../../home-configurations/home-manager/omp-extensions/refuseless.ts;
