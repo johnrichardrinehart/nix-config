@@ -39,41 +39,72 @@ let
       exit 0
     fi
 
+    jq_mms='
+      def mms:
+        if (.make // "Unknown") == "Unknown"
+           and (.model // "Unknown") == "Unknown"
+           and .serial == null
+        then ""
+        else "\(.make // "Unknown") \(.model // "Unknown") \(.serial // "Unknown")"
+        end;
+    '
+
+    # Target make/model/serial when known so off/on still match a config block
+    # keyed by make/model/serial even if an MST connector vanishes during sleep.
+    # If it vanished after off, also re-enable by connector name in case the
+    # config block was keyed by connector instead.
+    reset_output() {
+      local socket=$1 connector=$2 mms=$3
+      local target=''${mms:-$connector}
+      local off_reply="" on_reply=""
+
+      if ! off_reply=$(${niri} msg --json output "$target" off); then
+        status=1
+      fi
+      if [[ "$off_reply" != '"OutputWasMissing"' ]]; then
+        sleep ${toString cfg.offSeconds}
+      fi
+      if ! on_reply=$(${niri} msg --json output "$target" on); then
+        status=1
+      elif [[ "$off_reply" != '"OutputWasMissing"' && "$on_reply" == '"OutputWasMissing"' && -n "$mms" && "$mms" != "$connector" ]]; then
+        echo "$socket: $connector vanished during reset; also re-enabling $connector"
+        ${niri} msg output "$connector" on || status=1
+      fi
+    }
+
     status=0
     for socket in "''${sockets[@]}"; do
       export NIRI_SOCKET="$socket"
       # Enabled outputs only; internal panels never sit behind an MST hub.
-      if ! outputs=$(${niri} msg --json outputs | ${jq} -r '
-            .[] | select(.current_mode != null)
-            | .name | select(test("^(eDP|LVDS|DSI)-") | not)'); then
+      if ! outputs_json=$(${niri} msg --json outputs); then
         echo "$socket: niri msg outputs failed" >&2
         status=1
         continue
       fi
-      for output in $outputs; do
-        echo "$socket: resetting $output"
-        ${niri} msg output "$output" off || status=1
-        sleep ${toString cfg.offSeconds}
-        ${niri} msg output "$output" on || status=1
-      done
+      while IFS= read -r -d "" connector && IFS= read -r -d "" mms; do
+        echo "$socket: resetting $connector''${mms:+ ($mms)}"
+        reset_output "$socket" "$connector" "$mms"
+      done < <(printf '%s' "$outputs_json" | ${jq} -j "$jq_mms"'
+            .[] | select(.current_mode != null)
+            | select(.name | test("^(eDP|LVDS|DSI)-") | not)
+            | "\(.name)\u0000\(mms)\u0000"')
 
       # Outputs niri drives but whose DRM connector the kernel has disabled.
-      if ! enabled=$(${niri} msg --json outputs | ${jq} -r '
-            .[] | select(.current_mode != null) | .name'); then
+      if ! enabled_json=$(${niri} msg --json outputs); then
         echo "$socket: niri msg outputs failed" >&2
         status=1
         continue
       fi
-      for output in $enabled; do
-        for connector in /sys/class/drm/card*-"$output"/enabled; do
-          if [[ $(<"$connector") == disabled ]]; then
-            echo "$socket: $output is disabled in the kernel ($connector); resetting it"
-            ${niri} msg output "$output" off || status=1
-            sleep ${toString cfg.offSeconds}
-            ${niri} msg output "$output" on || status=1
+      while IFS= read -r -d "" connector && IFS= read -r -d "" mms; do
+        for drm_enabled in /sys/class/drm/card*-"$connector"/enabled; do
+          if [[ $(<"$drm_enabled") == disabled ]]; then
+            echo "$socket: $connector is disabled in the kernel ($drm_enabled); resetting it"
+            reset_output "$socket" "$connector" "$mms"
           fi
         done
-      done
+      done < <(printf '%s' "$enabled_json" | ${jq} -j "$jq_mms"'
+            .[] | select(.current_mode != null)
+            | "\(.name)\u0000\(mms)\u0000"')
     done
     exit "$status"
   '';
