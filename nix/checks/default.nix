@@ -9,6 +9,7 @@ in
   agent-tools-module = import ./agent-tools-module.nix { inherit inputs lib pkgs; };
   auto-suspend-module = import ./auto-suspend-module.nix { inherit inputs lib pkgs; };
   brightness-sync = import ./brightness-sync.nix { inherit lib pkgs; };
+  darwin-mycelium = import ./darwin-mycelium.nix { inherit inputs lib pkgs; };
   daylight-display-module = import ./daylight-display-module.nix { inherit inputs lib pkgs; };
   display-seams = import ./display-seams.nix { inherit lib pkgs; };
   git-meld-module = import ./git-meld-module.nix { inherit inputs lib pkgs; };

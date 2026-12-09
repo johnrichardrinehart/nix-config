@@ -15,6 +15,13 @@ let
   inherit (darwinConfiguration) config;
   toplevel = config.system.build.toplevel;
   user = config.system.primaryUser;
+  hasHomeManager = config ? home-manager;
+  hasShotedit = (config.dev.johnrinehart.mbp-host.signedCopies or { }) ? shotedit;
+  nixEnv =
+    if config.nix.enable then
+      "${config.nix.package}/bin/nix-env"
+    else
+      "/nix/var/nix/profiles/default/bin/nix-env";
 
   # Declared with dev.johnrinehart.provisionMac.manualSteps; see
   # darwin-configurations/mbp-host/manual-steps.nix.
@@ -59,27 +66,31 @@ writeShellApplication {
 
     echo "==> provisioning $toplevel"
 
-    # The hand-built shotedit agent from before this configuration existed.
-    # It must be gone before the managed agent starts: both register
-    # Cmd+Shift+4 and only the first registration wins.
-    legacy_agent=$HOME/Library/LaunchAgents/local.shotedit.plist
-    if [[ -e $legacy_agent ]]; then
-      echo "==> retiring $legacy_agent"
-      launchctl bootout "gui/$(id -u)" "$legacy_agent" 2>/dev/null || true
-      rm -f "$legacy_agent" "$HOME/.local/bin/shotedit"
-      rm -rf "$HOME/.config/shotedit"
-    fi
-
-    # Hand-made files Home Manager does not write but that would stay in
-    # effect beside what it does: git reads ~/.gitconfig as well as
-    # ~/.config/git/config, and direnv sources ~/.config/direnv/direnvrc on
-    # top of Home Manager's nix-direnv. Kept as *.before-home-manager.
-    for legacy in "$HOME/.gitconfig" "$HOME/.config/direnv/direnvrc"; do
-      if [[ -f $legacy && ! -L $legacy ]]; then
-        echo "==> moving $legacy aside to $legacy.before-home-manager"
-        mv "$legacy" "$legacy.before-home-manager"
+    ${lib.optionalString hasShotedit ''
+      # The hand-built shotedit agent from before this configuration existed.
+      # It must be gone before the managed agent starts: both register
+      # Cmd+Shift+4 and only the first registration wins.
+      legacy_agent=$HOME/Library/LaunchAgents/local.shotedit.plist
+      if [[ -e $legacy_agent ]]; then
+        echo "==> retiring $legacy_agent"
+        launchctl bootout "gui/$(id -u)" "$legacy_agent" 2>/dev/null || true
+        rm -f "$legacy_agent" "$HOME/.local/bin/shotedit"
+        rm -rf "$HOME/.config/shotedit"
       fi
-    done
+    ''}
+
+    ${lib.optionalString hasHomeManager ''
+      # Hand-made files Home Manager does not write but that would stay in
+      # effect beside what it does: git reads ~/.gitconfig as well as
+      # ~/.config/git/config, and direnv sources ~/.config/direnv/direnvrc on
+      # top of Home Manager's nix-direnv. Kept as *.before-home-manager.
+      for legacy in "$HOME/.gitconfig" "$HOME/.config/direnv/direnvrc"; do
+        if [[ -f $legacy && ! -L $legacy ]]; then
+          echo "==> moving $legacy aside to $legacy.before-home-manager"
+          mv "$legacy" "$legacy.before-home-manager"
+        fi
+      done
+    ''}
 
     # nix-darwin refuses to replace /etc files it does not recognise and moves
     # the ones it does to *.before-nix-darwin. Doing the move for every file it
@@ -95,17 +106,23 @@ writeShellApplication {
       fi
     done < <(find -H "$toplevel/etc" -type l -print0)
 
-    sudo ${config.nix.package}/bin/nix-env --profile /nix/var/nix/profiles/system --set "$toplevel"
+    nix_env=${lib.escapeShellArg nixEnv}
+    if [[ ! -x $nix_env ]]; then
+      nix_env=$(command -v nix-env)
+    fi
+    sudo "$nix_env" --profile /nix/var/nix/profiles/system --set "$toplevel"
     sudo "$toplevel/activate"
 
-    # The fonts now live in /Library/Fonts/Nix Fonts; per-user copies of the
-    # same family would shadow them.
-    shopt -s nullglob
-    stale_fonts=("$HOME"/Library/Fonts/FiraMonoNerdFont*.otf)
-    if (( ''${#stale_fonts[@]} )); then
-      echo "==> removing per-user copies of FiraMono Nerd Font"
-      rm -f "''${stale_fonts[@]}"
-    fi
+    ${lib.optionalString hasHomeManager ''
+      # The fonts now live in /Library/Fonts/Nix Fonts; per-user copies of the
+      # same family would shadow them.
+      shopt -s nullglob
+      stale_fonts=("$HOME"/Library/Fonts/FiraMonoNerdFont*.otf)
+      if (( ''${#stale_fonts[@]} )); then
+        echo "==> removing per-user copies of FiraMono Nerd Font"
+        rm -f "''${stale_fonts[@]}"
+      fi
+    ''}
 
     ${lib.concatStrings (
       lib.mapAttrsToList (name: text: ''

@@ -235,9 +235,15 @@
         program = "${mkProvisionMacPackage darwinConfiguration}/bin/provision-mac";
       };
       mbpHost = mkMbpHost { };
+      marynaMbp = inputs.nix-darwin.lib.darwinSystem {
+        modules = [
+          (import ./darwin-configurations/maryna-mbp { inherit inputs; })
+        ];
+      };
       configurationPackages = {
         mbp-apple-silicon-qemu-vm = mbpAppleSiliconQemuVm;
         provision-mac = mkProvisionMacPackage mbpHost;
+        provision-maryna-mbp = mkProvisionMacPackage marynaMbp;
       };
 
       # `nix run .#netboot -- NAME` serves nixosConfigurations.NAME (which
@@ -369,8 +375,12 @@
         darwinModules = {
           keyboard-remap = ./darwin-modules/keyboard-remap;
           mbp-host = mbpHostModule;
+          mycelium = ./darwin-modules/mycelium;
         };
-        darwinConfigurations.mbp-host = mbpHost;
+        darwinConfigurations = {
+          mbp-host = mbpHost;
+          maryna-mbp = marynaMbp;
+        };
 
         legacyPackages = pkgsBySystem;
         packages = lib.mapAttrs (system: packages: packages // netbootPackages.${system}) (
@@ -540,6 +550,7 @@
                     program = "${mbpAppleSiliconQemuVm}/bin/mbp-apple-silicon-qemu-vm";
                   };
                   provision-mac = mkProvisionMac mbpHost;
+                  provision-maryna-mbp = mkProvisionMac marynaMbp;
                 };
               }
             );

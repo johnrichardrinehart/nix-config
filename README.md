@@ -6,7 +6,7 @@ overlays, packages, Home Manager modules, and supporting assets.
 The flake exposes:
 
 - `nixosConfigurations` for managed NixOS hosts
-- `darwinConfigurations.mbp-host`
+- `darwinConfigurations` (`mbp-host`, `maryna-mbp`)
 - reusable `nixosModules` and `darwinModules`
 - `overlays.default`
 - per-system `packages` and `legacyPackages`
@@ -803,6 +803,19 @@ via `nixos-uz801` (fetched lazily at evaluation time with `builtins.getFlake`). 
 into `/run/secrets/` at boot using `/state/sops/age-key.txt`. `uz801-cf-ddns`
 updates the DNS `A` record at startup, on IPv4 network changes, and every 5
 minutes.
+
+`darwinConfigurations.maryna-mbp` (`10.77.0.16/24`, peer group `peer`) runs
+Mycelium on Maryna's Apple Silicon MacBook Pro with `darwinModules.mycelium`
+and `sops-nix`. The module runs Nebula as the `org.nixos.nebula-mycelium`
+launchd daemon, routes `mycelium.internal` and `mycelium.nebula.johnrinehart.dev`
+through `/etc/resolver/`, and installs the Mycelium TLS CA. Determinate Nix
+remains unmanaged (`nix.enable = false`). Its credentials reside encrypted in
+`secrets/nebula-maryna-mbp.yaml` and decrypt with `/etc/ssh/ssh_host_ed25519_key`.
+Deploy from scratch or update in place on that Mac with:
+
+```bash
+nix run github:johnrichardrinehart/nix-config#provision-maryna-mbp
+```
 
 The module routes `mycelium.nebula.johnrinehart.dev` and `mycelium.internal`
 to the lighthouse. Each peer is available as `<peer>.mycelium.internal`.
