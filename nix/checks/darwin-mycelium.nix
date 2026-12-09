@@ -77,6 +77,7 @@ let
         resolverInternal = maryna.environment.etc."resolver/mycelium.internal".text;
         resolverDomain = maryna.environment.etc."resolver/mycelium.nebula.johnrinehart.dev".text;
         sshExtraConfig = maryna.programs.ssh.extraConfig;
+        postActivation = builtins.unsafeDiscardStringContext maryna.system.activationScripts.postActivation.text;
         trustsCanonicalCA = builtins.elem canonicalCA maryna.security.pki.certificateFiles;
         config = maryna.dev.johnrinehart.mycelium.generatedConfig;
       };
@@ -151,6 +152,14 @@ pkgs.runCommand "darwin-mycelium-check"
     assert 'Host *.mycelium.internal' in m['sshExtraConfig']
     assert 'ObscureKeystrokeTiming no' in m['sshExtraConfig']
     assert m['trustsCanonicalCA'] is True
+
+    pa = m['postActivation']
+    wait_pos = pa.find('system/org.nixos.sops-install-secrets')
+    install_pos = pa.find('Setting up secrets...')
+    kickstart_pos = pa.find('launchctl kickstart -k system/org.nixos.nebula-mycelium')
+    assert 0 <= wait_pos < install_pos < kickstart_pos, (
+        f'postActivation ordering broken: wait={wait_pos}, install={install_pos}, kickstart={kickstart_pos}'
+    )
 
     cfg = m['config']
     assert cfg['pki']['ca'] == '/run/secrets/nebula-ca'

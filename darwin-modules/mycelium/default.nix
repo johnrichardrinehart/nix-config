@@ -396,24 +396,41 @@ in
           StandardErrorPath = cfg.logPath;
         };
 
-        # Run after sops-nix's postActivation (mkAfter, priority 1500) so
-        # secret rotation restarts Nebula without interrupting unchanged runs.
-        system.activationScripts.postActivation.text = lib.mkOrder 1600 ''
-          if [ -r ${lib.escapeShellArg cfg.ca} ] \
-             && [ -r ${lib.escapeShellArg cfg.cert} ] \
-             && [ -r ${lib.escapeShellArg cfg.key} ]; then
-            new_hash=$(/usr/bin/shasum -a 256 ${lib.escapeShellArg cfg.ca} ${lib.escapeShellArg cfg.cert} ${lib.escapeShellArg cfg.key} | /usr/bin/shasum -a 256 | /usr/bin/awk '{print $1}')
-            old_hash=""
-            if [ -f ${secretHashStamp} ]; then
-              old_hash=$(/bin/cat ${secretHashStamp})
+        # Serialize with launchd's org.nixos.sops-install-secrets before
+        # sops-nix's postActivation (mkAfter, priority 1500) runs. On first
+        # activation both invoke sops-install-secrets concurrently and race on
+        # /run/secrets.d/age-keys.txt.
+        system.activationScripts.postActivation.text = lib.mkMerge [
+          (lib.mkIf (cfg.sopsFile != null) (
+            lib.mkOrder 1400 ''
+              sops_wait=0
+              while /bin/launchctl print system/${config.launchd.labelPrefix}.sops-install-secrets 2>/dev/null \
+                | /usr/bin/grep -q 'state = running' \
+                && [ "$sops_wait" -lt 30 ]; do
+                /bin/sleep 0.2
+                sops_wait=$((sops_wait + 1))
+              done
+            ''
+          ))
+          # Run after sops-nix's postActivation (mkAfter, priority 1500) so
+          # secret rotation restarts Nebula without interrupting unchanged runs.
+          (lib.mkOrder 1600 ''
+            if [ -r ${lib.escapeShellArg cfg.ca} ] \
+               && [ -r ${lib.escapeShellArg cfg.cert} ] \
+               && [ -r ${lib.escapeShellArg cfg.key} ]; then
+              new_hash=$(/usr/bin/shasum -a 256 ${lib.escapeShellArg cfg.ca} ${lib.escapeShellArg cfg.cert} ${lib.escapeShellArg cfg.key} | /usr/bin/shasum -a 256 | /usr/bin/awk '{print $1}')
+              old_hash=""
+              if [ -f ${secretHashStamp} ]; then
+                old_hash=$(/bin/cat ${secretHashStamp})
+              fi
+              printf '%s\n' "$new_hash" > ${secretHashStamp}
+              if [ -n "$old_hash" ] && [ "$old_hash" != "$new_hash" ]; then
+                echo "restarting ${daemonLabel} after credential update..." >&2
+                /bin/launchctl kickstart -k system/${daemonLabel} || true
+              fi
             fi
-            printf '%s\n' "$new_hash" > ${secretHashStamp}
-            if [ -n "$old_hash" ] && [ "$old_hash" != "$new_hash" ]; then
-              echo "restarting ${daemonLabel} after credential update..." >&2
-              /bin/launchctl kickstart -k system/${daemonLabel} || true
-            fi
-          fi
-        '';
+          '')
+        ];
       }
 
       (lib.mkIf cfg.dns.enable {
