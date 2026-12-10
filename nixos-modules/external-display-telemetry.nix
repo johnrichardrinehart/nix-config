@@ -57,11 +57,11 @@ in
       ''dyndbg="module thunderbolt +p; file drivers/gpu/drm/display/drm_dp_mst_topology.c +p; file drivers/gpu/drm/display/drm_dp_helper.c +p; file drivers/usb/typec/* +p"''
     ];
 
-    services.journald.extraConfig = lib.optionalString cfg.persistentJournal ''
-      Storage=persistent
-      SystemMaxUse=2G
-      MaxRetentionSec=30day
-    '';
+    services.journald.settings.Journal = lib.mkIf cfg.persistentJournal {
+      Storage = "persistent";
+      SystemMaxUse = "2G";
+      MaxRetentionSec = "30day";
+    };
 
     systemd.tmpfiles.rules = [
       # Remove snapshot files 30 days after their last modification.

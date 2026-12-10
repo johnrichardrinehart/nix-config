@@ -52,7 +52,6 @@ pkgs.testers.runNixOSTest {
     };
 
     boot.loader.systemd-boot.enable = true;
-    boot.initrd.systemd.enable = true;
     environment.systemPackages = [ pkgs.cryptsetup ];
 
     # QEMU's reader claims a PIN pad but cannot verify a PIN with it. On a

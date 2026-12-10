@@ -1,5 +1,5 @@
 {
-  gnome-icon-theme,
+  adwaita-icon-theme-legacy,
   lib,
   libnotify,
   wireplumber,
@@ -39,13 +39,13 @@ writeShellApplication {
     }
 
     icon_for_percent() {
-      icon="${gnome-icon-theme}/share/icons/gnome/48x48/status/audio-volume-high.png"
+      icon="${adwaita-icon-theme-legacy}/share/icons/AdwaitaLegacy/48x48/legacy/audio-volume-high.png"
       if [ "$percent" -eq 0 ] || [[ "$status" == *"[MUTED]"* ]]; then
-        icon="${gnome-icon-theme}/share/icons/gnome/48x48/status/audio-volume-muted.png"
+        icon="${adwaita-icon-theme-legacy}/share/icons/AdwaitaLegacy/48x48/legacy/audio-volume-muted.png"
       elif [ "$percent" -lt 34 ]; then
-        icon="${gnome-icon-theme}/share/icons/gnome/48x48/status/audio-volume-low.png"
+        icon="${adwaita-icon-theme-legacy}/share/icons/AdwaitaLegacy/48x48/legacy/audio-volume-low.png"
       elif [ "$percent" -lt 67 ]; then
-        icon="${gnome-icon-theme}/share/icons/gnome/48x48/status/audio-volume-medium.png"
+        icon="${adwaita-icon-theme-legacy}/share/icons/AdwaitaLegacy/48x48/legacy/audio-volume-medium.png"
       fi
     }
 
@@ -88,7 +88,7 @@ writeShellApplication {
         if [[ "$status" == *"[MUTED]"* ]]; then
           title="Muted"
           body="Sound tucked away"
-          icon="${gnome-icon-theme}/share/icons/gnome/48x48/status/audio-volume-muted.png"
+          icon="${adwaita-icon-theme-legacy}/share/icons/AdwaitaLegacy/48x48/legacy/audio-volume-muted.png"
           hint_percent=0
         else
           title="Unmuted"
@@ -103,12 +103,12 @@ writeShellApplication {
         if [[ "$status" == *"[MUTED]"* ]]; then
           title="Mic muted"
           body="Your microphone is off"
-          icon="${gnome-icon-theme}/share/icons/gnome/48x48/status/microphone-sensitivity-muted.png"
+          icon="${adwaita-icon-theme-legacy}/share/icons/AdwaitaLegacy/48x48/legacy/microphone-sensitivity-muted.png"
           hint_percent=0
         else
           title="Mic live"
           body="$percent% - ready to talk"
-          icon="${gnome-icon-theme}/share/icons/gnome/48x48/status/microphone-sensitivity-high.png"
+          icon="${adwaita-icon-theme-legacy}/share/icons/AdwaitaLegacy/48x48/legacy/microphone-sensitivity-high.png"
         fi
         notify "JohnOS Mic" "mic"
         ;;

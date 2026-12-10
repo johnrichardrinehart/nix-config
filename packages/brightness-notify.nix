@@ -1,7 +1,7 @@
 {
+  adwaita-icon-theme,
   brightnessctl,
   coreutils,
-  gnome-icon-theme,
   lib,
   libnotify,
   systemd,
@@ -124,13 +124,13 @@ writeShellApplication {
     fi
 
     if [ "$level" -lt 25 ]; then
-      icon="${gnome-icon-theme}/share/icons/gnome/48x48/status/stock_weather-night-clear.png"
+      icon="${adwaita-icon-theme}/share/icons/Adwaita/symbolic/status/weather-clear-night-symbolic.svg"
       body="$level% - moonlit"
     elif [ "$level" -lt 75 ]; then
-      icon="${gnome-icon-theme}/share/icons/gnome/48x48/status/weather-few-clouds-night.png"
+      icon="${adwaita-icon-theme}/share/icons/Adwaita/symbolic/status/weather-few-clouds-night-symbolic.svg"
       body="$level% - easy glow"
     else
-      icon="${gnome-icon-theme}/share/icons/gnome/48x48/status/sunny.png"
+      icon="${adwaita-icon-theme}/share/icons/Adwaita/symbolic/status/weather-clear-symbolic.svg"
       body="$level% - bright and clear"
     fi
 

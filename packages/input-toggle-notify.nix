@@ -1,5 +1,5 @@
 {
-  gnome-icon-theme,
+  adwaita-icon-theme-legacy,
   lib,
   libnotify,
   niri,
@@ -22,7 +22,7 @@ writeShellApplication {
       shortcuts-inhibit)
         notify-send \
           --app-name="JohnOS Input" \
-          --icon="${gnome-icon-theme}/share/icons/gnome/48x48/devices/keyboard.png" \
+          --icon="${adwaita-icon-theme-legacy}/share/icons/AdwaitaLegacy/48x48/legacy/input-keyboard.png" \
           --expire-time=1400 \
           --hint=string:x-canonical-private-synchronous:input-toggle \
           "Shortcut passthrough toggled" \

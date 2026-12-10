@@ -47,7 +47,7 @@
   # offers llvmpipe. With this variable, niri keeps the render-drm-device
   # below as its render node. Pairs with the software-EGL patches in
   # niri-software-egl.nix (niri-wm/niri#3959 and niri-wm/niri#4614).
-  systemd.user.extraConfig = "DefaultEnvironment=NIRI_ALLOW_SOFTWARE_EGL=1";
+  systemd.user.settings.Manager.DefaultEnvironment = "NIRI_ALLOW_SOFTWARE_EGL=1";
   # Keys reach the guest already in Dvorak (see the niri input override
   # below). The Linux console takes its keymap from this xkb setting, and
   # the shared locale module selects Dvorak, so the VTs would remap a second

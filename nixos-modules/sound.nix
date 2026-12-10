@@ -321,8 +321,6 @@ in
       ]
       ++ lib.optionals cfg.rnnoise.deepfilter.enable [ pkgs.deepfilternet ];
 
-      jack.enable = false;
-
       extraConfig.pipewire = {
         "10-low-latency" = {
           "context.properties" = {

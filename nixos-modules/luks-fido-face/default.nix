@@ -147,8 +147,8 @@ in
         message = "dev.johnrinehart.luksFidoFace needs services.pam-biometrics (the face model and camera settings).";
       }
       {
-        assertion = config.boot.initrd.systemd.enable && config.boot.initrd.systemd.tpm2.enable;
-        message = "dev.johnrinehart.luksFidoFace needs systemd in stage 1 with TPM2 support.";
+        assertion = config.boot.initrd.systemd.tpm2.enable;
+        message = "dev.johnrinehart.luksFidoFace needs TPM2 support in stage 1.";
       }
     ];
 

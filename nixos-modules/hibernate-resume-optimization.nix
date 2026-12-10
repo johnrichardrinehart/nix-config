@@ -458,9 +458,7 @@ in
 
         # Persist the journal so monotonic gaps are available after the next
         # full boot too, not only after the hibernated userspace is restored.
-        services.journald.extraConfig = ''
-          Storage=persistent
-        '';
+        services.journald.settings.Journal.Storage = "persistent";
 
         powerManagement.powerDownCommands = ''
           read -r uptime _ < /proc/uptime

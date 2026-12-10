@@ -118,9 +118,7 @@
   };
 
   # Keep the journal from eating the small SSD.
-  services.journald.extraConfig = ''
-    SystemMaxUse=500M
-  '';
+  services.journald.settings.Journal.SystemMaxUse = "500M";
 
   # Keep the store trimmed, one core at a time: a full-speed
   # `nix-store --optimise` overheated the W510 into a critical thermal

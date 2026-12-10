@@ -62,13 +62,6 @@ in
   '';
 
   config = lib.mkIf cfg.enable {
-    assertions = [
-      {
-        assertion = config.boot.initrd.systemd.enable;
-        message = "dev.johnrinehart.initrdPkcs11 needs boot.initrd.systemd.enable.";
-      }
-    ];
-
     # systemd-cryptenroll finds the card through the same p11-kit module.
     services.pcscd.enable = true;
     environment.systemPackages = [

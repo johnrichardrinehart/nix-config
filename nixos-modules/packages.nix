@@ -100,7 +100,7 @@ in
       environment.systemPackages = [
         pkgs.dconf
         pkgs.libnotify
-        pkgs.gnome-icon-theme
+        pkgs.adwaita-icon-theme-legacy
         pkgs.vscodium
         braveWithInputLogging
         pkgs.dev.johnrinehart.keepassxc

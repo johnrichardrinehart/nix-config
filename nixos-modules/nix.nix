@@ -39,11 +39,9 @@ in
     # carrying an extension it doesn't know; before libgit2 1.9.4 that refusal
     # ("unsupported extension name extensions.relativeworktrees") breaks every
     # flake command in every worktree of such a repo, including rebuilds of
-    # this config. Nix 2.35 on our nixpkgs links a libgit2 with the fix
-    # (libgit2/libgit2#7254, NixOS/nix#14987); the assertion keeps a future
-    # package or nixpkgs bump from silently regressing it.
+    # this config. Keep this assertion so a future package or nixpkgs bump
+    # cannot silently regress it (libgit2/libgit2#7254, NixOS/nix#14987).
     {
-      nix.package = pkgs.nixVersions.nix_2_35;
       assertions = [
         {
           assertion = lib.versionAtLeast pkgs.libgit2.version "1.9.4";

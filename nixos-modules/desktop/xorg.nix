@@ -26,7 +26,7 @@ in
       exportConfiguration = true; # https://github.com/NixOS/nixpkgs/issues/19629#issuecomment-368051434
 
       displayManager = {
-        lightdm.greeters.enso.enable = true;
+        lightdm.greeters.gtk.enable = true;
         lightdm.extraConfig = ''
           logind-check-graphical = true
         '';

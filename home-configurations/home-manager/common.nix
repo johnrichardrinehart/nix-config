@@ -612,7 +612,7 @@ in
 
     programs.rofi = {
       enable = true;
-      extraConfig = {
+      settings = {
         modi = "window,windowcd,run,ssh,drun,combi,keys,filebrowser";
       };
     };

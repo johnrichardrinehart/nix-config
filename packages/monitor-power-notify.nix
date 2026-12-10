@@ -1,5 +1,5 @@
 {
-  gnome-icon-theme,
+  adwaita-icon-theme-legacy,
   lib,
   libnotify,
   niri,
@@ -19,7 +19,7 @@ writeShellApplication {
 
     notify-send \
       --app-name="JohnOS Display" \
-      --icon="${gnome-icon-theme}/share/icons/gnome/48x48/devices/video-display.png" \
+      --icon="${adwaita-icon-theme-legacy}/share/icons/AdwaitaLegacy/48x48/legacy/video-display.png" \
       --expire-time=900 \
       --hint=string:x-canonical-private-synchronous:display-power \
       "Displays off" \

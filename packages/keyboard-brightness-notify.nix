@@ -1,6 +1,6 @@
 {
+  adwaita-icon-theme-legacy,
   brightnessctl,
-  gnome-icon-theme,
   lib,
   libnotify,
   writeShellApplication,
@@ -17,7 +17,7 @@ writeShellApplication {
   text = ''
     set -euo pipefail
 
-    icon="${gnome-icon-theme}/share/icons/gnome/48x48/devices/keyboard.png"
+    icon="${adwaita-icon-theme-legacy}/share/icons/AdwaitaLegacy/48x48/legacy/input-keyboard.png"
 
     notify() {
       notify-send \

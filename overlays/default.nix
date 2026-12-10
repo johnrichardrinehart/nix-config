@@ -82,17 +82,15 @@ inputs: {
           inherit (inputs) kitkat-rs;
           system = final.stdenv.hostPlatform.system;
         };
-        focus-or-spawn.fuzzel = johnPkgs.fuzzel_1_15_0;
+        focus-or-spawn.fuzzel = final.fuzzel;
         fprintd.fprintd = prev.fprintd;
         framework-ec-flash = {
           inherit (johnPkgs) framework-ec;
           frameworkTool = final.framework-tool;
         };
         fuzzel-dmenu = {
-          fuzzel = johnPkgs.fuzzel_1_15_0;
-          inherit (final) niri;
+          inherit (final) fuzzel niri;
         };
-        fuzzel_1_15_0.fuzzel = prev.fuzzel;
         impala.impala = prev.impala;
         iwlwifi = {
           inherit (final.linuxPackages_latest) kernel kernelModuleMakeFlags;
@@ -125,14 +123,12 @@ inputs: {
         };
         nebula.nebula = prev.nebula;
         niri-cycle-display-mode = {
-          fuzzel = johnPkgs.fuzzel_1_15_0;
-          inherit (final) niri;
+          inherit (final) fuzzel niri;
         };
         niri-gather-windows.niri = final.niri;
         niri-session-resurrect.niri = final.niri;
         niri-screenshot = {
-          fuzzel = johnPkgs.fuzzel_1_15_0;
-          inherit (final) niri;
+          inherit (final) fuzzel niri;
           inherit (johnPkgs) wormhole-send;
         };
         omx-agent-tools = {
