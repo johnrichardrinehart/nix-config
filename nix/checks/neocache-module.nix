@@ -12,6 +12,13 @@ let
     printf '%s\n' "$@" > "$TEST_OUT/args"
   '';
 
+  mockGetent = pkgs.writeShellScriptBin "getent" ''
+    set -euo pipefail
+    printf '%s\n' "$*" >> "$TEST_OUT/getent-calls"
+    count="$(wc -l < "$TEST_OUT/getent-calls")"
+    [ "$count" -ge 2 ]
+  '';
+
   evaluated = lib.nixosSystem {
     specialArgs = { inherit inputs; };
     modules = [
@@ -19,6 +26,11 @@ let
       ../../nixos-modules/neocache.nix
       {
         nixpkgs.hostPlatform = pkgs.stdenv.hostPlatform.system;
+        nixpkgs.overlays = [
+          (_: _: {
+            getent = mockGetent;
+          })
+        ];
         system.stateVersion = "24.05";
         networking.hostName = "framie";
         sops.secrets.neocache-token.path = "/run/secrets/neocache-token";
@@ -63,8 +75,10 @@ assert builtins.elem "neocache:U0v4rjSwUspr3wqEndwVH63e/HEVJZrtFWyGOB9l/jk="
   subCfg.nix.settings.extra-trusted-public-keys;
 assert service.wantedBy == [ "multi-user.target" ];
 assert builtins.elem "network-online.target" service.after;
+assert builtins.elem "nss-lookup.target" service.after;
 assert builtins.elem "nix-daemon.socket" service.after;
 assert builtins.elem "network-online.target" service.wants;
+assert builtins.elem "nss-lookup.target" service.wants;
 assert builtins.elem "nix-daemon.socket" service.wants;
 assert service.startLimitIntervalSec == 0;
 assert service.environment.NEOCACHE_CLIENT_TOKEN_FILE == "%d/token";
@@ -74,6 +88,7 @@ assert service.serviceConfig.RuntimeDirectory == "neocache-push";
 assert service.serviceConfig.CacheDirectory == "neocache-push";
 assert service.serviceConfig.StateDirectory == "neocache-push";
 assert service.serviceConfig.KillSignal == "SIGINT";
+assert service.serviceConfig.TimeoutStopSec == "15s";
 assert service.serviceConfig.Restart == "always";
 pkgs.runCommand "neocache-module-check" { } ''
     set -euo pipefail
@@ -107,6 +122,7 @@ pkgs.runCommand "neocache-module-check" { } ''
 
     grep -Fq 'default-server = "https://cache.neocache.io"' "$RUNTIME_DIRECTORY/config/neocache/neocache.toml"
     grep -Fq 'token-file = "/run/credentials/neocache-push.service/token"' "$CACHE_DIRECTORY/neocache/auth.toml"
+    diff -u <(printf 'ahosts cache.neocache.io\nahosts cache.neocache.io\n') "$TEST_OUT/getent-calls"
 
     touch "$out"
 ''

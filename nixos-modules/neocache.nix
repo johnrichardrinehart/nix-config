@@ -34,10 +34,17 @@ let
   ++ lib.mapAttrsToList (k: v: "--tag=${k}=${v}") cfg.push.tags
   ++ [ cfg.cache ];
 
+  serverHost = lib.head (
+    lib.splitString ":" (
+      lib.head (lib.splitString "/" (lib.removePrefix "https://" (lib.removePrefix "http://" cfg.server)))
+    )
+  );
+
   push = pkgs.writeShellApplication {
     name = "neocache-push";
     runtimeInputs = [
       pkgs.coreutils
+      pkgs.getent
       cfg.package
     ];
     text = ''
@@ -47,6 +54,19 @@ let
       export XDG_CONFIG_HOME="$config"
       export XDG_CACHE_HOME="$CACHE_DIRECTORY"
       export XDG_STATE_HOME="$STATE_DIRECTORY"
+
+      # iwd reconnects asynchronously after a NixOS switch while
+      # network-online.target stays active. Wait briefly for DNS inside
+      # ExecStart (Type=simple) so activation never blocks when offline and
+      # neocache does not exit immediately while Wi-Fi reassociates.
+      attempt=0
+      while [ "$attempt" -lt 30 ]; do
+        if getent ahosts ${lib.escapeShellArg serverHost} >/dev/null 2>&1; then
+          break
+        fi
+        attempt=$((attempt + 1))
+        sleep 1
+      done
 
       exec neocache push ${lib.escapeShellArgs pushArgs}
     '';
@@ -137,10 +157,13 @@ in
         wantedBy = [ "multi-user.target" ];
         after = [
           "network-online.target"
+          "nss-lookup.target"
           "nix-daemon.socket"
-        ];
+        ]
+        ++ lib.optional (config.networking.wireless.iwd.enable or false) "iwd.service";
         wants = [
           "network-online.target"
+          "nss-lookup.target"
           "nix-daemon.socket"
         ];
         # Keep retrying across offline periods and transient server errors.
@@ -160,6 +183,7 @@ in
           StateDirectoryMode = "0700";
           UMask = "0077";
           KillSignal = "SIGINT";
+          TimeoutStopSec = "15s";
           Restart = "always";
           RestartSec = "30s";
         };
