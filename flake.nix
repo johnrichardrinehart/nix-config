@@ -4,7 +4,7 @@
   inputs = {
     flake-parts.url = "github:hercules-ci/flake-parts";
 
-    nixpkgs.url = "github:NixOS/nixpkgs?ref=nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs?ref=nixos-26.11";
 
     disko = {
       url = "github:nix-community/disko";
@@ -27,14 +27,7 @@
     };
 
     home-manager = {
-      # release-26.05 plus nix-community/home-manager#10006, which master
-      # contains (cf22324a2724) but release-26.05 does not.
-      url = "github:johnrichardrinehart/home-manager/release-26.05-overwrite-backup-rm-f";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-
-    home-manager-nixos = {
-      url = "github:nix-community/home-manager/release-26.05";
+      url = "github:nix-community/home-manager/release-26.11";
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
@@ -48,12 +41,13 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
-    # Monstar builds with Zig 0.17, which nixos-26.05 does not have, so it
-    # keeps its own nixpkgs.
-    monstar.url = "github:rockorager/monstar";
+    monstar = {
+      url = "github:rockorager/monstar";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
 
     nix-darwin = {
-      url = "github:nix-darwin/nix-darwin/nix-darwin-26.05";
+      url = "github:nix-darwin/nix-darwin/nix-darwin-26.11";
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
@@ -83,7 +77,7 @@
     };
 
     rmux = {
-      url = "git+ssh://forgejo@desktop.tail5ca7.ts.net/jrestivo/rmux?rev=27fef0e58b919831c6c85a5a2ee1e2ffae3cf24f";
+      url = "git+ssh://forgejo@desktop.tail5ca7.ts.net/jrestivo/rmux?rev=6b2a2943184e2a593e878427c04c01f429610c2a";
       flake = false;
     };
 
@@ -127,9 +121,6 @@
       ];
       inherit (inputs.nixpkgs) lib;
 
-      moduleInputs = inputs // {
-        home-manager = inputs.home-manager-nixos;
-      };
       # MixOS builds mainline Linux 7.3.5 and Zig from nixos-unstable, so it
       # keeps its own nixpkgs. Fetched lazily at eval time rather than as a
       # flake input so machines without the git.sr.ht SSH key can evaluate
@@ -138,11 +129,10 @@
       mixosInputs = inputs // {
         nixos-uz801 = nixosUz801;
       };
-      overlays = import ./overlays moduleInputs;
+      overlays = import ./overlays inputs;
       reusableNixosModules = {
         default = import ./nixos-modules {
-          inputs = moduleInputs;
-          inherit lib;
+          inherit inputs lib;
         };
         # Part of `default`; needs overlays.default.
         bluez = ./nixos-modules/bluez.nix;
@@ -195,8 +185,8 @@
       ];
 
       bootstrapIso = aarch64DarwinPkgs.fetchurl {
-        url = "https://releases.nixos.org/nixos/unstable/nixos-26.11pre1124497.0bb8272318b4/nixos-minimal-26.11pre1124497.0bb8272318b4-aarch64-linux.iso";
-        hash = "sha256-STj4w9MCAPFXhIzwDN4oxqK/09dvcIJRKw+3NW9tg4E=";
+        url = "https://releases.nixos.org/nixos/unstable/nixos-27.05pre1137158.f13cc2263db2/nixos-minimal-27.05pre1137158.f13cc2263db2-aarch64-linux.iso";
+        hash = "sha256-mumomjIH4xxykor1Sv79uOgvF1hzIN+SIsQeOatcY2E=";
       };
       guestFlake = "path:${self.outPath}";
       installerBoot = aarch64DarwinPkgs.callPackage ./packages/nixos-installer-boot.nix {
@@ -299,7 +289,7 @@
                   };
                 };
                 functionalChecks = import ./nix/checks {
-                  inputs = moduleInputs // {
+                  inputs = inputs // {
                     nixos-uz801 = nixosUz801;
                   };
                   inherit pkgs;

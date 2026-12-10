@@ -7,5 +7,6 @@
 { pkgs }:
 
 pkgs.lib.filterAttrs (
-  _: package: package != null && pkgs.lib.meta.availableOn pkgs.stdenv.hostPlatform package
+  _: package:
+  pkgs.lib.isDerivation package && pkgs.lib.meta.availableOn pkgs.stdenv.hostPlatform package
 ) pkgs.dev.johnrinehart

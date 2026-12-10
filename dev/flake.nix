@@ -2,7 +2,7 @@
   description = "Internal development inputs for JohnOS partitions";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs?ref=nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs?ref=nixos-26.11";
 
     treefmt-nix = {
       url = "github:numtide/treefmt-nix";

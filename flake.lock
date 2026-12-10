@@ -22,11 +22,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795168368,
-        "narHash": "sha256-D35n2Q2v1KrlF9LS/pFl8Z3EBMJW6qvPw5q4HMbXXLg=",
+        "lastModified": 1796912355,
+        "narHash": "sha256-wqU68YYaaIq4x24qBe3IrlnOwxrB5DPYrHY2gbDIcWs=",
         "owner": "nix-community",
         "repo": "disko",
-        "rev": "44761d4f745b95e037458a0e57133c5700c8e320",
+        "rev": "e1bafa5eb173b5449fd61e5cb39ec175418fb15e",
         "type": "github"
       },
       "original": {
@@ -98,11 +98,11 @@
         "nixpkgs-lib": "nixpkgs-lib"
       },
       "locked": {
-        "lastModified": 1793576659,
-        "narHash": "sha256-V1h85lUaJBQoHFrB2vpXZOE0Ju1MYSnIpsehoVZYlDo=",
+        "lastModified": 1796169493,
+        "narHash": "sha256-Ljl9I/IJyDOIfWQtXod8f81JnDgc4HoveQrobekrtX4=",
         "owner": "hercules-ci",
         "repo": "flake-parts",
-        "rev": "ea2630b7470978622c7689a1ff75d2b389175399",
+        "rev": "63bf28d1422cb81de4e64a29cb4c7b92ca5d97fc",
         "type": "github"
       },
       "original": {
@@ -241,37 +241,16 @@
         ]
       },
       "locked": {
-        "lastModified": 1795188546,
-        "narHash": "sha256-qsBuPAMjT7Dfb1EX7sv34x8+CCuEdNPEgrg1cI03FjA=",
-        "owner": "johnrichardrinehart",
-        "repo": "home-manager",
-        "rev": "aca8a486608baf4baa0665907de87252d8cb4277",
-        "type": "github"
-      },
-      "original": {
-        "owner": "johnrichardrinehart",
-        "ref": "release-26.05-overwrite-backup-rm-f",
-        "repo": "home-manager",
-        "type": "github"
-      }
-    },
-    "home-manager-nixos": {
-      "inputs": {
-        "nixpkgs": [
-          "nixpkgs"
-        ]
-      },
-      "locked": {
-        "lastModified": 1794943722,
-        "narHash": "sha256-Qkh6uNyMsic61gfyOO8VXnC+HEBdti6Xe2kKiMf66O0=",
+        "lastModified": 1796789813,
+        "narHash": "sha256-xM7h7yqLkcKaEeRxS8BCQp1h+CJFV/e7UpSgYVuA8jc=",
         "owner": "nix-community",
         "repo": "home-manager",
-        "rev": "5643e73425b85ac359ba2aaf83deae8ce1cd7968",
+        "rev": "2020811f261f0a8257e5da64fcff740fb11e6b2e",
         "type": "github"
       },
       "original": {
         "owner": "nix-community",
-        "ref": "release-26.05",
+        "ref": "release-26.11",
         "repo": "home-manager",
         "type": "github"
       }
@@ -283,11 +262,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795639364,
-        "narHash": "sha256-9U/GwpUkRPYghARIH9Rfn2v8fquMxV5YnEUeY65bAkA=",
+        "lastModified": 1795639713,
+        "narHash": "sha256-y4qhk15lcC7OrI+So6TC4WETXs1qVtorr+FwuieP3w0=",
         "owner": "johnrichardrinehart",
         "repo": "keepassxc-hybrid",
-        "rev": "6b9b8dcf9c2c34d94a7d9d45c27f8578870b7000",
+        "rev": "857b91bc0215b93c5757104b1a7eca64a7fb7c68",
         "type": "github"
       },
       "original": {
@@ -342,14 +321,16 @@
     },
     "monstar": {
       "inputs": {
-        "nixpkgs": "nixpkgs"
+        "nixpkgs": [
+          "nixpkgs"
+        ]
       },
       "locked": {
-        "lastModified": 1794585779,
-        "narHash": "sha256-kK5N3Sz66/GeV2iFzBEBARjYLffONuywAsPOlGuvcSM=",
+        "lastModified": 1796569529,
+        "narHash": "sha256-gS8igPmCQpB0FdBtuCxzNNQ9fS2DLmPBaaIW0rQ+XNw=",
         "owner": "rockorager",
         "repo": "monstar",
-        "rev": "860f55d7000692e98a37b814d0eebc3575fede73",
+        "rev": "763af8b788f7d82b400548da91b43aaa7527ced6",
         "type": "github"
       },
       "original": {
@@ -365,16 +346,16 @@
         ]
       },
       "locked": {
-        "lastModified": 1792800221,
-        "narHash": "sha256-53jIZEWNh96irEXhsMZFoNhLJgGSU3nYl1i4wFQHAsU=",
+        "lastModified": 1796588793,
+        "narHash": "sha256-1lnRI7RBmGIMBAAMGOdJFRi0aFO0zKooVCDtTQ8RJ1w=",
         "owner": "nix-darwin",
         "repo": "nix-darwin",
-        "rev": "d31953cf55f9027a56e9be938daf5db8c5655663",
+        "rev": "b2c7d72ed62420c33b6da2f6c8a973822bcfb566",
         "type": "github"
       },
       "original": {
         "owner": "nix-darwin",
-        "ref": "nix-darwin-26.05",
+        "ref": "nix-darwin-26.11",
         "repo": "nix-darwin",
         "type": "github"
       }
@@ -422,11 +403,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795018746,
-        "narHash": "sha256-glQAHvZGgBVjzGIWgIZYSf3X10gvtO2LPR4rtyP/Soc=",
+        "lastModified": 1796906369,
+        "narHash": "sha256-vEeIESsXzY8A7cbv5ZdZ47ManqEcfrxcX6qUUvoxqQU=",
         "owner": "NixOS",
         "repo": "nixos-hardware",
-        "rev": "33475966110df258f52d05ec4d4cd6394637cbb9",
+        "rev": "0837393fc236f9decb96b58db40e637cef852410",
         "type": "github"
       },
       "original": {
@@ -437,27 +418,27 @@
     },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1793341285,
-        "narHash": "sha256-Y1CiZ4SoBUjLQyQM/pY+rS2dXD3CHLPstF0lmOc73D4=",
+        "lastModified": 1796759870,
+        "narHash": "sha256-VOpY2+ZkjM73wWLzA8h/wH6K6oCNd0xkPz/pTEQ4uPE=",
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "1c89083e451e891152365b799595cf7790a43325",
+        "rev": "4d32be5ef474bfdd57d7074c70e61e1f029b62af",
         "type": "github"
       },
       "original": {
         "owner": "NixOS",
-        "ref": "nixos-unstable",
+        "ref": "nixos-26.11",
         "repo": "nixpkgs",
         "type": "github"
       }
     },
     "nixpkgs-lib": {
       "locked": {
-        "lastModified": 1793504054,
-        "narHash": "sha256-ThkfL3D/FhCiZFc9+3BtxwuMmpuK+/bGtXCSo1+yVew=",
+        "lastModified": 1795928076,
+        "narHash": "sha256-2/n+aJ69nHqhMh3//zNOzohEu5bI29vtIhtXQ6Cns3M=",
         "owner": "nix-community",
         "repo": "nixpkgs.lib",
-        "rev": "7851ba61fd862b277cb6a9cef37394bc18bb94e4",
+        "rev": "052e13f3a0d2defdd6ac5024c21fc127d1da09ee",
         "type": "github"
       },
       "original": {
@@ -478,22 +459,6 @@
       "original": {
         "owner": "nix-community",
         "repo": "nixpkgs.lib",
-        "type": "github"
-      }
-    },
-    "nixpkgs_2": {
-      "locked": {
-        "lastModified": 1795137884,
-        "narHash": "sha256-iKXCN36qYfBni+3nH4vAd98/kshoIsPB2S9mYWhma30=",
-        "owner": "NixOS",
-        "repo": "nixpkgs",
-        "rev": "ab5c18fdedfc8f9bbc9d773f10a540790e2787a7",
-        "type": "github"
-      },
-      "original": {
-        "owner": "NixOS",
-        "ref": "nixos-26.05",
-        "repo": "nixpkgs",
         "type": "github"
       }
     },
@@ -603,11 +568,11 @@
         "rust-overlay": "rust-overlay_2"
       },
       "locked": {
-        "lastModified": 1796221943,
-        "narHash": "sha256-zxwEGOKiq6WQMneicT8ki4SuKUfAyC+4KDmG2y+Sm/A=",
+        "lastModified": 1796928363,
+        "narHash": "sha256-x0UmatxA0ycalymkhQMoKcv4ysrl83RF29Uzzg/4VzE=",
         "owner": "johnrichardrinehart",
         "repo": "repo-manager",
-        "rev": "ca81b8bc5b4b72bb1da453f5b2bc1c734c7584f7",
+        "rev": "c18b675c41af0ef70cd9fb7bcc2dfed847c1e8dc",
         "type": "github"
       },
       "original": {
@@ -619,16 +584,16 @@
     "rmux": {
       "flake": false,
       "locked": {
-        "lastModified": 1792091404,
-        "narHash": "sha256-5QdbSfsYoBDtSdCHiNqfK0vQ0IJ1TyLnL6poMt1z43A=",
+        "lastModified": 1796484848,
+        "narHash": "sha256-JnRsFaHZRnp2WVfE04ofU04qqrnbh/uUB5qNyDWbJG4=",
         "ref": "refs/heads/main",
-        "rev": "27fef0e58b919831c6c85a5a2ee1e2ffae3cf24f",
-        "revCount": 1359,
+        "rev": "6b2a2943184e2a593e878427c04c01f429610c2a",
+        "revCount": 1362,
         "type": "git",
         "url": "ssh://forgejo@desktop.tail5ca7.ts.net/jrestivo/rmux"
       },
       "original": {
-        "rev": "27fef0e58b919831c6c85a5a2ee1e2ffae3cf24f",
+        "rev": "6b2a2943184e2a593e878427c04c01f429610c2a",
         "type": "git",
         "url": "ssh://forgejo@desktop.tail5ca7.ts.net/jrestivo/rmux"
       }
@@ -636,11 +601,11 @@
     "rmux-deck": {
       "flake": false,
       "locked": {
-        "lastModified": 1796054301,
-        "narHash": "sha256-nI8WX4ehrjUO1d10b6puCcfIqXTVrvEtRpBqLc5oz8w=",
+        "lastModified": 1796789041,
+        "narHash": "sha256-WnPSq/OeDgUnuU9BOiKVEC7E0qvlyPvg+ZlHCHNXmxk=",
         "ref": "refs/heads/master",
-        "rev": "106c112da80e0537ec3a10a9e681049ccdcbd8ea",
-        "revCount": 295,
+        "rev": "da6c0b13db1760e6952a63e7d6fc92583aa7dfbe",
+        "revCount": 513,
         "type": "git",
         "url": "ssh://forgejo@desktop.tail5ca7.ts.net/jrestivo/rmux-deck"
       },
@@ -677,7 +642,6 @@
         "flake-parts": "flake-parts_2",
         "git-meld": "git-meld",
         "home-manager": "home-manager",
-        "home-manager-nixos": "home-manager-nixos",
         "keepassxc-hybrid": "keepassxc-hybrid",
         "kitkat-rs": "kitkat-rs",
         "lanzaboote": "lanzaboote",
@@ -685,7 +649,7 @@
         "nix-darwin": "nix-darwin",
         "nixos-generators": "nixos-generators",
         "nixos-hardware": "nixos-hardware",
-        "nixpkgs": "nixpkgs_2",
+        "nixpkgs": "nixpkgs",
         "pam-biometrics": "pam-biometrics",
         "psi": "psi",
         "psi-plugins": "psi-plugins",
@@ -746,11 +710,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1794866654,
-        "narHash": "sha256-Y28AMB8lyKjASdJ0BVsR2AqR1cUsVuo8RVVpzHoECho=",
+        "lastModified": 1796436265,
+        "narHash": "sha256-FvrkC+tXHYwaAMUzBfKDwbQIvxBHfwhRmUEOt8Tr8gc=",
         "owner": "mic92",
         "repo": "sops-nix",
-        "rev": "7c637afdccdf9bcf35c4a2d67b58a77c1fd843a4",
+        "rev": "c60841d57ffe90c58b845298e873b63cca15afdd",
         "type": "github"
       },
       "original": {

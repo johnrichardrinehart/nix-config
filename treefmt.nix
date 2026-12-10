@@ -17,6 +17,12 @@
         "MD060"
       ];
     };
+    # Ruff 0.17 expanded its default rule set beyond pyflakes/pycodestyle
+    # errors; keep the classic E4/E7/E9/F checks here.
+    ruff-check.options = [
+      "--select"
+      "E4,E7,E9,F"
+    ];
   };
 
   programs = {
