@@ -1,7 +1,7 @@
-From c10c15e151026fc7a977e005cca55435e447cd1a Mon Sep 17 00:00:00 2001
+From 89a1752bdce62cd30bf29febf0c8aadf50dbd9ad Mon Sep 17 00:00:00 2001
 From: John Rinehart <johnrichardrinehart@gmail.com>
 Date: Thu, 3 Sep 2026 20:11:58 -0400
-Subject: [PATCH 4/4] ssh: install terminfo before remote login
+Subject: [PATCH 4/5] ssh: install terminfo before remote login
 
 ---
  README.md      |   9 +++
@@ -12,7 +12,7 @@ Subject: [PATCH 4/4] ssh: install terminfo before remote login
  create mode 100644 src/Ssh.zig
 
 diff --git a/README.md b/README.md
-index 38783ef..a588d91 100644
+index afe5729..4ff0440 100644
 --- a/README.md
 +++ b/README.md
 @@ -59,6 +59,15 @@ Pass `--` to run a shell expression:
@@ -32,13 +32,13 @@ index 38783ef..a588d91 100644
  configuration overrides with command-line options:
  
 diff --git a/dist/monstar.1 b/dist/monstar.1
-index 97bfa5a..a6bb1c4 100644
+index 6599953..ead39f9 100644
 --- a/dist/monstar.1
 +++ b/dist/monstar.1
-@@ -15,6 +15,10 @@ monstar \- a small Wayland terminal emulator
+@@ -20,6 +20,10 @@ monstar \- a small Wayland terminal emulator
  .RI [ options ]
- .B \-\-
- .I command...
+ .B \-\-rex
+ .I target
 +.br
 +.B monstar ssh
 +.RI [ ssh-options ]
@@ -46,7 +46,7 @@ index 97bfa5a..a6bb1c4 100644
  .SH DESCRIPTION
  .B monstar
  is a Wayland terminal emulator written in Zig and built on Ghostty's terminal
-@@ -139,11 +143,16 @@ Monstar uses Ghostty's
+@@ -178,11 +182,16 @@ Monstar uses Ghostty's
  terminal core and installs its own
  .B monstar
  terminfo entry.
@@ -229,7 +229,7 @@ index 0000000..e698782
 +    try std.testing.expectError(error.InvalidCli, parseArgs(&args));
 +}
 diff --git a/src/main.zig b/src/main.zig
-index 1e08e17..4b5040b 100644
+index 87a5885..303b166 100644
 --- a/src/main.zig
 +++ b/src/main.zig
 @@ -12,6 +12,7 @@ const Link = @import("Link.zig");
@@ -261,7 +261,7 @@ index 1e08e17..4b5040b 100644
  
  const CommandMode = enum { shell, exec };
  
-@@ -142,6 +148,11 @@ const CliParser = struct {
+@@ -148,6 +154,11 @@ const CliParser = struct {
              } else if (std.mem.eql(u8, arg, "--version")) {
                  self.cli.action = .version;
                  return self.cli;
@@ -273,23 +273,23 @@ index 1e08e17..4b5040b 100644
              } else if (std.mem.eql(u8, arg, "--")) {
                  if (self.index + 1 >= self.args.len) return error.InvalidCli;
                  self.setCommand(.shell, self.index + 1);
-@@ -287,6 +298,7 @@ fn printUsage(init: std.process.Init) !void {
+@@ -299,6 +310,7 @@ fn printUsage(init: std.process.Init) !void {
      try writer.interface.writeAll(
          \\usage: monstar [options]
          \\       monstar [options] -e command [args...]
 +        \\       monstar ssh [ssh-options] destination
          \\       monstar [options] -- command...
+         \\       monstar [options] --rex TARGET
          \\
-         \\Options:
-@@ -303,6 +315,7 @@ fn printUsage(init: std.process.Init) !void {
-         \\  -o key=value                       Override a config key
-         \\  -e command [args...]               Execute command directly
-         \\  -- command...                      Run command through /bin/sh -c
+@@ -321,6 +333,7 @@ fn printUsage(init: std.process.Init) !void {
+         \\                                     or unix:///PATH
+         \\      --rex-block ID                 With --rex, attach to a running shell
+         \\                                     of the server's monstar session
 +        \\  ssh [ssh-options] destination       Install terminfo, then connect with OpenSSH
          \\
      );
  }
-@@ -322,6 +335,14 @@ fn invalidCli(init: std.process.Init) noreturn {
+@@ -340,6 +353,14 @@ fn invalidCli(init: std.process.Init) noreturn {
      std.process.exit(2);
  }
  
@@ -304,7 +304,7 @@ index 1e08e17..4b5040b 100644
  /// GUI mode: run a live terminal session in a window.
  fn gui(init: std.process.Init, cli: CliOptions) !void {
      const arena = init.arena.allocator();
-@@ -793,6 +814,18 @@ test "parse CLI reserves bare words for future subcommands" {
+@@ -825,6 +846,18 @@ test "parse CLI reserves bare words for future subcommands" {
      try std.testing.expectError(error.InvalidCli, parseCli(arena_state.allocator(), &args));
  }
  

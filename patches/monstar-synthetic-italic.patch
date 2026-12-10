@@ -1,7 +1,7 @@
-From be74bc78892b4162cebf5da4a1b7cc3c4a8df538 Mon Sep 17 00:00:00 2001
+From b2e784b906741d8c37581dc5da44f2bfeb27c175 Mon Sep 17 00:00:00 2001
 From: John Rinehart <johnrichardrinehart@gmail.com>
 Date: Wed, 2 Sep 2026 15:25:47 -0400
-Subject: [PATCH 2/4] font: apply synthetic italic transforms
+Subject: [PATCH 2/5] font: apply synthetic italic transforms
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
@@ -27,10 +27,10 @@ Run Monstar with `synthetic-italic = true` and a font requiring synthetic italic
  8 files changed, 492 insertions(+), 33 deletions(-)
 
 diff --git a/dist/monstar.5 b/dist/monstar.5
-index 3f4cead..d25d3e2 100644
+index 94e5db5..6e06ca0 100644
 --- a/dist/monstar.5
 +++ b/dist/monstar.5
-@@ -267,6 +267,17 @@ Bold faces continue to request the bold weight.
+@@ -272,6 +272,17 @@ Bold faces continue to request the bold weight.
  The default is
  .BR default .
  .TP
@@ -49,10 +49,10 @@ index 3f4cead..d25d3e2 100644
  Set the font size.
  Bare values and
 diff --git a/src/App.zig b/src/App.zig
-index 859071e..aefcdda 100644
+index d50f3ea..677fc74 100644
 --- a/src/App.zig
 +++ b/src/App.zig
-@@ -527,7 +527,12 @@ fn tmpDirPath(environ: std.process.Environ) []const u8 {
+@@ -605,7 +605,12 @@ fn tmpDirPath(environ: std.process.Environ) []const u8 {
  /// copies them via execve). `config` strings must remain valid until the
  /// first successful reload or App teardown.
  fn fontOptions(config: Config) Font.Options {
@@ -67,7 +67,7 @@ index 859071e..aefcdda 100644
  
  pub fn init(
 diff --git a/src/Config.zig b/src/Config.zig
-index e29eb61..43198cb 100644
+index dad2634..eab5206 100644
 --- a/src/Config.zig
 +++ b/src/Config.zig
 @@ -108,10 +108,16 @@ pub const FontWeight = enum {
@@ -87,7 +87,7 @@ index e29eb61..43198cb 100644
  /// Bare and `pt` values are typographic points; `px` values are logical
  /// pixels. Both apply the output's fractional scale during rasterization.
  font_size: FontSize = .{ .points = 12 },
-@@ -412,6 +418,15 @@ pub fn set(self: *Config, arena: std.mem.Allocator, key: []const u8, value: []co
+@@ -418,6 +424,15 @@ pub fn set(self: *Config, arena: std.mem.Allocator, key: []const u8, value: []co
          self.font_family = try arena.dupeSentinel(u8, value, 0);
      } else if (std.mem.eql(u8, key, "font-weight")) {
          self.font_weight = std.meta.stringToEnum(FontWeight, value) orelse return error.InvalidValue;
@@ -103,7 +103,7 @@ index e29eb61..43198cb 100644
      } else if (std.mem.eql(u8, key, "font-size")) {
          self.font_size = try parseFontSize(value);
      } else if (std.mem.eql(u8, key, "font-thicken")) {
-@@ -848,6 +863,8 @@ test "defaults" {
+@@ -856,6 +871,8 @@ test "defaults" {
      try std.testing.expectEqualStrings(default_app_id, config.app_id);
      try std.testing.expectEqualStrings("monospace", config.font_family);
      try std.testing.expectEqual(FontWeight.default, config.font_weight);
@@ -112,7 +112,7 @@ index e29eb61..43198cb 100644
      try std.testing.expectEqual(FontSize{ .points = 12 }, config.font_size);
      try std.testing.expectEqual(WindowPadding{}, config.window_padding_x);
      try std.testing.expectEqual(WindowPadding{}, config.window_padding_y);
-@@ -907,6 +924,8 @@ test "parse config" {
+@@ -916,6 +933,8 @@ test "parse config" {
          \\app-id = com.example.scratchpad
          \\font-family = Fira Code
          \\font-weight = medium
@@ -121,7 +121,7 @@ index e29eb61..43198cb 100644
          \\font-size = 14.5
          \\window-padding-x = 4
          \\window-padding-y = 6, 10
-@@ -947,6 +966,8 @@ test "parse config" {
+@@ -959,6 +978,8 @@ test "parse config" {
      try std.testing.expectEqualStrings("com.example.scratchpad", config.app_id);
      try std.testing.expectEqualStrings("Fira Code", config.font_family);
      try std.testing.expectEqual(FontWeight.medium, config.font_weight);
@@ -447,10 +447,10 @@ index 5e30882..e96a2cc 100644
  
  test "thickening grows strokes upward and evenly sideways" {
 diff --git a/src/Renderer.zig b/src/Renderer.zig
-index 8504550..67ad45d 100644
+index e0f5521..63f755e 100644
 --- a/src/Renderer.zig
 +++ b/src/Renderer.zig
-@@ -54,6 +54,7 @@ const blendCapsule = pixel_raster.blendCapsule;
+@@ -55,6 +55,7 @@ const blendCapsule = pixel_raster.blendCapsule;
  const blendPixel = pixel_raster.blendPixel;
  const blendRgb = pixel_raster.blendRgb;
  const blitGlyph = pixel_raster.blitGlyph;
@@ -458,7 +458,7 @@ index 8504550..67ad45d 100644
  const fillRect = pixel_raster.fillRect;
  
  alloc: std.mem.Allocator,
-@@ -94,6 +95,8 @@ fg_scratch: std.ArrayList(vt.color.RGB),
+@@ -95,6 +96,8 @@ fg_scratch: std.ArrayList(vt.color.RGB),
  face_scratch: std.ArrayList(u16),
  /// Per-cell reverse-video state for color glyphs, including block cursor.
  reverse_scratch: std.ArrayList(bool),
@@ -467,7 +467,7 @@ index 8504550..67ad45d 100644
  /// Per-row flag: the row's last render blitted ink above its own
  /// pixel strip (accented capitals exceed the font ascender in many
  /// fonts). renderDirty repaints a dirty row's neighbors only when
-@@ -212,6 +215,7 @@ pub fn init(alloc: std.mem.Allocator, font: *Font, opts: InitOptions) !Renderer
+@@ -213,6 +216,7 @@ pub fn init(alloc: std.mem.Allocator, font: *Font, opts: InitOptions) !Renderer
          .fg_scratch = .empty,
          .face_scratch = .empty,
          .reverse_scratch = .empty,
@@ -475,7 +475,7 @@ index 8504550..67ad45d 100644
          .row_overhang = .{},
          .rendered_rects = .empty,
          .cell_damage_tracker = .init(alloc),
-@@ -229,6 +233,7 @@ pub fn deinit(self: *Renderer) void {
+@@ -230,6 +234,7 @@ pub fn deinit(self: *Renderer) void {
      self.fg_scratch.deinit(self.alloc);
      self.face_scratch.deinit(self.alloc);
      self.reverse_scratch.deinit(self.alloc);
@@ -483,7 +483,7 @@ index 8504550..67ad45d 100644
      self.row_overhang.deinit(self.alloc);
      self.rendered_rects.deinit(self.alloc);
      self.cell_damage_tracker.deinit();
-@@ -2069,6 +2074,190 @@ fn blitDecoration(
+@@ -2198,6 +2203,190 @@ fn blitDecoration(
      );
  }
  
@@ -674,7 +674,7 @@ index 8504550..67ad45d 100644
  /// Shape cells [start, end) as one HarfBuzz run and blit the glyphs.
  /// The run's face is the one resolved for its first cell.
  fn drawRun(
-@@ -2130,15 +2319,24 @@ fn drawRun(
+@@ -2259,15 +2448,24 @@ fn drawRun(
      if (!non_space) return;
  
      const shaped = try self.text_shaper.shape(face_index, face_style, end - start);
@@ -700,7 +700,7 @@ index 8504550..67ad45d 100644
              pen_x = @as(i64, cluster) * font.cell_width * 64;
          }
          const cluster_x: usize = @intCast(cluster);
-@@ -2166,17 +2364,67 @@ fn drawRun(
+@@ -2295,17 +2493,67 @@ fn drawRun(
              },
              else => |e| return e,
          };
@@ -796,10 +796,10 @@ index 15de98a..df5f562 100644
      defer font.deinit(alloc);
      var renderer: Renderer = try .init(alloc, &font, .{});
 diff --git a/src/pixel_raster.zig b/src/pixel_raster.zig
-index 033722d..0f87c80 100644
+index c271177..3a24237 100644
 --- a/src/pixel_raster.zig
 +++ b/src/pixel_raster.zig
-@@ -325,7 +325,7 @@ const CoverageCache = struct {
+@@ -351,7 +351,7 @@ const CoverageCache = struct {
  };
  threadlocal var coverage_cache: [32]CoverageCache = @splat(.{});
  
@@ -809,10 +809,10 @@ index 033722d..0f87c80 100644
      if (dst.len == 0) return;
      const fg = decodeRgb(color);
 diff --git a/src/vk_parity.zig b/src/vk_parity.zig
-index e323c95..f691eaf 100644
+index 70a1be2..723400e 100644
 --- a/src/vk_parity.zig
 +++ b/src/vk_parity.zig
-@@ -99,7 +99,12 @@ pub fn run(init: std.process.Init) !void {
+@@ -103,7 +103,12 @@ pub fn run(init: std.process.Init) !void {
      var config = Config.load(arena, init.minimal.environ);
      try config.resolveThemes(init.io, arena, init.minimal.environ);
      const font_size_px = Config.fontSizePixels(config.font_size, 120);

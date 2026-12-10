@@ -1,7 +1,7 @@
-From 0d751ad6a0f1432e641fe62bbe9d8c2b1977e91f Mon Sep 17 00:00:00 2001
+From d8fee87b933706161bc328416ab6a77951f4ee5d Mon Sep 17 00:00:00 2001
 From: John Rinehart <johnrichardrinehart@gmail.com>
 Date: Wed, 2 Sep 2026 10:51:23 -0400
-Subject: [PATCH 1/4] font: select medium regular faces
+Subject: [PATCH 1/5] font: select medium regular faces
 
 ---
  dist/monstar.5    | 10 +++++++++
@@ -13,10 +13,10 @@ Subject: [PATCH 1/4] font: select medium regular faces
  6 files changed, 77 insertions(+), 24 deletions(-)
 
 diff --git a/dist/monstar.5 b/dist/monstar.5
-index c6ac862..3f4cead 100644
+index 95e0366..94e5db5 100644
 --- a/dist/monstar.5
 +++ b/dist/monstar.5
-@@ -257,6 +257,16 @@ Define a virtual family in the user's Fontconfig configuration to provide
+@@ -262,6 +262,16 @@ Define a virtual family in the user's Fontconfig configuration to provide
  ordered primary, styled, and fallback fonts specific to Monstar, then select it
  with this setting.
  .TP
@@ -34,10 +34,10 @@ index c6ac862..3f4cead 100644
  Set the font size.
  Bare values and
 diff --git a/src/App.zig b/src/App.zig
-index 41d2fcc..859071e 100644
+index ea4117a..d50f3ea 100644
 --- a/src/App.zig
 +++ b/src/App.zig
-@@ -526,6 +526,10 @@ fn tmpDirPath(environ: std.process.Environ) []const u8 {
+@@ -604,6 +604,10 @@ fn tmpDirPath(environ: std.process.Environ) []const u8 {
  /// `argv`/`envp` must stay valid for the lifetime of the call (the child
  /// copies them via execve). `config` strings must remain valid until the
  /// first successful reload or App teardown.
@@ -48,7 +48,7 @@ index 41d2fcc..859071e 100644
  pub fn init(
      io: std.Io,
      alloc: std.mem.Allocator,
-@@ -537,12 +541,12 @@ pub fn init(
+@@ -615,12 +619,12 @@ pub fn init(
      options: InitOptions,
  ) !*App {
      const font_size_px = Config.fontSizePixels(config.font_size, 120);
@@ -63,7 +63,7 @@ index 41d2fcc..859071e 100644
      );
      errdefer font.deinit(alloc);
  
-@@ -907,12 +911,12 @@ fn scaleChanged(ctx: *anyopaque, scale120: u32) anyerror!void {
+@@ -1017,12 +1021,12 @@ fn scaleChanged(ctx: *anyopaque, scale120: u32) anyerror!void {
      const size_px = Config.fontSizePixels(self.effectiveFontSize(), scale120);
      if (size_px == 0 or size_px == self.font_size_px) return;
  
@@ -78,7 +78,7 @@ index 41d2fcc..859071e 100644
      );
      self.font.deinit(self.alloc);
      self.font = new_font;
-@@ -2699,12 +2703,12 @@ fn spawnEnvp(
+@@ -2842,12 +2846,12 @@ fn spawnEnvp(
  
  fn applyConfig(self: *App, new_config: Config) !void {
      const desired_font_size = Config.fontSizePixels(self.runtime_font_size orelse new_config.font_size, self.window.scale120);
@@ -93,7 +93,7 @@ index 41d2fcc..859071e 100644
      );
  
      self.applyColorDefaultsForConfig(new_config);
-@@ -2799,12 +2803,12 @@ fn effectiveFontSize(self: *const App) Config.FontSize {
+@@ -2989,12 +2993,12 @@ fn effectiveFontSize(self: *const App) Config.FontSize {
  fn setRuntimeFontSize(self: *App, configured_size: ?Config.FontSize) void {
      const next_size = configured_size orelse self.config.font_size;
      const size_px = Config.fontSizePixels(next_size, self.window.scale120);
@@ -109,7 +109,7 @@ index 41d2fcc..859071e 100644
          log.warn("font size change failed: {}", .{err});
          return;
 diff --git a/src/Config.zig b/src/Config.zig
-index 0d9a210..e29eb61 100644
+index 3c2e0b8..dad2634 100644
 --- a/src/Config.zig
 +++ b/src/Config.zig
 @@ -104,9 +104,14 @@ pub const MetricAdjustments = struct {
@@ -127,7 +127,7 @@ index 0d9a210..e29eb61 100644
  /// Bare and `pt` values are typographic points; `px` values are logical
  /// pixels. Both apply the output's fractional scale during rasterization.
  font_size: FontSize = .{ .points = 12 },
-@@ -405,6 +410,8 @@ pub fn set(self: *Config, arena: std.mem.Allocator, key: []const u8, value: []co
+@@ -411,6 +416,8 @@ pub fn set(self: *Config, arena: std.mem.Allocator, key: []const u8, value: []co
          self.app_id = try arena.dupeSentinel(u8, value, 0);
      } else if (std.mem.eql(u8, key, "font-family")) {
          self.font_family = try arena.dupeSentinel(u8, value, 0);
@@ -136,7 +136,7 @@ index 0d9a210..e29eb61 100644
      } else if (std.mem.eql(u8, key, "font-size")) {
          self.font_size = try parseFontSize(value);
      } else if (std.mem.eql(u8, key, "font-thicken")) {
-@@ -840,6 +847,7 @@ test "defaults" {
+@@ -848,6 +855,7 @@ test "defaults" {
      const config: Config = .{};
      try std.testing.expectEqualStrings(default_app_id, config.app_id);
      try std.testing.expectEqualStrings("monospace", config.font_family);
@@ -144,7 +144,7 @@ index 0d9a210..e29eb61 100644
      try std.testing.expectEqual(FontSize{ .points = 12 }, config.font_size);
      try std.testing.expectEqual(WindowPadding{}, config.window_padding_x);
      try std.testing.expectEqual(WindowPadding{}, config.window_padding_y);
-@@ -898,6 +906,7 @@ test "parse config" {
+@@ -907,6 +915,7 @@ test "parse config" {
          \\# a comment
          \\app-id = com.example.scratchpad
          \\font-family = Fira Code
@@ -152,7 +152,7 @@ index 0d9a210..e29eb61 100644
          \\font-size = 14.5
          \\window-padding-x = 4
          \\window-padding-y = 6, 10
-@@ -937,6 +946,7 @@ test "parse config" {
+@@ -949,6 +958,7 @@ test "parse config" {
  
      try std.testing.expectEqualStrings("com.example.scratchpad", config.app_id);
      try std.testing.expectEqualStrings("Fira Code", config.font_family);
@@ -327,10 +327,10 @@ index d38566d..15de98a 100644
      defer font.deinit(alloc);
      var renderer: Renderer = try .init(alloc, &font, .{});
 diff --git a/src/vk_parity.zig b/src/vk_parity.zig
-index 7467253..e323c95 100644
+index 327e62d..70a1be2 100644
 --- a/src/vk_parity.zig
 +++ b/src/vk_parity.zig
-@@ -99,7 +99,7 @@ pub fn run(init: std.process.Init) !void {
+@@ -103,7 +103,7 @@ pub fn run(init: std.process.Init) !void {
      var config = Config.load(arena, init.minimal.environ);
      try config.resolveThemes(init.io, arena, init.minimal.environ);
      const font_size_px = Config.fontSizePixels(config.font_size, 120);

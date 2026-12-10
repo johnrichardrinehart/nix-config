@@ -1,8 +1,25 @@
+From 370673d736cada7d9ead5df538ffa068d083fcec Mon Sep 17 00:00:00 2001
+From: John Rinehart <johnrichardrinehart@gmail.com>
+Date: Thu, 10 Dec 2026 11:07:35 -0500
+Subject: [PATCH 5/5] osc66: add Kitty text sizing protocol support
+
+Add Kitty OSC 66 text sizing protocol support including scaled glyph rendering, multi-row block tracking, and overwrite rule 4 for lower rows.
+---
+ src/App.zig              |   54 +-
+ src/AsyncJobSnapshot.zig |   12 +
+ src/AsyncRaster.zig      |    6 +-
+ src/Font.zig             |   55 +-
+ src/Renderer.zig         |  367 +++++++++++++
+ src/TextSizing.zig       | 1056 ++++++++++++++++++++++++++++++++++++++
+ src/main.zig             |    1 +
+ 7 files changed, 1543 insertions(+), 8 deletions(-)
+ create mode 100644 src/TextSizing.zig
+
 diff --git a/src/App.zig b/src/App.zig
-index 83d314c..1b564e8 100644
+index 7d305bf..a1062e4 100644
 --- a/src/App.zig
 +++ b/src/App.zig
-@@ -38,6 +38,7 @@ const FrameDamageTracker = @import("FrameDamageTracker.zig");
+@@ -40,6 +40,7 @@ const FrameDamageTracker = @import("FrameDamageTracker.zig");
  const VulkanPresenter = @import("VulkanPresenter.zig");
  const VulkanRenderer = @import("VulkanRenderer.zig");
  const KittyImageCache = @import("KittyImageCache.zig");
@@ -10,7 +27,7 @@ index 83d314c..1b564e8 100644
  const ScrollbackSearch = @import("ScrollbackSearch.zig");
  const ScrollDetector = @import("ScrollDetector.zig");
  const TerminalLayout = @import("TerminalLayout.zig");
-@@ -139,6 +140,10 @@ async_job: AsyncJobSnapshot,
+@@ -178,6 +179,10 @@ async_job: AsyncJobSnapshot,
  kitty_cache: KittyImageCache,
  /// The kitty storage change counter at the last submitted frame.
  kitty_dirty_seen: u64,
@@ -21,7 +38,7 @@ index 83d314c..1b564e8 100644
  /// The window geometry changed, so a repaint at the new size must
  /// happen even while synchronized output has content frames frozen.
  geometry_redraw: bool,
-@@ -451,16 +456,32 @@ const AppStreamHandler = struct {
+@@ -513,17 +518,33 @@ const AppStreamHandler = struct {
          comptime action: AppStream.Action.Tag,
          value: AppStream.Action.Value(action),
      ) void {
@@ -46,6 +63,7 @@ index 83d314c..1b564e8 100644
 +            .clipboard_contents, .kitty_clipboard, .kitty_text_sizing => {},
              // libghostty implements only drops and refuses drag-out.
              .kitty_dnd => if (!self.app.handleKittyDrag(value)) self.terminal_handler.vt(action, value),
+             .report_pwd => self.reportPwd(value.url),
              else => self.terminal_handler.vt(action, value),
          }
          switch (action) {
@@ -55,7 +73,7 @@ index 83d314c..1b564e8 100644
              .color_operation => self.app.handleOscColorOperation(&value.requests, value.terminator),
              .kitty_color_report => self.app.answerKittySelectionColorQueries(value),
              .clipboard_contents => self.app.setOsc52Clipboard(value.kind, value.data),
-@@ -1887,6 +1908,7 @@ pub fn deinit(self: *App) void {
+@@ -2002,6 +2023,7 @@ pub fn deinit(self: *App) void {
      self.scroll_detector.deinit(self.alloc);
      self.render_state.deinit(self.alloc);
      self.stream.deinit();
@@ -63,7 +81,7 @@ index 83d314c..1b564e8 100644
      self.term.deinit(self.alloc);
      self.font.deinit(self.alloc);
      self.config_arena.deinit();
-@@ -3429,6 +3451,7 @@ test "mode 2031 reports only on query, not when enabled or restored" {
+@@ -3762,6 +3784,7 @@ test "mode 2031 reports only on query, not when enabled or restored" {
      app.alloc = alloc;
      app.term = try .init(std.testing.io, alloc, .{ .cols = 10, .rows = 3 });
      defer app.term.deinit(alloc);
@@ -71,7 +89,7 @@ index 83d314c..1b564e8 100644
      app.stream = .init(.{
          .allocator = alloc,
          .handler = .{ .app = app, .terminal_handler = .init(&app.term) },
-@@ -4798,6 +4821,7 @@ test "ordinary STRING pastes and text drops decode Latin-1" {
+@@ -3804,6 +3827,7 @@ test "pwd reports keep the last local file URL as a decoded path" {
      app.alloc = alloc;
      app.term = try .init(std.testing.io, alloc, .{ .cols = 10, .rows = 3 });
      defer app.term.deinit(alloc);
@@ -79,7 +97,7 @@ index 83d314c..1b564e8 100644
      app.stream = .init(.{
          .allocator = alloc,
          .handler = .{ .app = app, .terminal_handler = .init(&app.term) },
-@@ -4842,6 +4866,7 @@ test "terminal paste is atomic at the PTY backlog limit" {
+@@ -5263,6 +5287,7 @@ test "ordinary STRING pastes and text drops decode Latin-1" {
      app.alloc = alloc;
      app.term = try .init(std.testing.io, alloc, .{ .cols = 10, .rows = 3 });
      defer app.term.deinit(alloc);
@@ -87,7 +105,15 @@ index 83d314c..1b564e8 100644
      app.stream = .init(.{
          .allocator = alloc,
          .handler = .{ .app = app, .terminal_handler = .init(&app.term) },
-@@ -7385,13 +7410,26 @@ fn startAsyncRender(self: *App) !AsyncRenderStart {
+@@ -5308,6 +5333,7 @@ test "terminal paste is atomic at the PTY backlog limit" {
+     app.alloc = alloc;
+     app.term = try .init(std.testing.io, alloc, .{ .cols = 10, .rows = 3 });
+     defer app.term.deinit(alloc);
++    app.text_sizing = .empty;
+     app.stream = .init(.{
+         .allocator = alloc,
+         .handler = .{ .app = app, .terminal_handler = .init(&app.term) },
+@@ -8204,13 +8230,26 @@ fn startAsyncRender(self: *App) !AsyncRenderStart {
              self.async_job.releaseKitty(self.alloc, &self.kitty_cache);
          }
          self.kitty_cache.sweep(self.alloc);
@@ -119,15 +145,15 @@ index 83d314c..1b564e8 100644
          if (overlay_dirty or (self.render_state.dirty != .full and !all_rows_dirty)) scroll = null;
          // Nothing to draw: content is clean and every overlay input
          // matches the previous job. Parse batches that only stream
-@@ -7467,6 +7505,7 @@ fn startAsyncRender(self: *App) !AsyncRenderStart {
-         .scrollbar = if (frozen) null else self.async_job.scrollbar,
+@@ -8287,6 +8326,7 @@ fn startAsyncRender(self: *App) !AsyncRenderStart {
          .copy_brackets = if (frozen) null else self.async_job.copy_brackets,
+         .modal = if (self.async_job.modal) |*modal| modal else null,
          .kitty_items = self.async_job.kitty,
 +        .text_sizing_items = self.async_job.text_sizing.items,
          .overlay_dirty = overlay_dirty,
          .scroll_shift = if (scroll) |value| value.shift else null,
          .scroll_offset = @min(self.render_scroll_offset, self.font.cell_height - 1),
-@@ -7479,6 +7518,7 @@ fn startAsyncRender(self: *App) !AsyncRenderStart {
+@@ -8299,6 +8339,7 @@ fn startAsyncRender(self: *App) !AsyncRenderStart {
          return .deferred;
      };
      if (!frozen) self.kitty_dirty_seen = self.term.screens.active.kitty_images.dirty;
@@ -135,43 +161,43 @@ index 83d314c..1b564e8 100644
      if (!frozen) self.async_force_full = false;
      if (self.window.telemetry) |telemetry| telemetry.renderSubmitted(telemetry_start);
      return .submitted;
-@@ -8107,6 +8147,7 @@ fn applyTerminalSize(self: *App) !void {
+@@ -8931,6 +8972,7 @@ fn applyTerminalSize(self: *App) !void {
              },
          });
          if (cells_changed) self.refreshSearch();
 +        if (cells_changed) self.text_sizing.onResize(self.alloc, &self.term);
      }
-     try self.pty.setWinsize(.{
-         .row = rows,
+     if (self.rex_client) |client| client.resize(.{
+         .columns = cols,
 diff --git a/src/AsyncJobSnapshot.zig b/src/AsyncJobSnapshot.zig
-index 53e6c2e..f084c35 100644
+index 76ed8da..36a4791 100644
 --- a/src/AsyncJobSnapshot.zig
 +++ b/src/AsyncJobSnapshot.zig
-@@ -5,6 +5,7 @@ const AsyncJobSnapshot = @This();
- const std = @import("std");
+@@ -6,6 +6,7 @@ const std = @import("std");
  const Renderer = @import("Renderer.zig");
  const KittyImageCache = @import("KittyImageCache.zig");
+ const Modal = @import("Modal.zig");
 +const TextSizing = @import("TextSizing.zig");
  
  preedit: ?[]u8 = null,
  link_hint: ?[]u8 = null,
-@@ -17,6 +18,7 @@ scrollbar: ?Renderer.ScrollbarThumb = null,
- copy_brackets: ?Renderer.CopyBrackets = null,
+@@ -19,6 +20,7 @@ copy_brackets: ?Renderer.CopyBrackets = null,
  hyperlink_hints: bool = false,
+ modal: ?Modal = null,
  kitty: []Renderer.KittyRenderItem = &.{},
 +text_sizing: TextSizing.Snapshot = .{},
  
  pub fn deinit(self: *AsyncJobSnapshot, alloc: std.mem.Allocator, cache: *KittyImageCache) void {
      if (self.preedit) |value| alloc.free(value);
-@@ -24,6 +26,7 @@ pub fn deinit(self: *AsyncJobSnapshot, alloc: std.mem.Allocator, cache: *KittyIm
-     if (self.search) |value| alloc.free(value);
+@@ -27,6 +29,7 @@ pub fn deinit(self: *AsyncJobSnapshot, alloc: std.mem.Allocator, cache: *KittyIm
      self.search_matches.deinit(alloc);
+     if (self.modal) |*modal| modal.deinit();
      self.releaseKitty(alloc, cache);
 +    self.releaseTextSizing(alloc);
  }
  
  pub fn replaceOverlays(
-@@ -82,3 +85,12 @@ pub fn replaceKitty(self: *AsyncJobSnapshot, alloc: std.mem.Allocator, cache: *K
+@@ -90,3 +93,12 @@ pub fn replaceKitty(self: *AsyncJobSnapshot, alloc: std.mem.Allocator, cache: *K
      self.releaseKitty(alloc, cache);
      self.kitty = items;
  }
@@ -185,10 +211,10 @@ index 53e6c2e..f084c35 100644
 +    self.text_sizing = snapshot;
 +}
 diff --git a/src/AsyncRaster.zig b/src/AsyncRaster.zig
-index 0691ccc..4b5aa85 100644
+index 1f2093a..93aecb9 100644
 --- a/src/AsyncRaster.zig
 +++ b/src/AsyncRaster.zig
-@@ -75,6 +75,8 @@ pub const Job = struct {
+@@ -78,6 +78,8 @@ pub const Job = struct {
      /// data repointed at cache-pinned copies; empty when no graphics are
      /// visible.
      kitty_items: []const Renderer.KittyRenderItem,
@@ -197,16 +223,17 @@ index 0691ccc..4b5aa85 100644
      /// Any overlay input (kitty snapshot, preedit, link hint, hint
      /// flag) differs from the previously submitted job. Unchanged
      /// overlays over clean content need no repaint.
-@@ -96,7 +98,7 @@ pub const Job = struct {
+@@ -99,7 +101,8 @@ pub const Job = struct {
          return self.preedit != null or self.link_hint != null or
              self.search != null or self.search_matches.len > 0 or
              self.scrollbar != null or self.copy_brackets != null or
--            self.kitty_items.len > 0;
-+            self.kitty_items.len > 0 or self.text_sizing_items.len > 0;
+-            self.modal != null or self.kitty_items.len > 0;
++            self.modal != null or self.kitty_items.len > 0 or
++            self.text_sizing_items.len > 0;
      }
  };
  
-@@ -497,6 +499,7 @@ fn workerMain(self: *AsyncRaster) void {
+@@ -500,6 +503,7 @@ fn workerMain(self: *AsyncRaster) void {
          self.renderer.search_matches = job.search_matches;
          self.renderer.search_bg = job.search_background;
          self.renderer.search_fg = job.search_foreground;
@@ -312,18 +339,18 @@ index 526ffda..8240556 100644
      for (0x20..0x7f) |cp| {
          if (!candidate.hasCodepoint(@intCast(cp))) return false;
 diff --git a/src/Renderer.zig b/src/Renderer.zig
-index 67ad45d..f61b3e1 100644
+index 63f755e..f16437a 100644
 --- a/src/Renderer.zig
 +++ b/src/Renderer.zig
-@@ -17,6 +17,7 @@ const Config = @import("Config.zig");
- const Font = @import("Font.zig");
+@@ -18,6 +18,7 @@ const Font = @import("Font.zig");
  const GpuDrawList = @import("GpuDrawList.zig");
+ const Modal = @import("Modal.zig");
  const TextShaper = @import("TextShaper.zig");
 +const TextSizing = @import("TextSizing.zig");
  const glyph_constraints = @import("glyph_constraints.zig");
  const kitty_graphics = @import("kitty_graphics.zig");
  const pixel_copy = @import("pixel_copy.zig");
-@@ -47,6 +48,8 @@ pub const CopyBrackets = struct {
+@@ -48,6 +49,8 @@ pub const CopyBrackets = struct {
  pub const KittyRenderItem = kitty_graphics.KittyRenderItem;
  pub const collectKittyPlacements = kitty_graphics.collectKittyPlacements;
  pub const kittyItemsEqual = kitty_graphics.kittyItemsEqual;
@@ -332,7 +359,7 @@ index 67ad45d..f61b3e1 100644
  
  const PixelRange = pixel_raster.PixelRange;
  const argb = pixel_raster.argb;
-@@ -89,6 +92,8 @@ search_range: ?LinkRange = null,
+@@ -90,6 +93,8 @@ search_range: ?LinkRange = null,
  /// Every visible scrollback-search match as a row-major cell mask. The
  /// selected match takes precedence over this dimmed highlight.
  search_matches: []const bool = &.{},
@@ -341,7 +368,7 @@ index 67ad45d..f61b3e1 100644
  /// Per-cell resolved foreground colors for the row being rendered.
  fg_scratch: std.ArrayList(vt.color.RGB),
  /// Per-cell font face indices for the row being rendered.
-@@ -325,6 +330,9 @@ pub fn draw(
+@@ -326,6 +331,9 @@ pub fn draw(
              self.backgroundPixel(state.colors.background),
          );
      }
@@ -351,7 +378,7 @@ index 67ad45d..f61b3e1 100644
      if (self.track_cell_damage) try self.snapshotCellFingerprints(state);
  }
  
-@@ -459,6 +467,9 @@ pub fn drawWithKittyItems(
+@@ -460,6 +468,9 @@ pub fn drawWithKittyItems(
          );
      }
  
@@ -361,7 +388,7 @@ index 67ad45d..f61b3e1 100644
      try self.renderKittyItems(items, canvas, .above_text);
      if (self.track_cell_damage) try self.snapshotCellFingerprints(state);
  }
-@@ -2434,6 +2445,297 @@ fn overlayCodepoints(self: *Renderer, text: []const u8) ![]const u21 {
+@@ -2563,6 +2574,297 @@ fn overlayCodepoints(self: *Renderer, text: []const u8) ![]const u21 {
      return self.codepoint_scratch.items;
  }
  
@@ -659,7 +686,7 @@ index 67ad45d..f61b3e1 100644
  /// Copy pixels into a buffer the CPU will not read back (a wl_shm
  /// buffer). Large copies use non-temporal stores on x86_64: they skip
  /// the read-for-ownership of every destination cache line (about a
-@@ -4252,3 +4554,68 @@ test "fractional pen accumulates within clusters and reanchors at grid cells" {
+@@ -4381,3 +4683,68 @@ test "fractional pen accumulates within clusters and reanchors at grid cells" {
      try renderer.render(&state, actual, width, height);
      try std.testing.expectEqualSlices(u32, expected, actual);
  }
@@ -1791,10 +1818,10 @@ index 0000000..3815f07
 +    try testing.expectEqual(@as(u4, 4), stream.handler.storage.primary.items[2].denominator);
 +}
 diff --git a/src/main.zig b/src/main.zig
-index 4b5040b..f11e847 100644
+index 303b166..efbe7fe 100644
 --- a/src/main.zig
 +++ b/src/main.zig
-@@ -613,6 +613,7 @@ test {
+@@ -645,6 +645,7 @@ test {
      _ = @import("sprite/draw/symbols_for_legacy_computing_supplement.zig");
      _ = @import("sprite/draw/special.zig");
      _ = @import("TextShaper.zig");
@@ -1802,3 +1829,6 @@ index 4b5040b..f11e847 100644
      _ = Window;
  }
  
+-- 
+2.56.1
+
