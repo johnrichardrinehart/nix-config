@@ -1,0 +1,117 @@
+From 4050a1a65a24a0c4ce5fb714ecfef857d2d69daa Mon Sep 17 00:00:00 2001
+From: John Rinehart <johnrichardrinehart@gmail.com>
+Date: Thu, 10 Dec 2026 12:27:43 -0500
+Subject: [PATCH 6/7] drm/amd/display: hold base IRQ reference for DMUB outbox
+ interrupt
+
+[Why]
+amdgpu_dm_register_outbox_irq_handlers() registers &adev->dmub_outbox_irq
+with amdgpu_irq_add_id() (whose .set callback is
+amdgpu_dm_set_dmub_outbox_irq_state()), but unlike adev->hpd_irq nothing
+ever calls amdgpu_irq_get() on it. amdgpu_dm_outbox_init() enables
+DC_IRQ_SOURCE_DMCUB_OUTBOX directly via amdgpu_dm_irq_set(), leaving
+adev->dmub_outbox_irq.enabled_types[0] at 0.
+
+During GPU reset recovery, dm_resume() re-enables the outbox interrupt
+via amdgpu_dm_outbox_init() and dc_enable_dmub_outbox(), and then
+amdgpu_device_reinit_after_reset() calls
+amdgpu_irq_gpu_reset_resume_helper(). Because amdgpu_irq_enabled() sees
+a zero refcount on dmub_outbox_irq, it calls
+amdgpu_dm_set_dmub_outbox_irq_state(..., AMDGPU_IRQ_STATE_DISABLE),
+immediately masking DMCUB_OUTBOX1_READY_INT_EN in hardware.
+
+Once masked, no DMUB outbox notifications (DPIA AUX replies, HPD/HPD_RX,
+fused IO) are delivered until S3/S4 resume or reboot. Every synchronous
+DPIA AUX transfer hits the 10 s wait_for_completion_timeout() in
+amdgpu_dm_process_dmub_aux_transfer_sync(), and HPD link detection holds
+dc_lock across 32x DPCD retry loops, freezing atomic commits.
+
+[How]
+Have amdgpu_dm_outbox_init() acquire a base-driver IRQ reference via
+amdgpu_irq_get() once dmub_outbox_irq is registered (falling back to
+amdgpu_dm_irq_set() on subsequent resumes when the reference is already
+held, or before amdgpu_irq_add_id() has run), call amdgpu_dm_outbox_init()
+after amdgpu_dm_register_outbox_irq_handlers() when outbox is supported,
+and release the reference via amdgpu_dm_outbox_fini() during
+amdgpu_dm_fini().
+
+Fixes: 81927e2808be ("drm/amd/display: Support for DMUB AUX")
+Fixes: 6eff272dbee7 ("drm/amd/display: Fix DPIA outbox timeout after GPU reset")
+Cc: stable@vger.kernel.org
+Signed-off-by: John Rinehart <johnrichardrinehart@gmail.com>
+---
+ .../gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c  |  4 ++++
+ .../drm/amd/display/amdgpu_dm/amdgpu_dm_irq.c  | 18 ++++++++++++++++++
+ .../drm/amd/display/amdgpu_dm/amdgpu_dm_irq.h  |  1 +
+ 3 files changed, 23 insertions(+)
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+index f3551bd0b0a4..ec503a03fb4f 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+@@ -897,6 +897,8 @@ static void amdgpu_dm_fini(struct amdgpu_device *adev)
+ 		adev->dm.hdcp_workqueue = NULL;
+ 	}
+ 
++	amdgpu_dm_outbox_fini(adev);
++
+ 	if (adev->dm.dc) {
+ 		dc_deinit_callbacks(adev->dm.dc);
+ 		dc_dmub_srv_destroy(&adev->dm.dc->ctx->dmub_srv);
+@@ -2434,6 +2436,8 @@ static int amdgpu_dm_initialize_drm_device(struct amdgpu_device *adev)
+ 			drm_err(adev_to_drm(adev), "DM: Failed to initialize IRQ\n");
+ 			goto fail;
+ 		}
++		if (dc_is_dmub_outbox_supported(adev->dm.dc))
++			amdgpu_dm_outbox_init(adev);
+ 		break;
+ 	default:
+ 		drm_dbg_kms(adev_to_drm(adev), "Unsupported DCN IP version for outbox: 0x%X\n",
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_irq.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_irq.c
+index 74a8735168aa..8e320b0f4adf 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_irq.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_irq.c
+@@ -955,10 +955,28 @@ EXPORT_IF_KUNIT(amdgpu_dm_set_irq_funcs);
+ 
+ void amdgpu_dm_outbox_init(struct amdgpu_device *adev)
+ {
++	/*
++	 * Take a base-driver IRQ reference so amdgpu_irq_gpu_reset_resume_helper()
++	 * keeps the DMUB outbox interrupt enabled after GPU reset instead of
++	 * disabling it for having a zero refcount. On subsequent resume calls
++	 * (S3/S4 or GPU reset), the refcount is already non-zero, so reprogram
++	 * the hardware register directly without incrementing it again.
++	 */
++	if (!amdgpu_irq_enabled(adev, &adev->dmub_outbox_irq, 0) &&
++	    !amdgpu_irq_get(adev, &adev->dmub_outbox_irq, 0))
++		return;
++
+ 	amdgpu_dm_irq_set(adev, DC_IRQ_SOURCE_DMCUB_OUTBOX, true);
+ }
+ EXPORT_IF_KUNIT(amdgpu_dm_outbox_init);
+ 
++void amdgpu_dm_outbox_fini(struct amdgpu_device *adev)
++{
++	if (amdgpu_irq_enabled(adev, &adev->dmub_outbox_irq, 0))
++		amdgpu_irq_put(adev, &adev->dmub_outbox_irq, 0);
++}
++EXPORT_IF_KUNIT(amdgpu_dm_outbox_fini);
++
+ /**
+  * amdgpu_dm_hpd_init - hpd setup callback.
+  *
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_irq.h b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_irq.h
+index bc16ecc67329..5a1f5585d97b 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_irq.h
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_irq.h
+@@ -120,6 +120,7 @@ void amdgpu_dm_irq_ack(struct amdgpu_device *adev, enum dc_irq_source src);
+ void amdgpu_dm_set_irq_funcs(struct amdgpu_device *adev);
+ 
+ void amdgpu_dm_outbox_init(struct amdgpu_device *adev);
++void amdgpu_dm_outbox_fini(struct amdgpu_device *adev);
+ void amdgpu_dm_hpd_init(struct amdgpu_device *adev);
+ void amdgpu_dm_hpd_fini(struct amdgpu_device *adev);
+ 
+-- 
+2.56.1
+

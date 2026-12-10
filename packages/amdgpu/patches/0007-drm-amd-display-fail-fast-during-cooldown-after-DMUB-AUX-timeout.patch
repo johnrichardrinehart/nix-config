@@ -1,0 +1,152 @@
+From 43185db3ce2b8a4c598d12acf50bfd8f2598e03e Mon Sep 17 00:00:00 2001
+From: John Rinehart <johnrichardrinehart@gmail.com>
+Date: Thu, 10 Dec 2026 13:02:06 -0500
+Subject: [PATCH 7/7] drm/amd/display: fail fast during cooldown after DMUB AUX
+ timeout
+
+[Why]
+amdgpu_dm_process_dmub_aux_transfer_sync() waits up to 10 seconds in
+wait_for_completion_timeout() for DMUB firmware to reply over outbox1.
+When that completion times out (e.g. a wedged USB4/DPIA tunnel, DMCUB
+fault, or lost outbox interrupt), it returns -1 with
+AUX_RET_ERROR_TIMEOUT, which dm_dp_aux_transfer() maps to -ETIMEDOUT.
+
+drm_dp_dpcd_access() unconditionally retries any negative error 32 times
+because native DP hardware AUX timeouts take ~1 ms, turning a single
+10 s DMUB completion timeout into a 320 s stall per DPCD transaction.
+Because handle_hpd_irq_helper() holds adev->dm.dc_lock across
+dc_link_detect() (which performs multiple DPCD reads/writes inside
+retrieve_link_cap() and wake_up_aux_channel()) and drm_dp_dpcd_access()
+holds aux->hw_mutex, an unresponsive DMUB AUX channel starves compositor
+atomic commits (even on unrelated connectors like eDP-1) and MST/AUX
+consumers for tens of minutes.
+
+[How]
+Record a per-link monotonic cooldown deadline (5 seconds) on a DMUB
+completion timeout in amdgpu_dm_process_dmub_aux_transfer_sync().
+Subsequent attempts on that link during the cooldown fail fast with
+AUX_RET_ERROR_TIMEOUT without waiting another 10 seconds, allowing the
+32-retry drm_dp_dpcd_access() loop and retrieve_link_cap() to unwind
+within ~10 s total and release dc_lock and aux->hw_mutex. Clear the
+cooldown once it expires, on a successful reply, or on DMUB
+re-initialization in dm_resume().
+
+Signed-off-by: John Rinehart <johnrichardrinehart@gmail.com>
+---
+ .../gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c |  6 +++++
+ .../gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h |  5 ++++
+ .../amd/display/amdgpu_dm/amdgpu_dm_dmub.c    | 25 ++++++++++++++++++-
+ 3 files changed, 35 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+index ec503a03fb4f..6cdd72fd184f 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+@@ -1918,6 +1918,9 @@ static int dm_resume(struct amdgpu_ip_block *ip_block)
+ 		}
+ 
+ 		if (dc_is_dmub_outbox_supported(adev->dm.dc)) {
++			scoped_guard(mutex, &dm->dpia_aux_lock)
++				memset(dm->dmub_aux_timeout_until, 0,
++				       sizeof(dm->dmub_aux_timeout_until));
+ 			amdgpu_dm_outbox_init(adev);
+ 			dc_enable_dmub_outbox(adev->dm.dc);
+ 		}
+@@ -1956,6 +1959,9 @@ static int dm_resume(struct amdgpu_ip_block *ip_block)
+ 
+ 	/* Re-enable outbox interrupts for DPIA. */
+ 	if (dc_is_dmub_outbox_supported(adev->dm.dc)) {
++		scoped_guard(mutex, &dm->dpia_aux_lock)
++			memset(dm->dmub_aux_timeout_until, 0,
++			       sizeof(dm->dmub_aux_timeout_until));
+ 		amdgpu_dm_outbox_init(adev);
+ 		dc_enable_dmub_outbox(adev->dm.dc);
+ 	}
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
+index 881c8d1c3cc0..e1861a1af47c 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
+@@ -51,6 +51,8 @@
+ 
+ #define AMDGPU_DMUB_NOTIFICATION_MAX 8
+ 
++#define AMDGPU_DM_MAX_LINKS 16
++
+ enum amd_vsdb_panel_type {
+ 	AMD_VSDB_PANEL_TYPE_DEFAULT = 0,
+ 	AMD_VSDB_PANEL_TYPE_MINILED,
+@@ -346,6 +348,8 @@ struct hpd_rx_irq_offload_work {
+  *		     driver when true
+  * @dmub_aux_transfer_done: struct completion used to indicate when DMUB
+  * 			    transfers are done
++ * @dmub_aux_timeout_until: per-link cooldown deadlines after a DMUB AUX
++ *			    completion timeout
+  * @delayed_hpd_wq: work queue used to delay DMUB HPD work
+  */
+ struct amdgpu_display_manager {
+@@ -659,6 +663,7 @@ struct amdgpu_display_manager {
+ 	 */
+ 	struct list_head da_list;
+ 	struct completion dmub_aux_transfer_done;
++	ktime_t dmub_aux_timeout_until[AMDGPU_DM_MAX_LINKS];
+ 	struct workqueue_struct *delayed_hpd_wq;
+ 
+ 	/**
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dmub.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dmub.c
+index 9ff25bc8ee5a..5df045abfdf8 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dmub.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dmub.c
+@@ -41,8 +41,12 @@
+ #include "dm_helpers.h"
+ #include <linux/component.h>
+ #include <linux/firmware.h>
++#include <linux/ktime.h>
+ 
+ static_assert(AMDGPU_DMUB_NOTIFICATION_MAX == DMUB_NOTIFICATION_MAX, "AMDGPU_DMUB_NOTIFICATION_MAX mismatch");
++static_assert(AMDGPU_DM_MAX_LINKS == MAX_LINKS, "AMDGPU_DM_MAX_LINKS mismatch");
++
++#define DMUB_AUX_TIMEOUT_COOLDOWN_MS 5000
+ 
+ MODULE_FIRMWARE(FIRMWARE_RENOIR_DMUB);
+ MODULE_FIRMWARE(FIRMWARE_SIENNA_CICHLID_DMUB);
+@@ -783,17 +787,36 @@ int amdgpu_dm_process_dmub_aux_transfer_sync(
+ 	int ret = -1;
+ 
+ 	mutex_lock(&adev->dm.dpia_aux_lock);
++	if (link_index < ARRAY_SIZE(adev->dm.dmub_aux_timeout_until) &&
++	    adev->dm.dmub_aux_timeout_until[link_index]) {
++		if (ktime_before(ktime_get(),
++				 adev->dm.dmub_aux_timeout_until[link_index])) {
++			*operation_result = AUX_RET_ERROR_TIMEOUT;
++			mutex_unlock(&adev->dm.dpia_aux_lock);
++			return -1;
++		}
++		adev->dm.dmub_aux_timeout_until[link_index] = 0;
++	}
++
+ 	if (!dc_process_dmub_aux_transfer_async(ctx->dc, link_index, payload)) {
+ 		*operation_result = AUX_RET_ERROR_ENGINE_ACQUIRE;
+ 		goto out;
+ 	}
+ 
+ 	if (!wait_for_completion_timeout(&adev->dm.dmub_aux_transfer_done, 10 * HZ)) {
+-		drm_err(adev_to_drm(adev), "wait_for_completion_timeout timeout!");
++		drm_err(adev_to_drm(adev),
++			"wait_for_completion_timeout timeout! (link_index=%u)\n",
++			link_index);
++		if (link_index < ARRAY_SIZE(adev->dm.dmub_aux_timeout_until))
++			adev->dm.dmub_aux_timeout_until[link_index] =
++				ktime_add_ms(ktime_get(), DMUB_AUX_TIMEOUT_COOLDOWN_MS);
+ 		*operation_result = AUX_RET_ERROR_TIMEOUT;
+ 		goto out;
+ 	}
+ 
++	if (link_index < ARRAY_SIZE(adev->dm.dmub_aux_timeout_until))
++		adev->dm.dmub_aux_timeout_until[link_index] = 0;
++
+ 	if (p_notify->result != AUX_RET_SUCCESS) {
+ 		/*
+ 		 * Transient states before tunneling is enabled could
+-- 
+2.56.1
+
