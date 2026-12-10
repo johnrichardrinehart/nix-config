@@ -11,11 +11,11 @@
 # The npm package bundles all of its dependencies, so it needs no npm install.
 stdenvNoCC.mkDerivation (finalAttrs: {
   pname = "context-mode";
-  version = "2.2.1";
+  version = "2.2.12";
 
   src = fetchurl {
     url = "https://registry.npmjs.org/context-mode/-/context-mode-${finalAttrs.version}.tgz";
-    hash = "sha256-LoIwmnZFupDyv6R+l4XkwK5g/kfuKhydG/bm9dmGtI4=";
+    hash = "sha256-O8gOFBByyi4t5asxR/9U6rxO0g8f3KX9n7RCCHp+Ftk=";
   };
 
   nativeBuildInputs = [ makeWrapper ];

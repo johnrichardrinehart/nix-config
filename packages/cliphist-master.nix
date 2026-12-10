@@ -7,12 +7,12 @@
 { cliphist, fetchFromGitHub }:
 
 cliphist.overrideAttrs (_old: {
-  version = "0.7.0-unstable-2026-10-07";
+  version = "0.7.0-unstable-2026-12-01";
   src = fetchFromGitHub {
     owner = "sentriz";
     repo = "cliphist";
-    rev = "f968c4f01395860e8c989c550c1621124927890f";
-    hash = "sha256-TK57QB2x9bMXzH08AX/m9oesI+led3gdtho/2YRxfWQ=";
+    rev = "9dc71f4182400b38b92e5e6c877010a01bd70020";
+    hash = "sha256-m7kJP2s8dpGF5zFHrch9fNaLPXeuVmkzhLJX9PN2PGc=";
   };
   vendorHash = "sha256-fDl+ul1t2Ux1w5WcCo6YMJtrcC20o+eUEO3NNycSNvI=";
 })

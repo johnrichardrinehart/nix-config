@@ -57,6 +57,10 @@ stdenv.mkDerivation {
   enableParallelBuilding = true;
   hardeningDisable = [ "all" ];
 
+  # glibc 2.44 makes strchr() preserve const on const char * inputs (C23),
+  # which breaks util/cbi-util.c under -Werror.
+  NIX_CFLAGS_COMPILE = "-Wno-error=discarded-qualifiers";
+
   postPatch = ''
     patchShebangs chip util
     substituteInPlace util/getversion.sh \

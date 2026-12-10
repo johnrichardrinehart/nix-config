@@ -2,6 +2,7 @@
 # flake inputs. MixOS passes withSystemd = false to keep systemd and bash out
 # of the UZ801 closure; src/accounting.rs falls back when systemd-run is absent.
 {
+  alsa-lib,
   buildPackages,
   lib,
   makeBinaryWrapper,
@@ -17,7 +18,7 @@
 let
   rmuxManifest = builtins.fromTOML (builtins.readFile "${rmuxSrc}/Cargo.toml");
   rmuxDeckManifest = builtins.fromTOML (builtins.readFile "${rmuxDeckSrc}/Cargo.toml");
-  rmuxClientDep = rmuxDeckManifest.dependencies."rmux-client";
+  rmuxClientDep = rmuxDeckManifest.workspace.dependencies."rmux-client";
   rmuxGitUrl = rmuxClientDep.git;
   rmuxGitRev = rmuxClientDep.rev;
 
@@ -47,6 +48,7 @@ let
     cp -r \
       ${rmuxDeckSrc}/Cargo.toml \
       ${rmuxDeckSrc}/assets \
+      ${rmuxDeckSrc}/crates \
       ${rmuxDeckSrc}/examples \
       ${rmuxDeckSrc}/plugins \
       ${rmuxDeckSrc}/src \
@@ -73,7 +75,7 @@ let
 in
 rustPlatform.buildRustPackage {
   pname = rmuxDeckManifest.package.name;
-  inherit (rmuxDeckManifest.package) version;
+  inherit (rmuxDeckManifest.workspace.package) version;
   src = patchedSrc;
 
   cargoLock.lockFileContents = patchedCargoLock;
@@ -81,7 +83,8 @@ rustPlatform.buildRustPackage {
     makeBinaryWrapper
     pkg-config
   ];
-  buildInputs = [ sqlite ];
+  buildInputs = [ sqlite ] ++ lib.optional stdenv.hostPlatform.isLinux alsa-lib;
+  LIBSQLITE3_SYS_USE_PKG_CONFIG = "1";
   doCheck = false;
 
   # Target C compiler for vendored C crates (such as mlua's lua54) when
@@ -91,39 +94,33 @@ rustPlatform.buildRustPackage {
   ) "${stdenv.cc.targetPrefix}cc";
 
   postInstall = ''
-    mkdir -p $out/share/rmux-deck/plugins
-    cp plugins/*.lua $out/share/rmux-deck/plugins/
-    {
-      cat plugins/workflow.lua
-      printf '\n'
-      cat plugins/workflow-deletion.lua
-    } > $out/share/rmux-deck/plugins/workflow.lua
-    rm $out/share/rmux-deck/plugins/workflow-deletion.lua
-    install -Dm644 examples/plugins.toml $out/share/rmux-deck/plugins.example.toml
-    install -Dm644 examples/init.lua $out/share/rmux-deck/init.example.lua
-    install -Dm644 examples/scripts/list-groups.lua $out/share/rmux-deck/scripts/list-groups.lua
-    install -Dm644 examples/scripts/group-by-backend.lua $out/share/rmux-deck/scripts/group-by-backend.lua
-    install -Dm644 assets/pi-status.mjs $out/share/rmux-deck/pi-status.mjs
-    install -Dm644 assets/pi-voice.mjs $out/share/rmux-deck/pi-voice.mjs
-    install -Dm644 assets/pi-pr.mjs $out/share/rmux-deck/pi-pr.mjs
-    install -Dm644 assets/pi-control.mjs $out/share/rmux-deck/pi-control.mjs
-    cat > $out/share/rmux-deck/pi-extension.js <<EOF
+    mkdir -p $out/share/oxbow/plugins
+    cp plugins/*.lua $out/share/oxbow/plugins/
+    install -Dm644 examples/plugins.toml $out/share/oxbow/plugins.example.toml
+    install -Dm644 examples/init.lua $out/share/oxbow/init.example.lua
+    install -Dm644 examples/scripts/list-groups.lua $out/share/oxbow/scripts/list-groups.lua
+    install -Dm644 examples/scripts/group-by-backend.lua $out/share/oxbow/scripts/group-by-backend.lua
+    install -Dm644 assets/pi-status.mjs $out/share/oxbow/pi-status.mjs
+    install -Dm644 assets/pi-voice.mjs $out/share/oxbow/pi-voice.mjs
+    install -Dm644 assets/pi-pr.mjs $out/share/oxbow/pi-pr.mjs
+    install -Dm644 assets/pi-control.mjs $out/share/oxbow/pi-control.mjs
+    cat > $out/share/oxbow/pi-extension.js <<EOF
     import { autoStatus } from "./pi-status.mjs";
     export default (pi) => autoStatus(pi, { rmuxBinary: "${rmux}/bin/rmux" });
     EOF
-    wrapProgram $out/bin/rmux-deck \
+    wrapProgram $out/bin/oxbow \
       --prefix PATH : ${lib.makeBinPath runtimePath}
   '';
 
   passthru = { inherit rmux; };
 
   meta = {
-    description = "Minimal rmux-backed session deck";
+    description = "Oxbow — keyboard-driven control deck for coding agents";
     homepage = "https://forgejo.desktop.restivo.me/jrestivo/rmux-deck";
     license = with lib.licenses; [
       mit
       asl20
     ];
-    mainProgram = "rmux-deck";
+    mainProgram = "oxbow";
   };
 }

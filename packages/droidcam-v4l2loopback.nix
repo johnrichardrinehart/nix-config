@@ -7,13 +7,13 @@
 
 stdenv.mkDerivation rec {
   pname = "v4l2loopback-dc";
-  version = "2.1.7";
+  version = "2.2.0";
 
   src = fetchFromGitHub {
     owner = "dev47apps";
     repo = "droidcam-linux-client";
     rev = "v${version}";
-    sha256 = "sha256-W9C6OPv/6KbIINPpSix3XM2rUnaFAcQTucBdZ40Mbx4=";
+    sha256 = "sha256-vR4DLsdgicZWoBf3mjfwKOiyeFu2LCVtOGnON3nuIhs=";
   };
 
   sourceRoot = "source/v4l2loopback";

@@ -1,73 +1,24 @@
 {
-  lib,
   git,
-  fetchurl,
   fetchpatch2,
-  runtimeShellPackage,
 }:
-let
-  gitVersion = "2.56.1";
-in
 git.overrideAttrs (old: {
   pname = "git-local-namespace";
-  version = "${gitVersion}-local-namespace";
+  version = "${old.version}-local-namespace";
+  __intentionallyOverridingVersion = true;
 
-  src = fetchurl {
-    url = "https://www.kernel.org/pub/software/scm/git/git-${gitVersion}.tar.xz";
-    hash = "sha256-8LC/iSZLm9LhxkA2PnUpZDmJ2nYoFgBHPFB0XNNKYH8=";
-  };
+  patches = (old.patches or [ ]) ++ [
+    (fetchpatch2 {
+      name = "git-local-namespace.patch";
+      url = "https://github.com/johnrichardrinehart/git/compare/a018953688f1b10bddf91bff8747068f5f4746a4...17b364e79aba95a1eb2e95fd8797254cbc4ddc8a.patch?full_index=1";
+      hash = "sha256-oKOh3Al9nZoBMGaeyq1N1vrs77O4KdTAfObRje5CvNw=";
+    })
+  ];
 
-  # Git 2.56.0 contains nixpkgs' darwin-unicode-filename-fix.patch (upstream
-  # 1eb281159f0f) and osxkeychain-link-rust_lib.patch (upstream 522ea8ef7d85,
-  # 87bd9bd40ee6). nixpkgs' t1517 patch does not apply to 2.56.0; t1517 is
-  # disabled in preInstallCheck instead, as nixpkgs does since Git 2.55.0.
-  patches =
-    lib.filter (
-      patch:
-      !lib.elem (patch.name or (baseNameOf patch)) [
-        "darwin-unicode-filename-fix.patch"
-        "expect-gui--askyesno-failure-in-t1517.patch"
-        "osxkeychain-link-rust_lib.patch"
-      ]
-    ) old.patches
-    ++ [
-      (fetchpatch2 {
-        name = "git-local-namespace.patch";
-        url = "https://github.com/johnrichardrinehart/git/compare/a018953688f1b10bddf91bff8747068f5f4746a4...17b364e79aba95a1eb2e95fd8797254cbc4ddc8a.patch?full_index=1";
-        hash = "sha256-oKOh3Al9nZoBMGaeyq1N1vrs77O4KdTAfObRje5CvNw=";
-      })
-    ];
-
-  # Since Git 2.55.0, Rust is built unless NO_RUST is set; WITH_RUST is unused.
-  # Native builds use Bash invoked as `sh` for SHELL_PATH: Git 2.56.0's t1017
-  # relies on POSIX-mode behaviour (no word splitting of `>$path` redirection
-  # targets), which Bash only enables under that name.
-  makeFlags =
-    map (
-      flag:
-      if lib.hasPrefix "SHELL_PATH=" flag then
-        "SHELL_PATH=${lib.getExe' runtimeShellPackage "sh"}"
-      else
-        flag
-    ) (lib.remove "WITH_RUST=YesPlease" old.makeFlags)
-    ++ lib.optional (!lib.elem "WITH_RUST=YesPlease" old.makeFlags) "NO_RUST=YesPlease";
-
-  # The test suite treats a non-empty $debug as --debug. With separateDebugInfo,
-  # $debug is the debug output path, and the extra output breaks the test
-  # harness on Git 2.55.0 and later.
-  installCheckFlags = old.installCheckFlags ++ [ "debug=" ];
-
-  # t1517 fails against an installed Git whenever `make install` adds a
-  # command that the test does not list as an expected failure. t0050 and
-  # t7527 depend on the build filesystem and fail on ZFS builders with formD
-  # normalization, like the tests that nixpkgs already disables for ZFS.
-  preInstallCheck = old.preInstallCheck + ''
-    disable_test t1517-outside-repo
+  # t0050 and t7527 depend on the build filesystem and fail on ZFS builders
+  # with formD normalization, like the tests that nixpkgs already disables for ZFS.
+  preInstallCheck = (old.preInstallCheck or "") + ''
     disable_test t0050-filesystem
     disable_test t7527-builtin-fsmonitor
   '';
-
-  meta = old.meta // {
-    changelog = "https://github.com/git/git/blob/v${gitVersion}/Documentation/RelNotes/${gitVersion}.adoc";
-  };
 })

@@ -18,15 +18,20 @@ bluez.overrideAttrs (
       hash = "sha256-aVLDnrX4sO5xLMUKs7z/A74XxBDdl8pkD0hJ2aFlO6M=";
     };
 
-    # 5.88 already contains the bluetoothctl non-interactive fixes that
-    # nixpkgs applies to 5.86, and nixpkgs' lreadline.patch no longer applies.
+    # 5.88 already contains the bluetoothctl non-interactive fixes and
+    # UUID discovery segfault fix that nixpkgs applies to 5.87, and nixpkgs'
+    # lreadline.patch no longer applies.
     patches =
       lib.filter (
         patch:
         let
           name = patch.name or (baseNameOf patch);
         in
-        !(lib.hasPrefix "fix-btctl-noninteractive-regression" name || name == "lreadline.patch")
+        !(
+          lib.hasPrefix "fix-btctl-noninteractive-regression" name
+          || name == "fix-uuid-discovery-segfault"
+          || name == "lreadline.patch"
+        )
       ) old.patches
       ++ [ ../patches/bluez-lreadline.patch ];
 

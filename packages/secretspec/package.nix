@@ -1,23 +1,26 @@
-# secretspec 0.21, for its KeePass (`kdbx:`) provider (0.17+); the pinned
-# nixpkgs ships 0.10. Same published crate and hashes as nixpkgs-unstable's
-# package, but without its test suite: two Claude Code integration tests
+# secretspec 0.22 without its test suite: two Claude Code integration tests
 # (tests/claude_integration.rs) fail in the Darwin build sandbox, which makes
-# the unstable package unbuildable on this platform.
+# nixpkgs' package unbuildable on this platform.
 {
+  aws-lc,
   lib,
+  pkg-config,
   rustPlatform,
   fetchCrate,
 }:
 rustPlatform.buildRustPackage (finalAttrs: {
   pname = "secretspec";
-  version = "0.21.1";
+  version = "0.22.0";
 
   src = fetchCrate {
     inherit (finalAttrs) pname version;
-    hash = "sha256-VCvo+O3IHVUeZG6cxBmWy8/CEDZOwVr8IVcWxroUd00=";
+    hash = "sha256-SoqZ53c31tHodUPxdZHlXirCElRBe2brrbjH4/aWkaE=";
   };
 
-  cargoHash = "sha256-cA7HmOxCrfPiBKI8xxxpRBvGLUgyl4Ts1uhoCt0bBuk=";
+  cargoHash = "sha256-bUdk7mNGyjODIHNJn3fmxYZlNVU+O+/Xj7WtBQovhPI=";
+
+  nativeBuildInputs = [ pkg-config ];
+  buildInputs = [ aws-lc ];
 
   doCheck = false;
 

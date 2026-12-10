@@ -1,5 +1,5 @@
-# secretspec (0.21, packages/secretspec: the pinned nixpkgs ships 0.10, which
-# has no `kdbx:` provider), optionally backed by one KeePassXC database
+# secretspec (0.22, packages/secretspec: skips tests that fail in the Darwin
+# sandbox), optionally backed by one KeePassXC database
 # (lib/secretspec-keepass-config.nix).
 #
 # The mbp-apple-silicon guest can read the Mac's database: with

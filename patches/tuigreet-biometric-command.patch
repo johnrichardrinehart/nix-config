@@ -2,7 +2,7 @@ diff --git a/crates/tuigreet/src/greeter.rs b/crates/tuigreet/src/greeter.rs
 index f768fa4..d424c63 100644
 --- a/crates/tuigreet/src/greeter.rs
 +++ b/crates/tuigreet/src/greeter.rs
-@@ -145,6 +145,12 @@ pub struct Greeter {
+@@ -137,6 +137,12 @@ pub struct Greeter {
    // Whether to prefix the power commands with `setsid`.
    pub power_setsid: bool,
  
@@ -12,18 +12,18 @@ index f768fa4..d424c63 100644
 +  // Key sequence (Alt+<letter> or Ctrl+<letter>) that triggers biometric_command.
 +  pub biometric_key:     String,
 +
-   pub kb_command:    u8,
    pub kb_sessions:   u8,
    pub kb_power:      u8,
-@@ -216,6 +222,8 @@ impl Default for Greeter {
+   pub kb_background: u8,
+@@ -208,6 +214,8 @@ impl Default for Greeter {
        message:                    None,
        powers:                     Menu::default(),
        power_setsid:               false,
 +      biometric_command:          None,
 +      biometric_key:              "Alt+F".to_string(),
-       kb_command:                 2,
        kb_sessions:                3,
        kb_power:                   12,
+       kb_background:              4,
 @@ -780,6 +788,19 @@ impl Greeter {
        "power-no-setsid",
        "do not prefix power commands with setsid",
@@ -44,7 +44,7 @@ index f768fa4..d424c63 100644
  
      opts.optopt(
        "",
-@@ -1070,6 +1091,11 @@ impl Greeter {
+@@ -1042,6 +1063,11 @@ impl Greeter {
      });
  
      self.power_setsid = !self.config().opt_present("power-no-setsid");
@@ -54,7 +54,7 @@ index f768fa4..d424c63 100644
 +      self.biometric_key = key;
 +    }
  
-     self.kb_command = self
+     self.kb_sessions = self
        .config()
 diff --git a/crates/tuigreet/src/keyboard.rs b/crates/tuigreet/src/keyboard.rs
 index bc02fa4..1a06914 100644

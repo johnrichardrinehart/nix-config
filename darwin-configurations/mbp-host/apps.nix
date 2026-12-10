@@ -23,7 +23,7 @@ let
 
   braveOrigin = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.brave-origin;
   # The bundle version prefixes the Brave version with the Chromium major.
-  braveOriginChromiumMajor = "157";
+  braveOriginChromiumMajor = "159";
 
   apps = {
     KeePassXC = {
@@ -36,14 +36,14 @@ let
     };
     # Face unlock: when the Mac locks or wakes, it matches the camera image
     # against the enrolled face and types the stored login password. The
-    # version is the bundle's CFBundleShortVersionString (1.2 for the v1.2.0
+    # version is the bundle's CFBundleShortVersionString (1.3 for the v1.3.0
     # release), which the install check compares.
     Glance = {
-      version = "1.2";
+      version = "1.3";
       bundle = "Glance.app";
       src = fetchurl {
-        url = "https://github.com/jonnyoo/glance/releases/download/v1.2.0/Glance.dmg";
-        hash = "sha256-wQrXA+kwbz5BdMJpxsGEXYNpTzT+vvG4+TbMsLPwlts=";
+        url = "https://github.com/jonnyoo/glance/releases/download/v1.3.0/Glance.dmg";
+        hash = "sha256-n+YOJ3BgSVn3JOIH9bWsvIAImlEX8+qh87JLoWo6rjo=";
       };
     };
     # The vendor DMG of packages/brave-origin, so a bump there updates the

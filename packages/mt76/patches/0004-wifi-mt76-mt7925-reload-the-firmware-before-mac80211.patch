@@ -36,8 +36,8 @@ index cd22fcc021b..411521e0773 100644
  	INIT_WORK(&dev->reset_work, mt7925_mac_reset_work);
 +	init_completion(&dev->reset_done);
  	INIT_WORK(&dev->init_work, mt7925_init_work);
- 
- 	INIT_WORK(&dev->phy.roc_work, mt7925_roc_work);
+ 	INIT_WORK(&dev->nan_deferred_work, mt7925_nan_deferred_work);
+ 	spin_lock_init(&dev->nan_deferred_lock);
 diff --git a/drivers/net/wireless/mediatek/mt76/mt7925/mac.c b/drivers/net/wireless/mediatek/mt76/mt7925/mac.c
 index 3b82c9de26c..2a20b21a61e 100644
 --- a/drivers/net/wireless/mediatek/mt76/mt7925/mac.c

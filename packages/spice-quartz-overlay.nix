@@ -85,58 +85,9 @@ final: prev: {
   # leaves a single candidate. That scope is private to this attribute.
   spice-gtk-quartz-patched =
     let
-      inherit (prev) lib stdenv;
       scope = prev.extend (_f: _p: { gtk3 = final.gtk3-quartz-patched; });
     in
     scope.spice-gtk.overrideAttrs (old: {
-      # nixpkgs packages 0.42. 0.43 publishes no tarball, so this builds the
-      # tag, whose tree lacks the .tarball-version meson reads the version
-      # from.
-      version = "0.43";
-      src = prev.fetchFromGitLab {
-        domain = "gitlab.freedesktop.org";
-        owner = "spice";
-        repo = "spice-gtk";
-        tag = "v0.43";
-        hash = "sha256-e0B3shnXDwKMPvy1nyz/iNPPRGJbnygh0bqIufq/93g=";
-        fetchSubmodules = true;
-      };
-      postUnpack = (old.postUnpack or "") + ''
-        echo 0.43 > "$sourceRoot/.tarball-version"
-      '';
-
-      # 0.43 documents its API with gi-docgen instead of gtk-doc, and nixpkgs'
-      # meson hook turns its auto gtk_doc feature on. Only spicy is used from
-      # this build, so the reference is disabled, and with it the devdoc
-      # output that held it.
-      outputs = lib.remove "devdoc" old.outputs;
-      nativeBuildInputs = lib.subtractLists [
-        scope.docbook_xsl
-        scope.gtk-doc
-      ] old.nativeBuildInputs;
-      mesonFlags = old.mesonFlags ++ [ "-Dgtk_doc=disabled" ];
-
-      # nixpkgs' Darwin edit of the version script is for 0.42: 0.43's
-      # meson.build goes without one wherever the linker lacks support. What
-      # 0.43 needs on Darwin instead is a stand-in for drm/drm_fourcc.h, a
-      # Linux uAPI header it takes a single constant from.
-      postPatch = ''
-        # get rid of absolute path to helper in store so we can use a setuid wrapper
-        substituteInPlace src/usb-acl-helper.c \
-          --replace-fail 'ACL_HELPER_PATH"/' '"'
-        # don't try to setcap/suid in a nix builder
-        substituteInPlace src/meson.build \
-          --replace-fail "meson.add_install_script('../build-aux/setcap-or-suid'," \
-          "# meson.add_install_script('../build-aux/setcap-or-suid',"
-
-        patchShebangs subprojects/keycodemapdb/tools/keymap-gen
-      ''
-      + lib.optionalString stdenv.hostPlatform.isDarwin ''
-        substituteInPlace src/channel-display.c --replace-fail \
-          '#include <drm/drm_fourcc.h>' \
-          '#define DRM_FORMAT_MOD_INVALID 0x00ffffffffffffffULL'
-      '';
-
       patches = (old.patches or [ ]) ++ [
         # https://gitlab.freedesktop.org/spice/spice-gtk/-/merge_requests/154
         # spicy saves its settings on exit by renaming a new file over the

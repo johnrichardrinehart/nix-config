@@ -9,17 +9,17 @@
 }:
 let
   pname = "oh-my-codex";
-  version = "0.22.11";
-  # Branch dev/hook-runtime-hardening-v0.22.11 of the fork: the fork's runtime
-  # hardening commits rebased onto upstream Yeachan-Heo/oh-my-codex v0.22.11.
+  version = "0.22.63";
+  # Branch dev/hook-runtime-hardening-v0.22.63 of the fork: the fork's runtime
+  # hardening commits rebased onto upstream Yeachan-Heo/oh-my-codex v0.22.63.
   # Upstream closed the matching pull requests (#1383 to #1397) unmerged.
-  rev = "b2a1fd47af9298102045091d0fb26c352493699f";
+  rev = "6870f3d61e5373b0357123512db696d5efe9007c";
 
   src = fetchFromGitHub {
     owner = "johnrichardrinehart";
     repo = "oh-my-codex";
     inherit rev;
-    hash = "sha256-gUqwTYtJZum+/tMXjCuv9rNgrJC8k7AzwcBBWdDQd50=";
+    hash = "sha256-HW9y7F0syuukfY+koTJdHGI5lCeQAK9tHWWDnCk1hQI=";
   };
 
   nodePlatform =
@@ -69,7 +69,7 @@ in
 buildNpmPackage {
   inherit pname version src;
 
-  npmDepsHash = "sha256-sCv11FN0kRzMjXbwe+lym7cyx1Pvotb4KHf5r/rYsfw=";
+  npmDepsHash = "sha256-usr9HxFSNKLQleFRILfVwH4BKlWctKvPjP2OgmoZ/Xc=";
 
   nativeBuildInputs = [ makeWrapper ];
 
