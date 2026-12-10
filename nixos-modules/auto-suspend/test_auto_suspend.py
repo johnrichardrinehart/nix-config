@@ -160,7 +160,7 @@ def _base_config(tmp: Path) -> dict:
             "countdownIntervalSeconds": 1,
             "elevatedThresholdSeconds": 300,
             "countdownThresholdSeconds": None,
-            "energyMarginWh": 2.0,
+            "energyMarginWh": 3.0,
             "voltageMarginV": 0.4,
             "powerSmoothingWindowSeconds": 20,
             "minPowerSustainedSeconds": 15,
@@ -173,7 +173,9 @@ def _base_config(tmp: Path) -> dict:
             "cancelConfirmSeconds": 5,
             "notifyOnCancel": True,
             "notifications": [
-                {"secondsBeforeAction": 60, "urgency": "low", "timeoutMs": 15000},
+                {"secondsBeforeAction": 180, "urgency": "low", "timeoutMs": 15000},
+                {"secondsBeforeAction": 120, "urgency": "low", "timeoutMs": 15000},
+                {"secondsBeforeAction": 60, "urgency": "normal", "timeoutMs": 15000},
                 {"secondsBeforeAction": 30, "urgency": "normal", "timeoutMs": 15000},
                 {"secondsBeforeAction": 15, "urgency": "normal", "timeoutMs": 12000},
                 {"secondsBeforeAction": 5, "urgency": "critical", "timeoutMs": 0},
@@ -237,9 +239,9 @@ class BatteryMonitorTests(unittest.TestCase):
             out = ctrl.check_once()
             self.assertEqual(out.poll_interval_seconds, 30)
 
-            # Heavy CPU spike at 45 W with 12 Wh: (12 - 9) / 45 * 3600 = 240s <= 300s -> elevated 5s.
+            # Heavy CPU spike at 45 W with 12.2 Wh: (12.2 - 9) / 45 * 3600 = 256s <= 300s (> 195s) -> elevated 5s.
             ctrl.fake_reading = _reading(
-                percentage=30, energy_wh=12.0, energy_rate_w=45.0
+                percentage=31, energy_wh=12.2, energy_rate_w=45.0
             )
             ctrl.fake_now = 1005
             out = ctrl.check_once()
@@ -254,9 +256,9 @@ class BatteryMonitorTests(unittest.TestCase):
             out = ctrl.check_once()
             self.assertEqual(out.poll_interval_seconds, 5)
 
-            # Approaching countdown window: 9.8 Wh at 45 W -> 64s <= 75s -> countdown 1s polling.
+            # Approaching countdown window: 11.3 Wh at 45 W -> 184s <= 195s -> countdown 1s polling.
             ctrl.fake_reading = _reading(
-                percentage=25, energy_wh=9.8, energy_rate_w=45.0
+                percentage=28, energy_wh=11.3, energy_rate_w=45.0
             )
             ctrl.fake_now = 1015
             out = ctrl.check_once()
@@ -267,74 +269,173 @@ class BatteryMonitorTests(unittest.TestCase):
             cfg = _base_config(Path(tmp))
             ctrl = FakeAutoSuspendController(
                 cfg,
-                reading=_reading(percentage=26, energy_wh=10.2, energy_rate_w=36.0),
+                reading=_reading(percentage=28, energy_wh=11.195, energy_rate_w=36.0),
                 now_ts=1000,
             )
-            # Seed sustained power draw over 20s (36 W = 0.01 Wh/s -> 0.6 Wh = 60s).
-            for dt, e in ((0, 10.2), (10, 10.1), (20, 10.0)):
+            # Seed sustained power draw over 20s (36 W = 0.01 Wh/s -> 1.8 Wh = 180s).
+            for dt, e in ((0, 11.195), (10, 11.095), (20, 10.995)):
                 ctrl.fake_now = 1000 + dt
                 ctrl.fake_reading = _reading(
-                    percentage=26, energy_wh=e, energy_rate_w=36.0
+                    percentage=28, energy_wh=e, energy_rate_w=36.0
                 )
                 ctrl.check_once()
             ctrl.notifications.clear()
 
-            # 9.60 Wh -> 60s to 9.00 Wh at 36 W -> Step 1 (low, 15000ms).
+            # 10.795 Wh -> 179.5s to 9.00 Wh at 36 W -> Step 1 (low, 15000ms).
             ctrl.fake_now = 1040
             ctrl.fake_reading = _reading(
-                percentage=26, energy_wh=9.60, energy_rate_w=36.0
+                percentage=27, energy_wh=10.795, energy_rate_w=36.0
             )
             out = ctrl.check_once()
             self.assertFalse(out.acted)
             self.assertEqual(out.poll_interval_seconds, 1)
             self.assertEqual(len(ctrl.notifications), 1)
+            self.assertEqual(
+                ctrl.notifications[-1]["title"], "Preemptive Hibernate in 3m"
+            )
             self.assertEqual(ctrl.notifications[-1]["urgency"], "low")
             self.assertEqual(ctrl.notifications[-1]["timeout_ms"], 15000)
             first_id = ctrl.notifications[-1]["id"]
 
-            # 9.30 Wh -> 30s to 9.00 Wh -> Step 2 (normal, 15000ms, replaces previous).
-            ctrl.fake_now = 1070
+            # 10.195 Wh -> 119.5s to 9.00 Wh -> Step 2 (low, 15000ms, replaces previous).
+            ctrl.fake_now = 1100
             ctrl.fake_reading = _reading(
-                percentage=26, energy_wh=9.30, energy_rate_w=36.0
+                percentage=26, energy_wh=10.195, energy_rate_w=36.0
             )
             out = ctrl.check_once()
             self.assertFalse(out.acted)
             self.assertEqual(len(ctrl.notifications), 2)
-            self.assertEqual(ctrl.notifications[-1]["urgency"], "normal")
+            self.assertEqual(
+                ctrl.notifications[-1]["title"], "Preemptive Hibernate in 2m"
+            )
+            self.assertEqual(ctrl.notifications[-1]["urgency"], "low")
             self.assertEqual(ctrl.notifications[-1]["timeout_ms"], 15000)
             self.assertEqual(ctrl.notifications[-1]["replace_id"], first_id)
 
-            # 9.15 Wh -> 15s to 9.00 Wh -> Step 3 (normal, 12000ms).
-            ctrl.fake_now = 1085
+            # 9.595 Wh -> 59.5s to 9.00 Wh -> Step 3 (normal, 15000ms).
+            ctrl.fake_now = 1160
             ctrl.fake_reading = _reading(
-                percentage=26, energy_wh=9.15, energy_rate_w=36.0
+                percentage=26, energy_wh=9.595, energy_rate_w=36.0
             )
             out = ctrl.check_once()
             self.assertFalse(out.acted)
             self.assertEqual(len(ctrl.notifications), 3)
+            self.assertEqual(
+                ctrl.notifications[-1]["title"], "Preemptive Hibernate in 1m"
+            )
             self.assertEqual(ctrl.notifications[-1]["urgency"], "normal")
-            self.assertEqual(ctrl.notifications[-1]["timeout_ms"], 12000)
+            self.assertEqual(ctrl.notifications[-1]["timeout_ms"], 15000)
+            self.assertEqual(ctrl.notifications[-1]["replace_id"], first_id)
 
-            # 9.05 Wh -> 5s to 9.00 Wh -> Step 4 (critical, persistent timeout 0).
-            ctrl.fake_now = 1095
+            # 9.295 Wh -> 29.5s to 9.00 Wh -> Step 4 (normal, 15000ms).
+            ctrl.fake_now = 1190
             ctrl.fake_reading = _reading(
-                percentage=26, energy_wh=9.05, energy_rate_w=36.0
+                percentage=26, energy_wh=9.295, energy_rate_w=36.0
             )
             out = ctrl.check_once()
             self.assertFalse(out.acted)
             self.assertEqual(len(ctrl.notifications), 4)
+            self.assertEqual(
+                ctrl.notifications[-1]["title"], "Preemptive Hibernate in 30s"
+            )
+            self.assertEqual(ctrl.notifications[-1]["urgency"], "normal")
+            self.assertEqual(ctrl.notifications[-1]["timeout_ms"], 15000)
+            self.assertEqual(ctrl.notifications[-1]["replace_id"], first_id)
+
+            # 9.145 Wh -> 14.5s to 9.00 Wh -> Step 5 (normal, 12000ms).
+            ctrl.fake_now = 1205
+            ctrl.fake_reading = _reading(
+                percentage=26, energy_wh=9.145, energy_rate_w=36.0
+            )
+            out = ctrl.check_once()
+            self.assertFalse(out.acted)
+            self.assertEqual(len(ctrl.notifications), 5)
+            self.assertEqual(ctrl.notifications[-1]["urgency"], "normal")
+            self.assertEqual(ctrl.notifications[-1]["timeout_ms"], 12000)
+
+            # 9.045 Wh -> 4.5s to 9.00 Wh -> Step 6 (critical, persistent timeout 0).
+            ctrl.fake_now = 1215
+            ctrl.fake_reading = _reading(
+                percentage=26, energy_wh=9.045, energy_rate_w=36.0
+            )
+            out = ctrl.check_once()
+            self.assertFalse(out.acted)
+            self.assertEqual(len(ctrl.notifications), 6)
             self.assertEqual(ctrl.notifications[-1]["urgency"], "critical")
             self.assertEqual(ctrl.notifications[-1]["timeout_ms"], 0)
             self.assertEqual(ctrl.tones, [])
 
-            # 5 seconds later at 8.99 Wh (< 9.0 Wh) -> plays tone and hibernates immediately!
-            ctrl.fake_now = 1100
+            # 5 seconds later at 8.995 Wh (< 9.0 Wh) -> plays tone and hibernates immediately!
+            ctrl.fake_now = 1220
             ctrl.fake_reading = _reading(
-                percentage=26, energy_wh=8.99, energy_rate_w=36.0
+                percentage=26, energy_wh=8.995, energy_rate_w=36.0
             )
             out = ctrl.check_once()
             self.assertTrue(out.acted)
             self.assertEqual(ctrl.tones, [("/nix/store/fake-tone.ogg", 0.85)])
+            self.assertIn(["/bin/systemctl", "hibernate"], ctrl.systemctl_calls)
+
+    def test_sudden_load_spike_preserves_full_three_minute_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _base_config(Path(tmp))
+            ctrl = FakeAutoSuspendController(
+                cfg,
+                reading=_reading(percentage=26, energy_wh=9.8, energy_rate_w=36.0),
+                now_ts=1500,
+            )
+            # Seed sustained 36 W draw so seconds_to_hibernate jumps straight to 60s (< 180s).
+            ctrl.fake_now = 1500
+            ctrl.fake_reading = _reading(
+                percentage=26, energy_wh=10.5, energy_rate_w=10.0
+            )
+            ctrl.check_once()
+            ctrl.notifications.clear()
+
+            # Sudden 36 W spike at 9.60 Wh -> projected 60s to 9.00 Wh, yet warning
+            # starts at full 180s (3m) and does not compress below leadSeconds.
+            for dt in (0, 10, 20):
+                ctrl.fake_now = 1520 + dt
+                ctrl.fake_reading = _reading(
+                    percentage=26, energy_wh=9.60, energy_rate_w=36.0
+                )
+                ctrl.check_once()
+
+            self.assertEqual(len(ctrl.notifications), 1)
+            self.assertEqual(
+                ctrl.notifications[-1]["title"], "Preemptive Hibernate in 3m"
+            )
+            self.assertEqual(ctrl.notifications[-1]["urgency"], "low")
+
+            # Crossing below 9.00 Wh only 60s later (while above 8.2 Wh emergency)
+            # continues the 3-minute countdown instead of hibernating early.
+            ctrl.fake_now = 1600
+            ctrl.fake_reading = _reading(
+                percentage=22, energy_wh=8.90, energy_rate_w=12.0
+            )
+            out = ctrl.check_once()
+            self.assertFalse(out.acted)
+            self.assertEqual(
+                ctrl.notifications[-1]["title"], "Preemptive Hibernate in 2m"
+            )
+
+            # Still does not hibernate at +120s (fires 1m step).
+            ctrl.fake_now = 1660
+            out = ctrl.check_once()
+            self.assertFalse(out.acted)
+            self.assertEqual(
+                ctrl.notifications[-1]["title"], "Preemptive Hibernate in 1m"
+            )
+            self.assertEqual(ctrl.notifications[-1]["urgency"], "normal")
+
+            # Hibernates only after the full 180s warning elapses.
+            ctrl.fake_now = 1715
+            out = ctrl.check_once()
+            self.assertFalse(out.acted)
+            self.assertEqual(ctrl.notifications[-1]["urgency"], "critical")
+
+            ctrl.fake_now = 1720
+            out = ctrl.check_once()
+            self.assertTrue(out.acted)
             self.assertIn(["/bin/systemctl", "hibernate"], ctrl.systemctl_calls)
 
     def test_sudden_hibernate_runs_grace_countdown_then_hibernates(self) -> None:
@@ -352,27 +453,47 @@ class BatteryMonitorTests(unittest.TestCase):
                 n for n in ctrl.notifications if "Hibernate" in n["title"]
             ]
             self.assertEqual(len(countdown_notifs), 1)
+            self.assertEqual(countdown_notifs[0]["title"], "Preemptive Hibernate in 3m")
             self.assertEqual(countdown_notifs[0]["urgency"], "low")
 
-            ctrl.fake_now = 2030
+            ctrl.fake_now = 2060
             out = ctrl.check_once()
             self.assertFalse(out.acted)
+            self.assertEqual(
+                ctrl.notifications[-1]["title"], "Preemptive Hibernate in 2m"
+            )
+            self.assertEqual(ctrl.notifications[-1]["urgency"], "low")
+
+            ctrl.fake_now = 2120
+            out = ctrl.check_once()
+            self.assertFalse(out.acted)
+            self.assertEqual(
+                ctrl.notifications[-1]["title"], "Preemptive Hibernate in 1m"
+            )
             self.assertEqual(ctrl.notifications[-1]["urgency"], "normal")
 
-            ctrl.fake_now = 2045
+            ctrl.fake_now = 2150
+            out = ctrl.check_once()
+            self.assertFalse(out.acted)
+            self.assertEqual(
+                ctrl.notifications[-1]["title"], "Preemptive Hibernate in 30s"
+            )
+            self.assertEqual(ctrl.notifications[-1]["urgency"], "normal")
+
+            ctrl.fake_now = 2165
             out = ctrl.check_once()
             self.assertFalse(out.acted)
             self.assertEqual(ctrl.notifications[-1]["urgency"], "normal")
             self.assertEqual(ctrl.notifications[-1]["timeout_ms"], 12000)
 
-            ctrl.fake_now = 2055
+            ctrl.fake_now = 2175
             out = ctrl.check_once()
             self.assertFalse(out.acted)
             self.assertEqual(ctrl.notifications[-1]["urgency"], "critical")
             self.assertEqual(ctrl.notifications[-1]["timeout_ms"], 0)
             self.assertEqual(ctrl.tones, [])
 
-            ctrl.fake_now = 2060
+            ctrl.fake_now = 2180
             out = ctrl.check_once()
             self.assertTrue(out.acted)
             self.assertEqual(ctrl.tones, [("/nix/store/fake-tone.ogg", 0.85)])
@@ -521,10 +642,10 @@ class BatteryMonitorTests(unittest.TestCase):
             cfg = _base_config(Path(tmp))
             cfg["countdown"]["notifications"] = [
                 {
-                    "secondsBeforeAction": 45,
+                    "secondsBeforeAction": 180,
                     "urgency": "low",
                     "timeoutMs": 9000,
-                    "title": "Custom {seconds}s ({percent}%)",
+                    "title": "Custom {remaining} / {seconds}s ({percent}%)",
                     "message": "Power {power}W, {energy}Wh",
                     "playTone": True,
                 },
@@ -543,12 +664,12 @@ class BatteryMonitorTests(unittest.TestCase):
                 now_ts=5000,
             )
             ctrl.check_once()
-            self.assertEqual(ctrl.notifications[-1]["title"], "Custom 45s (22%)")
+            self.assertEqual(ctrl.notifications[-1]["title"], "Custom 3m / 180s (22%)")
             self.assertEqual(ctrl.notifications[-1]["message"], "Power 25.0W, 8.8Wh")
             self.assertEqual(ctrl.notifications[-1]["timeout_ms"], 9000)
             self.assertEqual(len(ctrl.tones), 1)
 
-            ctrl.fake_now = 5035
+            ctrl.fake_now = 5170
             ctrl.check_once()
             self.assertEqual(ctrl.notifications[-1]["title"], "Hibernating in 10s")
             self.assertEqual(ctrl.notifications[-1]["urgency"], "critical")

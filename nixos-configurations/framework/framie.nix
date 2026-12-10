@@ -37,13 +37,14 @@
     after = [ "sys-subsystem-net-devices-wlp170s0.device" ];
   };
 
-  # framie's worn 4S pack (1,208 cycles) can drop its reported energy-full from
-  # ~44 Wh to ~26.9 Wh and cut out near 8 Wh or under heavy voltage sag.
-  # Absolute Wh and voltage floors keep preemptive hibernation independent of a
-  # collapsed fuel-gauge ceiling. Emergency floors bypass remaining countdown
-  # time if the pack approaches hardware cutoff.
+  # framie's worn 4S pack (1,208 cycles) can drop energy-full from ~44 Wh to
+  # ~26.9 Wh and cut out near 8 Wh or under voltage sag. Absolute Wh and voltage
+  # floors keep preemptive hibernation independent of a collapsed fuel-gauge
+  # ceiling. A 1.8 Wh gap above the emergency floor sustains a 3-minute grace
+  # countdown up to 36 W. Emergency floors still bypass remaining countdown time
+  # near hardware cutoff.
   dev.johnrinehart.auto-suspend = {
-    hibernateEnergyWh = 9.0;
+    hibernateEnergyWh = 10.0;
     hibernateVoltage = 12.4;
     emergencyEnergyWh = 8.2;
     emergencyVoltage = 12.0;

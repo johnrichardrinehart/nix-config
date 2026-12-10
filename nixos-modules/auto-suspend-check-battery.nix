@@ -32,7 +32,7 @@
     countdownIntervalSeconds = 1;
     elevatedThresholdSeconds = 300;
     countdownThresholdSeconds = null;
-    energyMarginWh = 2.0;
+    energyMarginWh = 3.0;
     voltageMarginV = 0.4;
     powerSmoothingWindowSeconds = 20;
     minPowerSustainedSeconds = 15;
@@ -47,8 +47,24 @@
     notifyOnCancel = true;
     notifications = [
       {
-        secondsBeforeAction = 60;
+        secondsBeforeAction = 180;
         urgency = "low";
+        timeoutMs = 15000;
+        title = null;
+        message = null;
+        playTone = false;
+      }
+      {
+        secondsBeforeAction = 120;
+        urgency = "low";
+        timeoutMs = 15000;
+        title = null;
+        message = null;
+        playTone = false;
+      }
+      {
+        secondsBeforeAction = 60;
+        urgency = "normal";
         timeoutMs = 15000;
         title = null;
         message = null;

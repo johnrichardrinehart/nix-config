@@ -382,14 +382,14 @@ in
         default = null;
         description = ''
           Projected seconds until hibernate at or below which polling switches
-          to `countdownIntervalSeconds`. Defaults to 15 seconds above the
-          earliest countdown notification (minimum 75 seconds).
+          to `countdownIntervalSeconds`. Defaults to 15 seconds above
+          `countdown.leadSeconds` (minimum 75 seconds).
         '';
       };
 
       energyMarginWh = lib.mkOption {
         type = lib.types.number;
-        default = 2.0;
+        default = 3.0;
         description = ''
           Energy margin in Wh above the effective hibernate threshold within
           which polling switches to `elevatedIntervalSeconds`.
@@ -439,9 +439,10 @@ in
         type = lib.types.nullOr lib.types.ints.positive;
         default = null;
         description = ''
-          Grace countdown duration in seconds when a hibernate threshold is
-          crossed suddenly before approach notifications fired. Defaults to the
-          largest `secondsBeforeAction` in `notifications`.
+          Minimum warning countdown duration in seconds before non-emergency
+          preemptive hibernation. Applies when a hibernate threshold is crossed
+          suddenly and when load accelerates after approach notifications start.
+          Defaults to the largest `secondsBeforeAction` in `notifications`.
         '';
       };
 
@@ -509,9 +510,9 @@ in
                 default = null;
                 description = ''
                   Optional notification title template supporting placeholders
-                  `{seconds}`, `{action}`, `{action_title}`, `{percent}`,
-                  `{energy}`, `{energy_full}`, `{power}`, `{voltage}`,
-                  `{minutes_left}`, and `{reason}`.
+                  `{seconds}`, `{remaining}`, `{action}`, `{action_title}`,
+                  `{percent}`, `{energy}`, `{energy_full}`, `{power}`,
+                  `{voltage}`, `{minutes_left}`, and `{reason}`.
                 '';
               };
               message = lib.mkOption {
@@ -532,8 +533,18 @@ in
         );
         default = [
           {
-            secondsBeforeAction = 60;
+            secondsBeforeAction = 180;
             urgency = "low";
+            timeoutMs = 15000;
+          }
+          {
+            secondsBeforeAction = 120;
+            urgency = "low";
+            timeoutMs = 15000;
+          }
+          {
+            secondsBeforeAction = 60;
+            urgency = "normal";
             timeoutMs = 15000;
           }
           {

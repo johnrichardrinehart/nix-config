@@ -58,6 +58,7 @@ class CountdownStep:
 @dataclass
 class CountdownState:
     reason: str = ""
+    started_at: float | None = None
     deadline: float | None = None
     fired_steps: list[int] = field(default_factory=list)
     last_step_time: float | None = None
@@ -68,6 +69,7 @@ class CountdownState:
     def to_dict(self) -> dict[str, Any]:
         return {
             "reason": self.reason,
+            "started_at": self.started_at,
             "deadline": self.deadline,
             "fired_steps": sorted(set(self.fired_steps), reverse=True),
             "last_step_time": self.last_step_time,
@@ -80,6 +82,11 @@ class CountdownState:
     def from_dict(cls, data: dict[str, Any]) -> CountdownState:
         return cls(
             reason=str(data.get("reason", "")),
+            started_at=(
+                float(data["started_at"])
+                if data.get("started_at") is not None
+                else None
+            ),
             deadline=float(data["deadline"])
             if data.get("deadline") is not None
             else None,
@@ -154,6 +161,15 @@ def _format_num(value: float | None, decimals: int = 2) -> str:
 
 def _format_compact(value: float) -> str:
     return f"{value:g}"
+
+
+def _format_countdown(seconds: int) -> str:
+    if seconds >= 60:
+        mins, secs = divmod(seconds, 60)
+        if secs == 0:
+            return f"{mins}m"
+        return f"{mins}m {secs}s"
+    return f"{seconds}s"
 
 
 def _atomic_write(path: Path, content: str) -> None:
@@ -245,7 +261,7 @@ class AutoSuspendController:
         self.poll_elevated = int(poll.get("elevatedIntervalSeconds", 5))
         self.poll_countdown = int(poll.get("countdownIntervalSeconds", 1))
         self.poll_elevated_threshold = float(poll.get("elevatedThresholdSeconds", 300))
-        self.poll_energy_margin_wh = float(poll.get("energyMarginWh", 2.0))
+        self.poll_energy_margin_wh = float(poll.get("energyMarginWh", 3.0))
         self.poll_voltage_margin_v = float(poll.get("voltageMarginV", 0.4))
         self.power_smoothing_window = int(poll.get("powerSmoothingWindowSeconds", 20))
         self.min_power_sustained_seconds = int(poll.get("minPowerSustainedSeconds", 15))
@@ -706,9 +722,11 @@ class AutoSuspendController:
             else "unknown"
         )
         min_left_str = _format_num(minutes_left, 1)
+        remaining_str = _format_countdown(remaining_seconds)
 
         values = {
             "seconds": remaining_seconds,
+            "remaining": remaining_str,
             "action": "hibernate",
             "action_title": "Preemptive Hibernate",
             "percent": pct_str,
@@ -731,11 +749,11 @@ class AutoSuspendController:
                 )
         if not title:
             if step.urgency == "critical" or remaining_seconds <= 10:
-                title = f"Hibernating in {remaining_seconds}s"
+                title = f"Hibernating in {remaining_str}"
             elif remaining_seconds <= 15:
-                title = f"Preemptive Hibernate Imminent ({remaining_seconds}s)"
+                title = f"Preemptive Hibernate Imminent ({remaining_str})"
             else:
-                title = f"Preemptive Hibernate in {remaining_seconds}s"
+                title = f"Preemptive Hibernate in {remaining_str}"
 
         message = ""
         if step.message:
@@ -761,7 +779,7 @@ class AutoSuspendController:
             if step.urgency == "critical" or remaining_seconds <= 10:
                 message = (
                     f"Battery critical ({detail_str}). "
-                    f"Hibernating in {remaining_seconds}s to preserve your session."
+                    f"Hibernating in {remaining_str} to preserve your session."
                 )
             elif remaining_seconds <= 15:
                 message = f"Battery at {detail_str}. Save work or plug in power now."
@@ -838,19 +856,24 @@ class AutoSuspendController:
         if cd.deadline is not None:
             return cd.deadline
 
+        min_deadline = (
+            cd.started_at + self.countdown_lead_seconds
+            if cd.started_at is not None
+            else now + self.countdown_lead_seconds
+        )
         unfired = [
             s.seconds_before_action
             for s in self.countdown_steps
             if s.seconds_before_action not in cd.fired_steps
         ]
         if not cd.fired_steps:
-            cd.deadline = now + self.countdown_lead_seconds
+            cd.deadline = max(now + self.countdown_lead_seconds, min_deadline)
         elif unfired:
-            cd.deadline = now + max(unfired)
+            cd.deadline = max(now + max(unfired), min_deadline)
         elif cd.last_step_time is not None and cd.last_step_seconds is not None:
-            cd.deadline = cd.last_step_time + cd.last_step_seconds
+            cd.deadline = max(cd.last_step_time + cd.last_step_seconds, min_deadline)
         else:
-            cd.deadline = now
+            cd.deadline = max(now, min_deadline)
         return cd.deadline
 
     def _compute_poll_interval(
@@ -1250,12 +1273,30 @@ class AutoSuspendController:
                 if self.countdown_enable and self.countdown_steps:
                     max_step = self.countdown_steps[0].seconds_before_action
                     if repeat_remaining <= max_step:
+                        repeat_started_at = min(
+                            now,
+                            float(since)
+                            + max(
+                                0.0, self.repeat_seconds - self.countdown_lead_seconds
+                            ),
+                        )
                         if cd is None:
-                            cd = CountdownState(reason="hibernate repeat")
+                            cd = CountdownState(
+                                reason="hibernate repeat", started_at=repeat_started_at
+                            )
+                        elif cd.started_at is None:
+                            cd.started_at = repeat_started_at
                         cd.recovery_since = None
+                        effective_repeat_remaining = max(
+                            repeat_remaining,
+                            max(
+                                0.0,
+                                (cd.started_at + self.countdown_lead_seconds) - now,
+                            ),
+                        )
                         self._fire_countdown_step(
                             cd,
-                            repeat_remaining,
+                            effective_repeat_remaining,
                             reading=reading,
                             minutes_left=minutes_left,
                             now=now,
@@ -1330,7 +1371,11 @@ class AutoSuspendController:
                 self.reset_discharge_cycle()
                 return CheckOutcome(state=latest_state, poll_interval_seconds=None)
 
-            cd = self.load_countdown() or CountdownState(reason=short_reason)
+            cd = self.load_countdown() or CountdownState(
+                reason=short_reason, started_at=now
+            )
+            if cd.started_at is None:
+                cd.started_at = now
             cd.reason = short_reason
             cd.recovery_since = None
             deadline = self._arm_deadline(cd, now)
@@ -1388,13 +1433,21 @@ class AutoSuspendController:
                     return CheckOutcome(state=latest_state, poll_interval_seconds=None)
 
                 if cd is None:
-                    cd = CountdownState(reason="projected drain")
+                    cd = CountdownState(reason="projected drain", started_at=now)
                 else:
+                    if cd.started_at is None:
+                        cd.started_at = now
                     cd.deadline = None
                 cd.recovery_since = None
+                effective_remaining = seconds_to_hibernate
+                if self.countdown_lead_seconds > 0:
+                    min_remaining = max(
+                        0.0, (cd.started_at + self.countdown_lead_seconds) - now
+                    )
+                    effective_remaining = max(effective_remaining, min_remaining)
                 self._fire_countdown_step(
                     cd,
-                    seconds_to_hibernate,
+                    effective_remaining,
                     reading=reading,
                     minutes_left=minutes_left,
                     now=now,
