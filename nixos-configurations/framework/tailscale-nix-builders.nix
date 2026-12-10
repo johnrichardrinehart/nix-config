@@ -70,8 +70,10 @@ in
   systemd.user.services.tailscale-nix-builders = {
     description = "Discover reachable Nix builders shared through Tailscale";
     unitConfig.ConditionUser = primaryUser;
-    wantedBy = [ "default.target" ];
     after = [ "network-online.target" ];
+    # Driven strictly by tailscale-nix-builders.timer so nixos-rebuild switch
+    # does not block user-unit reload on live Tailscale/SSH builder probes.
+    restartIfChanged = false;
     serviceConfig = {
       Type = "oneshot";
       ExecStart = utils.escapeSystemdExecArgs generatorArgs;
