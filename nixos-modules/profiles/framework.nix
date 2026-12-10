@@ -145,6 +145,18 @@ in
 
     services.fwupd.enable = true;
 
+    # Stop fwupd-refresh.timer before activation whenever fwupd upgrades so
+    # the timer cannot run an old fwupdmgr client against the new daemon
+    # during a NixOS switch.
+    systemd.timers.fwupd-refresh.restartTriggers = [ config.services.fwupd.package ];
+    systemd.services.fwupd-refresh = {
+      after = [
+        "fwupd.service"
+        "nss-lookup.target"
+      ];
+      wants = [ "nss-lookup.target" ];
+    };
+
     security.rtkit.enable = true;
 
     ## Below v4l2loopback stuff stolen from https://gist.github.com/TheSirC/93130f70cc280cdcdff89faf8d4e98ab

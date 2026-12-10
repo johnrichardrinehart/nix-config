@@ -295,9 +295,13 @@
     description = "Automatically connect to Tailscale";
     after = [
       "network-online.target"
+      "nss-lookup.target"
       "tailscaled.service"
     ];
-    wants = [ "network-online.target" ];
+    wants = [
+      "network-online.target"
+      "nss-lookup.target"
+    ];
     wantedBy = [ "multi-user.target" ];
     # tailscaled's ExecStop runs `tailscale down`, which persists
     # WantRunning=false. Restart with it (e.g. when a switch restarts

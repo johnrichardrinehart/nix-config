@@ -55,8 +55,14 @@ in
 
   systemd.services.rclone-share = {
     description = "Mount share.johnrinehart.dev over WebDAV";
-    after = [ "network-online.target" ];
-    wants = [ "network-online.target" ];
+    after = [
+      "network-online.target"
+      "nss-lookup.target"
+    ];
+    wants = [
+      "network-online.target"
+      "nss-lookup.target"
+    ];
     wantedBy = [ "multi-user.target" ];
     environment.PATH = lib.mkForce "/run/wrappers/bin:${lib.makeBinPath [ pkgs.fuse3 ]}";
 
