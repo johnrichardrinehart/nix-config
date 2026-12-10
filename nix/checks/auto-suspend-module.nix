@@ -262,7 +262,11 @@ let
           hibernateTone = {
             enable = true;
             soundFile = null;
-            volume = 0.5;
+            volume = 0.3;
+            forceSpeakers = false;
+            unmute = false;
+            sinkName = "alsa_output.test";
+            portName = "analog-output-speaker";
             notes = [
               {
                 frequencyHz = 210.0;
@@ -305,12 +309,21 @@ assert (builtins.head defaultAutoSuspendCfg.countdown.notifications).urgency == 
 assert (lib.last defaultAutoSuspendCfg.countdown.notifications).secondsBeforeAction == 5;
 assert (lib.last defaultAutoSuspendCfg.countdown.notifications).urgency == "critical";
 assert defaultAutoSuspendCfg.hibernateTone.enable;
+assert defaultAutoSuspendCfg.hibernateTone.volume == 0.5;
+assert defaultAutoSuspendCfg.hibernateTone.forceSpeakers;
+assert defaultAutoSuspendCfg.hibernateTone.unmute;
+assert defaultAutoSuspendCfg.hibernateTone.sinkName == null;
+assert defaultAutoSuspendCfg.hibernateTone.portName == null;
 assert defaultAutoSuspendCfg.polling.countdownIntervalSeconds == 1;
 assert defaultAutoSuspendCfg.polling.elevatedIntervalSeconds == 5;
 assert defaultAutoSuspendCfg.polling.energyMarginWh == 3.0;
 # Custom module options evaluate cleanly.
 assert builtins.length customAutoSuspendCfg.countdown.notifications == 3;
-assert customAutoSuspendCfg.hibernateTone.volume == 0.5;
+assert customAutoSuspendCfg.hibernateTone.volume == 0.3;
+assert !customAutoSuspendCfg.hibernateTone.forceSpeakers;
+assert !customAutoSuspendCfg.hibernateTone.unmute;
+assert customAutoSuspendCfg.hibernateTone.sinkName == "alsa_output.test";
+assert customAutoSuspendCfg.hibernateTone.portName == "analog-output-speaker";
 assert customAutoSuspendCfg.polling.normalIntervalSeconds == 45;
 pkgs.runCommand "auto-suspend-module" { } ''
     export AUTO_SUSPEND_STATE_DIR="$TMPDIR/state"

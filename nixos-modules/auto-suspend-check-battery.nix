@@ -99,7 +99,7 @@
   # Hibernate audio tone settings; see `hibernateTone` in auto-suspend.nix.
   hibernateTone ? {
     enable = false;
-    volume = 0.85;
+    volume = 0.5;
     resolvedSoundFile = null;
   },
 }:

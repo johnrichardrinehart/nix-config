@@ -305,7 +305,7 @@ class AutoSuspendController:
 
         tone = config.get("hibernateTone", {})
         self.tone_enable = bool(tone.get("enable", True))
-        self.tone_volume = float(tone.get("volume", 0.85))
+        self.tone_volume = float(tone.get("volume", 0.5))
         self.tone_sound_file = str(tone.get("resolvedSoundFile") or "")
 
     def now(self) -> float:

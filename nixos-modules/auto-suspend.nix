@@ -146,26 +146,38 @@ let
       exit 0
     fi
 
-    if [ -S "/run/user/$uid/pipewire-0" ]; then
-      ${pkgs.coreutils}/bin/timeout ${toString cfg.hibernateTone.timeoutSeconds} \
-        ${pkgs.util-linux}/bin/runuser --user "$username" -- \
-        ${pkgs.coreutils}/bin/env XDG_RUNTIME_DIR="/run/user/$uid" \
-        ${pkgs.pipewire}/bin/pw-play \
-        --media-role=Notification \
-        --volume="$volume" \
-        "$sound_file" >/dev/null 2>&1 || true
-    elif [ -S "/run/user/$uid/pulse/native" ]; then
-      pulse_volume=$(${pkgs.gawk}/bin/awk -v v="$volume" 'BEGIN {
-        if (v < 0) v = 0;
-        if (v > 1) v = 1;
-        printf "%d", int(v * 65536 + 0.5)
-      }')
-      ${pkgs.coreutils}/bin/timeout ${toString cfg.hibernateTone.timeoutSeconds} \
-        ${pkgs.util-linux}/bin/runuser --user "$username" -- \
-        ${pkgs.coreutils}/bin/env XDG_RUNTIME_DIR="/run/user/$uid" \
-        ${pkgs.pulseaudio}/bin/paplay \
-        --volume="$pulse_volume" \
-        "$sound_file" >/dev/null 2>&1 || true
+    runtime_dir="/run/user/$uid"
+    if [ ! -S "$runtime_dir/pipewire-0" ] && [ ! -S "$runtime_dir/pulse/native" ]; then
+      exit 0
+    fi
+
+    play_args=(
+      ${pkgs.python3}/bin/python3
+      ${./auto-suspend/play_tone.py}
+      "$sound_file"
+      --volume "$volume"
+      --timeout ${toString cfg.hibernateTone.timeoutSeconds}
+      ${if cfg.hibernateTone.forceSpeakers then "--force-speakers" else "--no-force-speakers"}
+      ${if cfg.hibernateTone.unmute then "--unmute" else "--no-unmute"}
+      --runtime-dir "$runtime_dir"
+      --pactl ${pkgs.pulseaudio}/bin/pactl
+      --pw-play ${pkgs.pipewire}/bin/pw-play
+      --paplay ${pkgs.pulseaudio}/bin/paplay
+    )
+    ${lib.optionalString (cfg.hibernateTone.sinkName != null) ''
+      play_args+=(--sink ${lib.escapeShellArg cfg.hibernateTone.sinkName})
+    ''}
+    ${lib.optionalString (cfg.hibernateTone.portName != null) ''
+      play_args+=(--port ${lib.escapeShellArg cfg.hibernateTone.portName})
+    ''}
+
+    if [ "$(${pkgs.coreutils}/bin/id -u)" = "$uid" ]; then
+      ${pkgs.coreutils}/bin/env XDG_RUNTIME_DIR="$runtime_dir" \
+        "''${play_args[@]}" >/dev/null 2>&1 || true
+    else
+      ${pkgs.util-linux}/bin/runuser --user "$username" -- \
+        ${pkgs.coreutils}/bin/env XDG_RUNTIME_DIR="$runtime_dir" \
+        "''${play_args[@]}" >/dev/null 2>&1 || true
     fi
   '';
 
@@ -595,8 +607,49 @@ in
 
       volume = lib.mkOption {
         type = lib.types.number;
-        default = 0.85;
-        description = "Playback stream volume from 0.0 (silent) to 1.0 (full scale).";
+        default = 0.5;
+        description = ''
+          Target playback volume from 0.0 (silent) to 1.0 (full scale).
+          When `unmute` is enabled, this sets the target sink volume for
+          playback and restores the prior sink volume afterward.
+        '';
+      };
+
+      forceSpeakers = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Route playback to the built-in speaker sink and speaker port.
+          Restores any changed card profile and active sink port afterward.
+        '';
+      };
+
+      unmute = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Unmute the target sink and set its volume to `volume` during
+          playback. Restores the prior mute state and volume afterward.
+        '';
+      };
+
+      sinkName = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = ''
+          Optional PipeWire or PulseAudio sink name for tone playback.
+          When null, `forceSpeakers` auto-detects the built-in speaker sink.
+        '';
+      };
+
+      portName = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = ''
+          Optional sink port name to activate during playback, such as
+          `analog-output-speaker`. When null, `forceSpeakers` selects the
+          speaker port automatically.
+        '';
       };
 
       timeoutSeconds = lib.mkOption {
