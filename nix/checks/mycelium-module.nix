@@ -48,8 +48,7 @@ let
         ];
         peerSshPorts = [
           "22"
-          "2222"
-          "8022"
+          "2200"
         ];
         allowPeerHTTPS = true;
       };
@@ -209,7 +208,7 @@ pkgs.runCommand "mycelium-module"
             return identity == group and ((not custom and proto == 'icmp') or (proto, port) in paths)
         if identity in lighthouses:
             return proto == 'icmp' or (proto, port) in [('tcp', 22), ('udp', 53), ('tcp', 53), ('tcp', 443)]
-        ports = [22, 2222, 8022, 443] if custom else [22]
+        ports = [22, 2200, 443] if custom else [22, 2222, 8022]
         return identity == group and (proto == 'icmp' or (proto == 'tcp' and port in ports))
 
     check_policy('peer', cases['peer'], peer_policy)
