@@ -26,12 +26,12 @@ let
     niri = config.programs.niri.package;
   };
 
-  niriRevision = "ef54ab5421d13ffed2b5fc1f0308998cac4808d0";
+  niriRevision = "7aa0d0ea570a4d71cc709586a0a709ea9ca97a3a";
   niriSource = pkgs.fetchFromGitHub {
     owner = "niri-wm";
     repo = "niri";
     rev = niriRevision;
-    hash = "sha256-3jkICUcmdHc2jpQDCOlYcOa+6yN+FYB3KXZYkt5oCKU=";
+    hash = "sha256-2uvZTp5pwgpG3MCqQQl69zBYPCsHLIHUr9d50CXeThU=";
   };
   niriPatches = [
     ./0000-version-report-downstream-patches.patch
@@ -55,7 +55,7 @@ let
       name = "${old.pname}-${old.version}";
       src = niriSource;
       patches = (old.cargoPatches or [ ]) ++ niriPatches;
-      hash = "sha256-b8/M+33aeufpzMq5twHTAv6YQQb3smDlrBTMCD2vi2U=";
+      hash = "sha256-2k6yIjvGzC7qdWgtYaU3kbrqQ6Z5WvsuYoF9ywBAjVA=";
     };
     env = (old.env or { }) // {
       NIRI_BUILD_COMMIT = niriRevision;
@@ -647,7 +647,7 @@ in
         pkgs.brightnessctl
         cliphist-picker
         pkgs.dev.johnrinehart.cliphist-master
-        pkgs.dev.johnrinehart.fuzzel_1_15_0
+        pkgs.fuzzel
         pkgs.grim
         pkgs.awww
         pkgs.satty
@@ -666,7 +666,7 @@ in
     environment.etc."niri/config.kdl".source =
       let
         fuzzelDmenu = pkgs.dev.johnrinehart.fuzzel-dmenu.override {
-          fuzzel = pkgs.dev.johnrinehart.fuzzel_1_15_0;
+          inherit (pkgs) fuzzel;
           niri = config.programs.niri.package;
         };
         niriBase = pkgs.replaceVarsWith {
@@ -783,7 +783,7 @@ in
     environment.etc."mako/config".source =
       (pkgs.replaceVars ./mako.conf {
         adwaita_icons = "${pkgs.adwaita-icon-theme}/share/icons/Adwaita";
-        gnome_icons = "${pkgs.gnome-icon-theme}/share/icons/gnome";
+        adwaita_legacy_icons = "${pkgs.adwaita-icon-theme-legacy}/share/icons/AdwaitaLegacy";
       }).overrideAttrs
         (_: {
           checkPhase = null;
@@ -868,18 +868,19 @@ in
     # lock screen hangs, even after PAM succeeds. face-scan-key sends SIGUSR2
     # as a scan ends, right when PAM finishes and hyprlock redraws.
     # hyprwm/hyprlock#1062, an open pull request, defers the update to the main
-    # loop through a self-pipe. It does not apply to 0.9.5, so build 0.9.7. The
-    # overlay covers programs.hyprlock and home-manager's pkgs.hyprlock alike.
-    # Drop the patch once a release includes the fix.
+    # loop through a self-pipe. Build 0.9.8 for its fingerprint PAM and session
+    # lock fixes while carrying #1062. The overlay covers programs.hyprlock and
+    # home-manager's pkgs.hyprlock alike. Drop the patch once a release includes
+    # the fix.
     nixpkgs.overlays = [
       (_final: prev: {
         hyprlock = prev.hyprlock.overrideAttrs (old: {
-          version = "0.9.7";
+          version = "0.9.8";
           src = prev.fetchFromGitHub {
             owner = "hyprwm";
             repo = "hyprlock";
-            tag = "v0.9.7";
-            hash = "sha256-P8pBEk0fKsYlWfYe/Qrt1ovGa5fPSFlqRPn2D3nMV6w=";
+            tag = "v0.9.8";
+            hash = "sha256-WThhHVl6eX0SmxjV92xJUT1MiBNipxImnSfWAyiVKy4=";
           };
           patches = (old.patches or [ ]) ++ [
             # https://github.com/hyprwm/hyprlock/pull/1062

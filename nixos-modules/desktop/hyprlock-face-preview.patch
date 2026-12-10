@@ -136,10 +136,11 @@ index dbff082..d9b4c7c 100644
          processTimers();
      }
  
-@@ -546,12 +584,20 @@ void CHyprlock::run() {
+@@ -546,13 +584,21 @@ void CHyprlock::run() {
      pthread_kill(pollThr.native_handle(), SIGRTMIN);
  
-     g_pAuth->terminate();
+     if (g_pAuth)
+         g_pAuth->terminate();
 +    CFacePreview::shutdownStream();
  
      // Wait for threads to exit before destroying globals to prevent

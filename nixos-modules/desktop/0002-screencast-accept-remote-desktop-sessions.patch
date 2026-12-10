@@ -1,4 +1,4 @@
-From 360597ef8ef95322a88d3d539ae149bce53189ed Mon Sep 17 00:00:00 2001
+From 3f159853f29397860771bc05f734b5de69e5de04 Mon Sep 17 00:00:00 2001
 From: John Rinehart <john@johnrinehart.com>
 Date: Thu, 15 Oct 2026 13:37:06 -0400
 Subject: [PATCH] dbus: accept remote desktop screencast sessions

@@ -29,14 +29,14 @@ _: {
           # The fork's software-egl-opt-in branch carries it on top of niri main.
           (prev.fetchpatch2 {
             name = "render-allow-software-rendering-as-last-resort.patch";
-            url = "https://github.com/johnrichardrinehart/niri/compare/ef54ab5421d13ffed2b5fc1f0308998cac4808d0...fb088dc113fc6ef09e63ba54850bf838dc24b133.patch?full_index=1";
-            hash = "sha256-sh/5XLHn3P+hCzXagH9/Pso7BQtP3y1wSKmehjV03S4=";
+            url = "https://github.com/johnrichardrinehart/niri/compare/7aa0d0ea570a4d71cc709586a0a709ea9ca97a3a...602696866fa5643c5f138e3e4ffa660ed9f8fba7.patch?full_index=1";
+            hash = "sha256-ffduHhxN2cOra/h5jsBAgUy1Jz11C8CRWwCci8UIIzc=";
           })
           # https://github.com/niri-wm/niri/pull/4614
           (prev.fetchpatch2 {
             name = "tty-honor-configured-node-for-software-egl.patch";
-            url = "https://github.com/johnrichardrinehart/niri/commit/b2944652a5ef2e45e9b1b2cf2b89508dda5a82ef.patch?full_index=1";
-            hash = "sha256-skzt6myFtWfUmvxwbFhaU0bTL5V0Gcy8QCrd+X/mgdA=";
+            url = "https://github.com/johnrichardrinehart/niri/commit/98741d70361a032e1c9980b5d354d0bab0ba212e.patch?full_index=1";
+            hash = "sha256-iXFFBMSRvNDWGTtIBFtB+VRzOJCngJ8kI1OxqRh/hpM=";
           })
         ];
       });

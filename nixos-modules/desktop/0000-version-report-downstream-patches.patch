@@ -1,4 +1,4 @@
-From 005ca4d86ee33353e746e48de3afddef74b9d049 Mon Sep 17 00:00:00 2001
+From 80f9a3db411e7abac5dbba9b41c5dd373729b0d7 Mon Sep 17 00:00:00 2001
 From: John Rinehart <johnrichardrinehart@gmail.com>
 Date: Thu, 15 Oct 2026 13:37:06 -0400
 Subject: [PATCH] version: report downstream patches
@@ -14,7 +14,7 @@ Distributions can list the applied patches there.
  1 file changed, 18 insertions(+), 12 deletions(-)
 
 diff --git a/src/utils/mod.rs b/src/utils/mod.rs
-index 6d513eb6..fb4366c4 100644
+index f9c3522f..aeaccc17 100644
 --- a/src/utils/mod.rs
 +++ b/src/utils/mod.rs
 @@ -142,22 +142,28 @@ impl ResizeEdge {

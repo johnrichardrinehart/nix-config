@@ -1,4 +1,4 @@
-From 82a3d93d96625555a0ac5a7c40600f9091241160 Mon Sep 17 00:00:00 2001
+From 2f36f2b6fb2fcdbc91b6d529b790667ba2971949 Mon Sep 17 00:00:00 2001
 From: John Rinehart <johnrichardrinehart@gmail.com>
 Date: Fri, 9 Oct 2026 21:47:56 -0400
 Subject: [PATCH] input: support per-device keyboard settings
@@ -11,13 +11,13 @@ Accept named keyboard sections and merge matching settings over the
 default. Switch the seat keymap when the active input device changes.
 Cache libinput resolutions and clear them on removal or config reload.
 ---
- docs/wiki/Configuration:-Input.md |  33 +++++++-
- niri-config/src/input.rs          |  38 +++++++--
- niri-config/src/lib.rs            |  44 +++++++++++
+ docs/wiki/Configuration:-Input.md |  33 ++++++-
+ niri-config/src/input.rs          |  38 ++++++--
+ niri-config/src/lib.rs            |  44 ++++++++++
  src/dbus/freedesktop_a11y.rs      |   4 +-
- src/input/mod.rs                  |  45 ++++++++++-
- src/niri.rs                       | 126 ++++++++++++++++++++----------
- 6 files changed, 234 insertions(+), 56 deletions(-)
+ src/input/mod.rs                  |  45 +++++++++-
+ src/niri.rs                       | 141 +++++++++++++++++++-----------
+ 6 files changed, 242 insertions(+), 63 deletions(-)
 
 diff --git a/docs/wiki/Configuration:-Input.md b/docs/wiki/Configuration:-Input.md
 index f8289de7..2d02eb78 100644
@@ -153,7 +153,7 @@ index fd049b21..79e228eb 100644
      pub xkb: Option<Xkb>,
      #[knuffel(child, unwrap(argument))]
 diff --git a/niri-config/src/lib.rs b/niri-config/src/lib.rs
-index 96334961..a4af6add 100644
+index 057f5640..ae62ad0f 100644
 --- a/niri-config/src/lib.rs
 +++ b/niri-config/src/lib.rs
 @@ -663,6 +663,49 @@ mod tests {
@@ -215,10 +215,10 @@ index 96334961..a4af6add 100644
                      off: false,
                      tap: true,
 diff --git a/src/dbus/freedesktop_a11y.rs b/src/dbus/freedesktop_a11y.rs
-index 74cb7da2..00077c9f 100644
+index be212931..ef3e0d0f 100644
 --- a/src/dbus/freedesktop_a11y.rs
 +++ b/src/dbus/freedesktop_a11y.rs
-@@ -652,8 +652,8 @@ impl State {
+@@ -651,8 +651,8 @@ impl State {
              (mods, keysym, unichar)
          });
  
@@ -230,10 +230,10 @@ index 74cb7da2..00077c9f 100644
  
          let Some(manager) = &self.niri.a11y_manager else {
 diff --git a/src/input/mod.rs b/src/input/mod.rs
-index 857f841f..4f76b9c5 100644
+index 0c61fb5d..5f072dbb 100644
 --- a/src/input/mod.rs
 +++ b/src/input/mod.rs
-@@ -298,6 +298,10 @@ impl State {
+@@ -301,6 +301,10 @@ impl State {
              InputEvent::DeviceRemoved { device } => {
                  self.niri.touch.remove(device);
                  self.niri.tablets.remove(device);
@@ -244,7 +244,7 @@ index 857f841f..4f76b9c5 100644
                  self.niri.devices.remove(device);
              }
              _ => (),
-@@ -466,6 +470,7 @@ impl State {
+@@ -469,6 +473,7 @@ impl State {
          // Restore the real keymap if required (the virtual keyboard uses its own one).
          if virtual_keyboard.is_none() {
              self.restore_configured_keymap();
@@ -252,7 +252,7 @@ index 857f841f..4f76b9c5 100644
          }
  
          // Keys from a virtual keyboard are tracked separately from the physical
-@@ -782,6 +787,42 @@ impl State {
+@@ -819,6 +824,42 @@ impl State {
          }
      }
  
@@ -292,10 +292,10 @@ index 857f841f..4f76b9c5 100644
 +        }
 +    }
 +
-     fn start_key_repeat(&mut self, bind: Bind) {
+     fn start_bind_repeat(&mut self, bind: Bind) {
          if !bind.repeat {
              return;
-@@ -792,9 +833,7 @@ impl State {
+@@ -829,9 +870,7 @@ impl State {
              self.niri.event_loop.remove(token);
          }
  
@@ -307,10 +307,10 @@ index 857f841f..4f76b9c5 100644
          if repeat_rate == 0 {
              return;
 diff --git a/src/niri.rs b/src/niri.rs
-index 1bb35d29..414efd2f 100644
+index 5fe36126..b0687a08 100644
 --- a/src/niri.rs
 +++ b/src/niri.rs
-@@ -292,6 +292,9 @@ pub struct Niri {
+@@ -298,6 +298,9 @@ pub struct Niri {
      /// Runtime toggle for touchpad disabled state (combined with config.touchpad.off).
      pub touchpad_disabled_by_toggle: bool,
  
@@ -320,7 +320,7 @@ index 1bb35d29..414efd2f 100644
      pub devices: HashSet<input::Device>,
      pub tablets: HashMap<input::Device, TabletData>,
      pub touch: HashSet<input::Device>,
-@@ -1531,7 +1534,7 @@ impl State {
+@@ -1555,7 +1558,7 @@ impl State {
                  }
              }
  
@@ -329,7 +329,7 @@ index 1bb35d29..414efd2f 100644
                  let current_layout = keyboard.with_xkb_state(self, |context| {
                      let xkb = context.xkb().lock().unwrap();
                      xkb.active_layout()
-@@ -1598,16 +1601,39 @@ impl State {
+@@ -1622,16 +1625,39 @@ impl State {
          }
      }
  
@@ -371,7 +371,7 @@ index 1bb35d29..414efd2f 100644
      }
  
      /// Returns the keyboard state to restore after replacing the seat's keymap (which resets it).
-@@ -1693,31 +1719,51 @@ impl State {
+@@ -1717,31 +1743,60 @@ impl State {
          }
      }
  
@@ -391,7 +391,6 @@ index 1bb35d29..414efd2f 100644
 -                warn!("error loading xkb_file: {err:?}");
 -            } else {
 -                set_xkb_config = false;
--            }
 +    /// Switches the seat keyboard to `keyboard_config`.
 +    ///
 +    /// Returns `false` if the xkb keymap fails to load. The seat then keeps its previous settings.
@@ -399,16 +398,12 @@ index 1bb35d29..414efd2f 100644
 +        let current = &self.niri.current_keyboard;
 +        if keyboard_config == *current {
 +            return true;
-         }
- 
--        if set_xkb_config {
--            // If xkb is unset in the niri config, use settings from locale1.
--            if xkb == Xkb::default() {
--                trace!("using xkb from locale1");
--                xkb = self.niri.xkb_from_locale1.clone().unwrap_or_default();
++        }
++
 +        let xkb_changed = keyboard_config.xkb != current.xkb;
-+        let repeat_changed = keyboard_config.repeat_rate != current.repeat_rate
-+            || keyboard_config.repeat_delay != current.repeat_delay;
++        let repeat_rate_changed = keyboard_config.repeat_rate != current.repeat_rate;
++        let repeat_changed =
++            repeat_rate_changed || keyboard_config.repeat_delay != current.repeat_delay;
 +        let numlock_changed = keyboard_config.numlock != current.numlock;
 +
 +        if xkb_changed {
@@ -416,31 +411,44 @@ index 1bb35d29..414efd2f 100644
 +                return false;
              }
 +            self.ipc_keyboard_layouts_changed();
-+        }
+         }
  
--            self.set_xkb_config(xkb.to_xkb_config());
+-        if set_xkb_config {
+-            // If xkb is unset in the niri config, use settings from locale1.
+-            if xkb == Xkb::default() {
+-                trace!("using xkb from locale1");
+-                xkb = self.niri.xkb_from_locale1.clone().unwrap_or_default();
 +        if repeat_changed {
 +            let keyboard = self.niri.seat.get_keyboard().unwrap();
 +            keyboard.change_repeat_info(
 +                keyboard_config.repeat_rate.into(),
 +                keyboard_config.repeat_delay.into(),
 +            );
-         }
++
++            if repeat_rate_changed {
++                // Stop ongoing key repeat if any. The user may have disabled key repeat.
++                if let Some(token) = self.niri.bind_repeat_timer.take() {
++                    self.niri.event_loop.remove(token);
++                }
++                self.niri.key_repeat.stop();
+             }
++        }
  
--        self.ipc_keyboard_layouts_changed();
+-            self.set_xkb_config(xkb.to_xkb_config());
 +        if numlock_changed {
 +            self.restore_keyboard_state(SavedKeyboardState {
 +                num_lock: Some(keyboard_config.numlock),
 +                ..Default::default()
 +            });
-+        }
-+
+         }
+ 
+-        self.ipc_keyboard_layouts_changed();
 +        self.niri.current_keyboard = keyboard_config;
 +        true
      }
  
      pub fn reload_config(&mut self, config: Result<Config, ()>) {
-@@ -1767,7 +1813,7 @@ impl State {
+@@ -1791,7 +1846,7 @@ impl State {
  
          *CHILD_ENV.write().unwrap() = mem::take(&mut config.environment);
  
@@ -449,7 +457,7 @@ index 1bb35d29..414efd2f 100644
          let mut libinput_config_changed = false;
          let mut output_config_changed = false;
          let mut preserved_output_config = None;
-@@ -1792,20 +1838,13 @@ impl State {
+@@ -1816,28 +1871,13 @@ impl State {
                  .set_host_cursor_visible(config.debug.nested_show_host_cursor);
          }
  
@@ -470,13 +478,21 @@ index 1bb35d29..414efd2f 100644
 -                config.input.keyboard.repeat_rate.into(),
 -                config.input.keyboard.repeat_delay.into(),
 -            );
+-
+-            if config.input.keyboard.repeat_rate != old_config.input.keyboard.repeat_rate {
+-                // Stop ongoing key repeat if any. The user may have disabled key repeat.
+-                if let Some(token) = self.niri.bind_repeat_timer.take() {
+-                    self.niri.event_loop.remove(token);
+-                }
+-                self.niri.key_repeat.stop();
+-            }
 +            self.niri.active_keyboard_device = None;
 +            self.niri.keyboard_device_cache.clear();
 +            reload_keyboard = Some(config.input.keyboard.clone());
          }
  
          if config.input.touchpad != old_config.input.touchpad
-@@ -1931,9 +1970,9 @@ impl State {
+@@ -1963,9 +2003,9 @@ impl State {
          // Release the borrow.
          drop(old_config);
  
@@ -489,7 +505,7 @@ index 1bb35d29..414efd2f 100644
          }
  
          if libinput_config_changed {
-@@ -2554,12 +2593,9 @@ impl State {
+@@ -2600,12 +2640,9 @@ impl State {
          trace!("locale1 xkb settings changed: {xkb:?}");
          let xkb = self.niri.xkb_from_locale1.insert(xkb);
  
@@ -505,7 +521,7 @@ index 1bb35d29..414efd2f 100644
          }
  
          let xkb = xkb.clone();
-@@ -2606,6 +2642,7 @@ impl Niri {
+@@ -2652,6 +2689,7 @@ impl Niri {
          let display_handle = display.handle();
          let config_ = config.borrow();
          let config_file_output_config = config_.outputs.clone();
@@ -513,8 +529,8 @@ index 1bb35d29..414efd2f 100644
  
          let mut animation_clock = Clock::default();
  
-@@ -2894,6 +2931,9 @@ impl Niri {
-             is_lid_closed: false,
+@@ -2963,6 +3001,9 @@ impl Niri {
+             ignore_power_key_until: None,
              touchpad_disabled_by_toggle: false,
  
 +            current_keyboard,

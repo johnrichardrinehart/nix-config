@@ -1,4 +1,4 @@
-From 0fcc0758e057bd1d5f00e89ce6482be171971528 Mon Sep 17 00:00:00 2001
+From 33e96faa1df172c370b2756d56253cb66274b174 Mon Sep 17 00:00:00 2001
 From: John Rinehart <johnrichardrinehart@gmail.com>
 Date: Fri, 10 Jul 2026 13:43:58 -0400
 Subject: [PATCH] Let each Overview action narrow its output scope
@@ -50,10 +50,10 @@ index f9bb94a3..b60794bf 100644
  
  - Mouse: left click and drag windows to move them, right click and drag to scroll workspaces left/right, scroll to switch workspaces (no holding Mod required).
 diff --git a/niri-config/src/binds.rs b/niri-config/src/binds.rs
-index 8cef8a8a..19dc7b55 100644
+index a172ec53..8f721121 100644
 --- a/niri-config/src/binds.rs
 +++ b/niri-config/src/binds.rs
-@@ -517,8 +517,8 @@ pub enum Action {
+@@ -538,8 +538,8 @@ pub enum Action {
      ClearDynamicCastTarget,
      #[knuffel(skip)]
      StopCast(u64),
@@ -64,7 +64,7 @@ index 8cef8a8a..19dc7b55 100644
      CloseOverview,
      #[knuffel(skip)]
      ToggleWindowUrgent(u64),
-@@ -892,8 +892,8 @@ impl From<niri_ipc::Action> for Action {
+@@ -937,8 +937,8 @@ impl From<niri_ipc::Action> for Action {
              }
              niri_ipc::Action::ClearDynamicCastTarget {} => Self::ClearDynamicCastTarget,
              niri_ipc::Action::StopCast { session_id } => Self::StopCast(session_id),
@@ -76,7 +76,7 @@ index 8cef8a8a..19dc7b55 100644
              niri_ipc::Action::ToggleWindowUrgent { id } => Self::ToggleWindowUrgent(id),
              niri_ipc::Action::SetWindowUrgent { id } => Self::SetWindowUrgent(id),
 diff --git a/niri-config/src/lib.rs b/niri-config/src/lib.rs
-index 767794dd..96334961 100644
+index a89ee6e9..057f5640 100644
 --- a/niri-config/src/lib.rs
 +++ b/niri-config/src/lib.rs
 @@ -646,6 +646,23 @@ mod tests {
@@ -121,7 +121,7 @@ index 767794dd..96334961 100644
              }
          ));
      }
-@@ -2805,7 +2822,9 @@ mod tests {
+@@ -2807,7 +2824,9 @@ mod tests {
                              ),
                          },
                          action: Release(
@@ -133,10 +133,10 @@ index 767794dd..96334961 100644
                          repeat: false,
                          pass_through: None,
 diff --git a/niri-ipc/src/lib.rs b/niri-ipc/src/lib.rs
-index 27abf711..7862a8d5 100644
+index aaa788f6..4a5a65be 100644
 --- a/niri-ipc/src/lib.rs
 +++ b/niri-ipc/src/lib.rs
-@@ -1072,9 +1072,25 @@ pub enum Action {
+@@ -1161,9 +1161,25 @@ pub enum Action {
          session_id: u64,
      },
      /// Toggle (open/close) the Overview.
@@ -165,10 +165,10 @@ index 27abf711..7862a8d5 100644
      CloseOverview {},
      /// Toggle urgent status of a window.
 diff --git a/src/input/mod.rs b/src/input/mod.rs
-index ce29160a..857f841f 100644
+index 168cbc04..0c61fb5d 100644
 --- a/src/input/mod.rs
 +++ b/src/input/mod.rs
-@@ -2605,12 +2605,12 @@ impl State {
+@@ -2750,12 +2750,12 @@ impl State {
              Action::StopCast(session_id) => {
                  self.niri.stop_cast(CastSessionId::from(session_id));
              }
@@ -185,7 +185,7 @@ index ce29160a..857f841f 100644
                      self.niri.queue_redraw_all();
                  }
              }
-@@ -3001,7 +3001,7 @@ impl State {
+@@ -3271,7 +3271,7 @@ impl State {
                      .with_grab(|_, grab| grab_allows_hot_corner(grab))
                      .unwrap_or(true)
              {
@@ -194,7 +194,7 @@ index ce29160a..857f841f 100644
              }
              self.niri.pointer_inside_hot_corner = true;
          }
-@@ -3092,7 +3092,7 @@ impl State {
+@@ -3365,7 +3365,7 @@ impl State {
                      .with_grab(|_, grab| grab_allows_hot_corner(grab))
                      .unwrap_or(true)
              {
@@ -203,7 +203,7 @@ index ce29160a..857f841f 100644
              }
              self.niri.pointer_inside_hot_corner = true;
          }
-@@ -5880,8 +5880,8 @@ fn hardcoded_overview_binds<'a>() -> impl Iterator<Item = &'a Bind> + Clone {
+@@ -6193,8 +6193,8 @@ fn hardcoded_overview_binds<'a>() -> impl Iterator<Item = &'a Bind> + Clone {
      }
  
      const BINDS: &[Bind] = &[
@@ -214,7 +214,7 @@ index ce29160a..857f841f 100644
          bind(Keysym::Left, Action::FocusColumnLeft, true),
          bind(Keysym::Right, Action::FocusColumnRight, true),
          bind(Keysym::Up, Action::FocusWindowOrWorkspaceUp, true),
-@@ -6075,7 +6075,7 @@ mod tests {
+@@ -6388,7 +6388,7 @@ mod tests {
              bind(
                  Trigger::Keysym(Keysym::Super_L),
                  Modifiers::empty(),
@@ -224,10 +224,10 @@ index ce29160a..857f841f 100644
          ]);
  
 diff --git a/src/layout/mod.rs b/src/layout/mod.rs
-index f21367c4..fcb7b7d5 100644
+index 9ea43591..f9d8b089 100644
 --- a/src/layout/mod.rs
 +++ b/src/layout/mod.rs
-@@ -371,6 +371,8 @@ pub struct Layout<W: LayoutElement> {
+@@ -370,6 +370,8 @@ pub struct Layout<W: LayoutElement> {
      overview_open: bool,
      /// The overview zoom progress.
      overview_progress: Option<OverviewProgress>,
@@ -236,7 +236,7 @@ index f21367c4..fcb7b7d5 100644
      /// Configurable properties of the layout.
      options: Rc<Options>,
  }
-@@ -728,6 +730,7 @@ impl<W: LayoutElement> Layout<W> {
+@@ -727,6 +729,7 @@ impl<W: LayoutElement> Layout<W> {
              update_render_elements_time: Duration::ZERO,
              overview_open: false,
              overview_progress: None,
@@ -244,7 +244,7 @@ index f21367c4..fcb7b7d5 100644
              options: Rc::new(options),
          }
      }
-@@ -753,6 +756,7 @@ impl<W: LayoutElement> Layout<W> {
+@@ -752,6 +755,7 @@ impl<W: LayoutElement> Layout<W> {
              update_render_elements_time: Duration::ZERO,
              overview_open: false,
              overview_progress: None,
@@ -252,7 +252,7 @@ index f21367c4..fcb7b7d5 100644
              options: opts,
          }
      }
-@@ -834,7 +838,7 @@ impl<W: LayoutElement> Layout<W> {
+@@ -833,7 +837,7 @@ impl<W: LayoutElement> Layout<W> {
  
                  let ws_id_to_activate = self.last_active_workspace_id.remove(&output.name());
  
@@ -261,7 +261,7 @@ index f21367c4..fcb7b7d5 100644
                      output,
                      workspaces,
                      ws_id_to_activate,
-@@ -842,8 +846,6 @@ impl<W: LayoutElement> Layout<W> {
+@@ -841,8 +845,6 @@ impl<W: LayoutElement> Layout<W> {
                      self.options.clone(),
                      layout_config,
                  );
@@ -270,7 +270,7 @@ index f21367c4..fcb7b7d5 100644
                  monitors.push(monitor);
  
                  MonitorSet::Normal {
-@@ -855,7 +857,7 @@ impl<W: LayoutElement> Layout<W> {
+@@ -854,7 +856,7 @@ impl<W: LayoutElement> Layout<W> {
              MonitorSet::NoOutputs { workspaces } => {
                  let ws_id_to_activate = self.last_active_workspace_id.remove(&output.name());
  
@@ -279,7 +279,7 @@ index f21367c4..fcb7b7d5 100644
                      output,
                      workspaces,
                      ws_id_to_activate,
-@@ -863,16 +865,14 @@ impl<W: LayoutElement> Layout<W> {
+@@ -862,16 +864,14 @@ impl<W: LayoutElement> Layout<W> {
                      self.options.clone(),
                      layout_config,
                  );
@@ -298,7 +298,7 @@ index f21367c4..fcb7b7d5 100644
      }
  
      pub fn remove_output(&mut self, output: &Output) {
-@@ -2565,11 +2565,17 @@ impl<W: LayoutElement> Layout<W> {
+@@ -2662,11 +2662,17 @@ impl<W: LayoutElement> Layout<W> {
                  "monitor base options must be synchronized with layout"
              );
  
@@ -321,7 +321,7 @@ index f21367c4..fcb7b7d5 100644
  
              monitor.verify_invariants();
  
-@@ -2755,10 +2761,11 @@ impl<W: LayoutElement> Layout<W> {
+@@ -2852,10 +2858,11 @@ impl<W: LayoutElement> Layout<W> {
              }
          }
  
@@ -334,7 +334,7 @@ index f21367c4..fcb7b7d5 100644
                      mon.advance_animations();
                  }
              }
-@@ -2856,7 +2863,17 @@ impl<W: LayoutElement> Layout<W> {
+@@ -2953,7 +2960,17 @@ impl<W: LayoutElement> Layout<W> {
                  let is_active = self.is_active
                      && idx == *active_monitor_idx
                      && !matches!(self.interactive_move, Some(InteractiveMoveState::Moving(_)));
@@ -353,7 +353,7 @@ index f21367c4..fcb7b7d5 100644
                  mon.update_render_elements(is_active);
              }
          }
-@@ -3792,6 +3809,7 @@ impl<W: LayoutElement> Layout<W> {
+@@ -3894,6 +3911,7 @@ impl<W: LayoutElement> Layout<W> {
  
      pub fn overview_gesture_begin(&mut self) {
          self.overview_open = true;
@@ -361,7 +361,7 @@ index f21367c4..fcb7b7d5 100644
  
          let value = self.overview_progress.take().map_or(0., |p| p.value());
          let gesture = OverviewGesture {
-@@ -4654,18 +4672,45 @@ impl<W: LayoutElement> Layout<W> {
+@@ -4752,18 +4770,45 @@ impl<W: LayoutElement> Layout<W> {
      }
  
      pub fn set_monitors_overview_state(&mut self) {
@@ -412,7 +412,7 @@ index f21367c4..fcb7b7d5 100644
  
          let from = self.overview_progress.take().map_or(0., |p| p.value());
          let to = if self.overview_open { 1. } else { 0. };
-@@ -4681,12 +4726,12 @@ impl<W: LayoutElement> Layout<W> {
+@@ -4779,12 +4824,12 @@ impl<W: LayoutElement> Layout<W> {
          self.set_monitors_overview_state();
      }
  
@@ -427,7 +427,7 @@ index f21367c4..fcb7b7d5 100644
          true
      }
  
-@@ -4695,7 +4740,7 @@ impl<W: LayoutElement> Layout<W> {
+@@ -4793,7 +4838,7 @@ impl<W: LayoutElement> Layout<W> {
              return false;
          }
  
@@ -436,7 +436,7 @@ index f21367c4..fcb7b7d5 100644
          true
      }
  
-@@ -4704,7 +4749,7 @@ impl<W: LayoutElement> Layout<W> {
+@@ -4802,7 +4847,7 @@ impl<W: LayoutElement> Layout<W> {
          if let Some(mon) = self.active_monitor() {
              mon.activate_workspace_with_anim_config(ws_idx, Some(config));
          }
@@ -446,10 +446,10 @@ index f21367c4..fcb7b7d5 100644
  
      pub fn start_open_animation_for_window(&mut self, window: &W::Id) {
 diff --git a/src/layout/tests.rs b/src/layout/tests.rs
-index 8ab779a0..0f1d715d 100644
+index 141ebf9b..220d62ca 100644
 --- a/src/layout/tests.rs
 +++ b/src/layout/tests.rs
-@@ -1677,7 +1677,7 @@ impl Op {
+@@ -1715,7 +1715,7 @@ impl Op {
                  layout.interactive_resize_end(&window);
              }
              Op::ToggleOverview => {
@@ -458,7 +458,7 @@ index 8ab779a0..0f1d715d 100644
              }
              Op::UpdateConfig { layout_config } => {
                  let options = Options {
-@@ -4338,6 +4338,41 @@ fn expel_pending_left_from_fullscreen_tabbed_column() {
+@@ -4637,6 +4637,41 @@ fn expel_pending_left_from_fullscreen_tabbed_column() {
      check_ops(ops);
  }
  
@@ -514,7 +514,7 @@ index 8f817402..5ed014ca 100644
      // Spawn a None->OnDemand layer surface (no automatic keyboard focus).
      let layer = f.client(id).create_layer(None, Layer::Overlay, "");
 diff --git a/src/ui/hotkey_overlay.rs b/src/ui/hotkey_overlay.rs
-index 9cb3e2bb..48619853 100644
+index 03a0d4a2..219f860b 100644
 --- a/src/ui/hotkey_overlay.rs
 +++ b/src/ui/hotkey_overlay.rs
 @@ -289,7 +289,7 @@ fn collect_actions(config: &Config) -> Vec<&Action> {
