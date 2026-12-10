@@ -3,6 +3,7 @@
 # passes the account in GH_UPLOAD_LOGIN, GH_UPLOAD_PASSWORD and GH_UPLOAD_TOTP_SECRET;
 # see the header of gh-upload-script.sh.
 {
+  bash,
   coreutils,
   curl,
   file,
@@ -31,6 +32,7 @@ let
     python3
   ];
   script = (writeScriptBin name (builtins.readFile ./gh-upload-script.sh)).overrideAttrs (old: {
+    buildInputs = (old.buildInputs or [ ]) ++ [ bash ];
     buildCommand = "${old.buildCommand}\npatchShebangs $out";
   });
 in

@@ -1,6 +1,7 @@
 {
   lib,
   adwaita-icon-theme-legacy,
+  bash,
   coreutils,
   fuzzel,
   jq,
@@ -19,6 +20,7 @@ let
       [ "${adwaita-icon-theme-legacy}/share/icons/AdwaitaLegacy/48x48/legacy/video-display.png" ]
       (builtins.readFile ./niri-cycle-display-mode.sh);
   script = (writeScriptBin pname scriptSource).overrideAttrs (old: {
+    buildInputs = (old.buildInputs or [ ]) ++ [ bash ];
     buildCommand = "${old.buildCommand}\npatchShebangs $out";
   });
   runtimeInputs = [

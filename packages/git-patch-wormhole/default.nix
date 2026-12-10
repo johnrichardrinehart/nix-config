@@ -1,4 +1,5 @@
 {
+  bash,
   coreutils,
   git,
   magic-wormhole-rs,
@@ -18,6 +19,7 @@ let
     zip
   ];
   script = (writeScriptBin name (builtins.readFile ./git-patch-wormhole.sh)).overrideAttrs (old: {
+    buildInputs = (old.buildInputs or [ ]) ++ [ bash ];
     buildCommand = "${old.buildCommand}\npatchShebangs $out";
   });
 in

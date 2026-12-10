@@ -528,6 +528,10 @@ in
       ];
       partOf = [ "graphical-session.target" ];
       requisite = [ "graphical-session.target" ];
+      path = [
+        pkgs.fuzzel
+        pkgs.pavucontrol
+      ];
       serviceConfig = {
         ExecStart = lib.getExe pkgs.waybar;
         Restart = "on-failure";
