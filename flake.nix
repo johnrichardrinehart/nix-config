@@ -66,8 +66,8 @@
       flake = false;
     };
 
-    psi-zig = {
-      url = "github:johnrichardrinehart/psi/zig-rewrite";
+    psi-goose = {
+      url = "github:johnrichardrinehart/psi/goose-rewrite";
       flake = false;
     };
 
