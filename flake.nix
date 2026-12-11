@@ -105,6 +105,11 @@
       url = "github:mic92/sops-nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+
+    vakhta = {
+      url = "git+ssh://git@github.com/johnrichardrinehart/vakhta";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =

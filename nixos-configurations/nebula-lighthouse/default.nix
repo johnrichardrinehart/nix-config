@@ -2,6 +2,7 @@
   inputs,
   lib,
   modulesPath,
+  pkgs,
   ...
 }:
 let
@@ -15,6 +16,7 @@ in
     inputs.self.nixosModules.bluez
     inputs.self.nixosModules.mycelium
     ./disko.nix
+    ./vakhta-stack.nix
   ];
 
   nixpkgs.hostPlatform = "x86_64-linux";
@@ -23,8 +25,27 @@ in
     hostName = "nebula-lighthouse";
     useDHCP = true;
     enableIPv6 = false;
-    firewall.allowedTCPPorts = [ 22 ];
+    nameservers = [
+      "1.1.1.1"
+      "9.9.9.9"
+    ];
+    nftables.enable = true;
+    firewall.allowedTCPPorts = [
+      22
+      80
+      443
+    ];
   };
+
+  # Run latest mainline stable (7.3.8), which fixes CVE-2026-143532 (TCP port
+  # hijack via SO_REUSEPORT bind cache) and recent networking/DRM CVEs.
+  boot.kernelPackages = pkgs.linuxPackages_latest;
+
+  # Droplet has no unprivileged interactive users; remove SUID/polkit attack
+  # surface (also mitigates glibc CVE-2026-136270 and libdbus CVE-2026-143951).
+  security.sudo.enable = false;
+  security.polkit.enable = false;
+  services.do-agent.enable = false;
 
   # The DigitalOcean guest profile enables partition and ext4 growth. Keep
   # both explicit: the 8 GiB image must grow on a 50 GiB Droplet's first boot.
@@ -126,11 +147,22 @@ in
       enable = true;
       name = "lighthouse";
     };
-    # Mobile Nebula sends all queries here when it has no match domains.
-    registry.upstreamResolvers = [
-      "1.1.1.1"
-      "9.9.9.9"
+    firewall.inbound = [
+      {
+        port = "8443";
+        proto = "tcp";
+      }
     ];
+    registry = {
+      # Mobile Nebula sends all queries here when it has no match domains.
+      upstreamResolvers = [
+        "1.1.1.1"
+        "9.9.9.9"
+      ];
+      staticRecords = {
+        vakhta = overlayAddress;
+      };
+    };
   };
 
   system.stateVersion = "26.05";
