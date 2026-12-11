@@ -14,6 +14,10 @@ let
     mkdir -p "$out/bin"
     ln -s "${psiPkg}/bin/psi" "$out/bin/psi-tui"
   '';
+  opensshPqClientPkg = pkgs.callPackage ../packages/openssh-pq-client.nix { };
+  vakhtaRunnerPkg = pkgs.callPackage ../packages/vakhta-runner.nix {
+    vakhtaSrc = inputs.vakhta;
+  };
   rmuxDeckPkg = pkgs.callPackage ../packages/rmux-deck.nix {
     rmuxSrc = inputs.rmux;
     rmuxDeckSrc = inputs.rmux-deck;
@@ -114,6 +118,8 @@ in
     (lib.getBin psiPkg.curl)
     psiPkg
     psiTuiAlias
+    opensshPqClientPkg
+    vakhtaRunnerPkg
     rmuxDeckPkg
     rmuxDeckPkg.rmux
   ];

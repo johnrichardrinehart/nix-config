@@ -17,6 +17,7 @@ inputs: {
         "shotedit"
         "spice-quartz-overlay.nix"
         "spice-vdagent-wayland.nix"
+        "vakhta-runner.nix"
       ];
       isReusablePackage = name: !builtins.elem name configurationPackageEntries;
       packageFiles = lib.filterAttrs (

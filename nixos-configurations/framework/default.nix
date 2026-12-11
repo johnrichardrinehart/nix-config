@@ -73,6 +73,15 @@
     }
   '';
 
+  # Trust short-lived OpenSSH Ed25519 user certificates minted by vakhta's
+  # OpenBao SSH CA so edge runners (uz801-0/uz801-1/uz801-2) can lease direct
+  # Tier 0 Nix builds on framie without static keys or control-plane proxying.
+  dev.johnrinehart.vakhtaSshCa = {
+    enable = true;
+    caPublicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKuW//4/rgkaw+bbEKO5eKlsGVkUcsy/NlQgUoAcBsm2";
+    enableBuilderPrincipal = true;
+  };
+
   environment.systemPackages = [
     pkgs.intel-gpu-tools
     pkgs.dev.johnrinehart.rmux-deck

@@ -78,6 +78,7 @@
     ./lock-before-sleep.nix
     ./niri-resume-reset-outputs.nix
     ./sleep-deadman.nix
+    ./vakhta-ssh-ca.nix
     ./firmware/framework-ec.nix
     ./fonts.nix
     ./git-meld.nix

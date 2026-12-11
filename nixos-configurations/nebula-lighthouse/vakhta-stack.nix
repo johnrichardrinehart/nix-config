@@ -189,16 +189,20 @@ let
         bao secrets enable ssh
         bao write ssh/config/ca \
           generate_signing_key=true \
-          key_type=rsa \
-          key_bits=4096
-        bao write ssh/roles/vakhta-ssh \
-          key_type=ca \
-          algorithm_signer=rsa-sha2-512 \
-          allow_user_certificates=true \
-          allowed_users="*" \
-          default_user="root" \
-          ttl=15m \
-          max_ttl=1h
+          key_type=ed25519
+        bao write ssh/roles/vakhta-ssh - <<'EOF'
+{
+  "key_type": "ca",
+  "algorithm_signer": "default",
+  "allow_user_certificates": true,
+  "allowed_users": "*",
+  "default_user": "vakhta-builder",
+  "allowed_extensions": "permit-pty",
+  "default_extensions": { "permit-pty": "" },
+  "ttl": "30m",
+  "max_ttl": "4h"
+}
+EOF
       fi
 
       mint_cert() {
