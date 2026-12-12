@@ -182,6 +182,33 @@ class WaybarBatteryTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(buf.getvalue()), {"text": "", "class": []})
 
+    def test_tooltip_wh_rounding_stays_arithmetically_consistent(self) -> None:
+        # Independent rounding would print 23.6 / 23.6 above 3.4 vs Raw 26.9
+        # (23.6 + 3.4 = 27.0 != 26.9). Display values must satisfy
+        # usable_full + cutoff == raw_full and usable + cutoff == raw_energy.
+        state = mod.DisplayBatteryState(
+            status="Discharging",
+            effective_percent=100,
+            raw_percent=100,
+            usable_wh=23.58,
+            usable_full_wh=23.58,
+            cutoff_wh=3.36,
+            energy_wh=26.94,
+            full_wh=26.94,
+            voltage_v=16.5,
+            power_w=20.0,
+            current_a=1.21,
+            time_to_empty_s=4200.0,
+            time_to_full_s=None,
+            model_summary="4S | R_int 0.50 Ω | V_cut 12.0 V (high)",
+        )
+        payload = mod.format_waybar_payload(state)
+        self.assertIn(
+            "Usable: 100% (23.5 / 23.5 Wh above 3.4 Wh cutoff)",
+            payload["tooltip"],
+        )
+        self.assertIn("Raw: 100% (26.9 / 26.9 Wh)", payload["tooltip"])
+
 
 if __name__ == "__main__":
     unittest.main()

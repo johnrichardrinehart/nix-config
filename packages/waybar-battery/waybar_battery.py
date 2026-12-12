@@ -289,18 +289,28 @@ def format_waybar_payload(
         elif percent <= warning_percent:
             classes.append("warning")
 
+    raw_energy_d = round(state.energy_wh, 1)
+    raw_full_d = round(state.full_wh, 1)
+    cutoff_d = round(state.cutoff_wh, 1)
+    usable_full_d = max(0.0, round(raw_full_d - cutoff_d, 1))
+    energy_minus_cutoff = max(0.0, state.energy_wh - state.cutoff_wh)
+    if abs(state.usable_wh - energy_minus_cutoff) < 0.06:
+        usable_d = max(0.0, min(usable_full_d, round(raw_energy_d - cutoff_d, 1)))
+    else:
+        usable_d = max(0.0, min(usable_full_d, round(state.usable_wh, 1)))
+
     tooltip_lines: list[str] = []
-    if state.cutoff_wh > 0.05:
+    if cutoff_d > 0.0:
         tooltip_lines.append(
-            f"Usable: {percent}% ({state.usable_wh:.1f} / {state.usable_full_wh:.1f} Wh "
-            f"above {state.cutoff_wh:.1f} Wh cutoff)"
+            f"Usable: {percent}% ({usable_d:.1f} / {usable_full_d:.1f} Wh "
+            f"above {cutoff_d:.1f} Wh cutoff)"
         )
     else:
         tooltip_lines.append(
-            f"Usable: {percent}% ({state.usable_wh:.1f} / {state.usable_full_wh:.1f} Wh)"
+            f"Usable: {percent}% ({usable_d:.1f} / {usable_full_d:.1f} Wh)"
         )
     tooltip_lines.append(
-        f"Raw: {state.raw_percent}% ({state.energy_wh:.1f} / {state.full_wh:.1f} Wh)"
+        f"Raw: {state.raw_percent}% ({raw_energy_d:.1f} / {raw_full_d:.1f} Wh)"
     )
 
     metrics: list[str] = []
