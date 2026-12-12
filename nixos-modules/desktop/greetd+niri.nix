@@ -813,6 +813,9 @@ in
               execCmd = lib.escapeShellArgs (
                 [
                   (lib.getExe waybar-battery)
+                  "--watch"
+                  "--interval"
+                  (toString bp.intervalSeconds)
                   "--state-file"
                   bp.stateFile
                   "--warning-percent"
@@ -825,20 +828,14 @@ in
                   bp.battery
                 ]
               );
-              cycleCmd = lib.escapeShellArgs [
-                (lib.getExe waybar-battery)
-                "--cycle-mode"
-                "--signal"
-                "8"
-              ];
+              cycleCmd = ''read -r pid < "''${XDG_RUNTIME_DIR:-/tmp}/waybar-battery.pid" && kill -USR1 "$pid"'';
             in
             ''
               "custom/battery": {
                 "exec": ${builtins.toJSON execCmd},
                 "on-click": ${builtins.toJSON cycleCmd},
                 "return-type": "json",
-                "interval": ${toString bp.intervalSeconds},
-                "signal": 8,
+                "restart-interval": 5,
                 "format": "{text}",
                 "hide-empty-text": true,
                 "escape": true,

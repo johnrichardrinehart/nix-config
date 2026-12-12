@@ -7,6 +7,10 @@ import json
 import pathlib
 import tempfile
 import time
+import os
+import signal
+import subprocess
+import sys
 import unittest
 from contextlib import redirect_stdout
 
@@ -270,6 +274,78 @@ class WaybarBatteryTest(unittest.TestCase):
                 p_chg_time["text"], f"28m ({chg_clock}) {mod.CHARGING_ICON}"
             )
             self.assertIn(f"Time to 100%: 28m (at {chg_clock})", p_chg_time["tooltip"])
+
+    def test_watch_mode_cycles_instantly_on_sigusr1(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            state_path = root / "state.json"
+            mode_file = root / "mode"
+            pid_file = root / "waybar-battery.pid"
+            now = time.time()
+            state_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "updated_at": now,
+                        "status": "Discharging",
+                        "effective_percent": 60.0,
+                        "raw_percent": 64.0,
+                        "energy_wh": 17.2,
+                        "effective_full_wh": 26.9,
+                        "cutoff_energy_wh": 3.5,
+                        "usable_energy_wh": 13.7,
+                        "usable_full_wh": 23.4,
+                        "voltage_v": 14.2,
+                        "power_w": 25.0,
+                        "current_a": 1.76,
+                        "time_to_empty_s": 1800.0,
+                        "time_to_full_s": None,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(pathlib.Path(mod.__file__)),
+                    "--watch",
+                    "--interval",
+                    "60",
+                    "--state-file",
+                    str(state_path),
+                    "--mode-file",
+                    str(mode_file),
+                    "--pid-file",
+                    str(pid_file),
+                ],
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                assert proc.stdout is not None
+                first = json.loads(proc.stdout.readline())
+                self.assertTrue(first["text"].startswith("60% "))
+                # PID file must already exist before first line is emitted.
+                self.assertEqual(int(pid_file.read_text().strip()), proc.pid)
+
+                t0 = time.monotonic()
+                os.kill(proc.pid, signal.SIGUSR1)
+                second = json.loads(proc.stdout.readline())
+                dt_ms = (time.monotonic() - t0) * 1000.0
+                self.assertTrue(second["text"].startswith("30m ("))
+                self.assertLess(dt_ms, 500.0)
+
+                os.kill(proc.pid, signal.SIGUSR1)
+                third = json.loads(proc.stdout.readline())
+                self.assertTrue(third["text"].startswith("13.7 Wh / 14.2 V "))
+
+                os.kill(proc.pid, signal.SIGUSR1)
+                fourth = json.loads(proc.stdout.readline())
+                self.assertTrue(fourth["text"].startswith("60% "))
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+            self.assertFalse(pid_file.exists())
 
 
 if __name__ == "__main__":

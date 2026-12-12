@@ -20,7 +20,6 @@ MIN_RATE_WATTS = 0.5
 DEFAULT_STATE_FILE = "/run/battery-profile/state.json"
 MAX_STATE_AGE_SECONDS = 60.0
 DISPLAY_MODES = ("percent", "time", "energy_voltage")
-WAYBAR_COMM_NAMES = frozenset({"waybar", ".waybar-wrapped"})
 
 
 @dataclass(frozen=True)
@@ -270,6 +269,13 @@ def default_mode_file() -> pathlib.Path:
     return pathlib.Path(f"/tmp/waybar-battery-mode-{os.getuid()}")
 
 
+def default_pid_file() -> pathlib.Path:
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime_dir:
+        return pathlib.Path(runtime_dir) / "waybar-battery.pid"
+    return pathlib.Path(f"/tmp/waybar-battery-{os.getuid()}.pid")
+
+
 def read_display_mode(mode_file: pathlib.Path) -> str:
     try:
         raw = mode_file.read_text(encoding="utf-8").strip()
@@ -278,37 +284,33 @@ def read_display_mode(mode_file: pathlib.Path) -> str:
     return raw if raw in DISPLAY_MODES else DISPLAY_MODES[0]
 
 
+def write_display_mode(mode_file: pathlib.Path, mode: str) -> None:
+    mode_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = mode_file.with_suffix(".tmp")
+    tmp.write_text(f"{mode}\n", encoding="utf-8")
+    tmp.replace(mode_file)
+
+
 def cycle_display_mode(mode_file: pathlib.Path) -> str:
     current = read_display_mode(mode_file)
     next_mode = DISPLAY_MODES[(DISPLAY_MODES.index(current) + 1) % len(DISPLAY_MODES)]
-    mode_file.parent.mkdir(parents=True, exist_ok=True)
-    tmp = mode_file.with_suffix(".tmp")
-    tmp.write_text(f"{next_mode}\n", encoding="utf-8")
-    tmp.replace(mode_file)
+    write_display_mode(mode_file, next_mode)
     return next_mode
 
 
-def signal_waybar(sig_offset: int) -> int:
-    """Send SIGRTMIN+sig_offset to the current user's running Waybar processes."""
-    sig = signal.SIGRTMIN + sig_offset
-    uid = os.getuid()
-    signaled = 0
-    proc_root = pathlib.Path("/proc")
-    if not proc_root.is_dir():
-        return 0
-    for entry in proc_root.iterdir():
-        if not entry.name.isdigit():
-            continue
-        try:
-            if entry.stat().st_uid != uid:
-                continue
-            comm = (entry / "comm").read_text(encoding="utf-8").strip()
-            if comm in WAYBAR_COMM_NAMES:
-                os.kill(int(entry.name), sig)
-                signaled += 1
-        except OSError:
-            continue
-    return signaled
+def write_pid_file(pid_file: pathlib.Path) -> None:
+    pid_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = pid_file.with_suffix(".tmp")
+    tmp.write_text(f"{os.getpid()}\n", encoding="utf-8")
+    tmp.replace(pid_file)
+
+
+def cleanup_pid_file(pid_file: pathlib.Path) -> None:
+    try:
+        if pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
+            pid_file.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def select_level_icon(percent: int) -> str:
@@ -489,17 +491,77 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path storing the active Waybar pill display mode.",
     )
     parser.add_argument(
+        "--pid-file",
+        default=None,
+        help="Path storing the running --watch PID for instant SIGUSR1 mode cycling.",
+    )
+    parser.add_argument(
+        "--watch",
+        action="store_true",
+        help="Run persistently, streaming JSON lines every --interval seconds and immediately on SIGUSR1.",
+    )
+    parser.add_argument(
+        "--interval",
+        type=float,
+        default=2.0,
+        help="Seconds between updates in --watch mode.",
+    )
+    parser.add_argument(
         "--cycle-mode",
         action="store_true",
         help="Advance the pill display mode (percent -> time -> energy_voltage) and exit.",
     )
-    parser.add_argument(
-        "--signal",
-        type=int,
-        default=None,
-        help="Send SIGRTMIN+N to the user's Waybar process after cycling mode.",
-    )
     return parser
+
+
+def render_once(
+    args: argparse.Namespace,
+    *,
+    mode: str,
+) -> dict[str, Any]:
+    state = read_profiler_state(pathlib.Path(args.state_file))
+    if state is None:
+        bat_dir = find_battery_dir(pathlib.Path(args.power_supply_root), args.battery)
+        state = read_sysfs_fallback(bat_dir) if bat_dir is not None else None
+    return format_waybar_payload(
+        state,
+        warning_percent=args.warning_percent,
+        critical_percent=args.critical_percent,
+        mode=mode,
+    )
+
+
+def run_watch(
+    args: argparse.Namespace,
+    *,
+    mode_file: pathlib.Path,
+    pid_file: pathlib.Path,
+) -> int:
+    wait_sigs = {signal.SIGUSR1, signal.SIGTERM, signal.SIGINT}
+    signal.pthread_sigmask(signal.SIG_BLOCK, wait_sigs)
+    write_pid_file(pid_file)
+    mode = read_display_mode(mode_file)
+    interval = max(0.2, float(args.interval))
+    try:
+        while True:
+            payload = render_once(args, mode=mode)
+            try:
+                print(json.dumps(payload, ensure_ascii=False), flush=True)
+            except BrokenPipeError:
+                return 0
+            sig = signal.sigtimedwait(wait_sigs, interval)
+            if sig is None:
+                mode = read_display_mode(mode_file)
+            elif sig.si_signo == signal.SIGUSR1:
+                mode = DISPLAY_MODES[
+                    (DISPLAY_MODES.index(mode) + 1) % len(DISPLAY_MODES)
+                ]
+                write_display_mode(mode_file, mode)
+            else:
+                return 0
+    finally:
+        cleanup_pid_file(pid_file)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, wait_sigs)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -507,19 +569,11 @@ def main(argv: list[str] | None = None) -> int:
     mode_file = pathlib.Path(args.mode_file) if args.mode_file else default_mode_file()
     if args.cycle_mode:
         cycle_display_mode(mode_file)
-        if args.signal is not None:
-            signal_waybar(args.signal)
         return 0
-    state = read_profiler_state(pathlib.Path(args.state_file))
-    if state is None:
-        bat_dir = find_battery_dir(pathlib.Path(args.power_supply_root), args.battery)
-        state = read_sysfs_fallback(bat_dir) if bat_dir is not None else None
-    payload = format_waybar_payload(
-        state,
-        warning_percent=args.warning_percent,
-        critical_percent=args.critical_percent,
-        mode=read_display_mode(mode_file),
-    )
+    if args.watch:
+        pid_file = pathlib.Path(args.pid_file) if args.pid_file else default_pid_file()
+        return run_watch(args, mode_file=mode_file, pid_file=pid_file)
+    payload = render_once(args, mode=read_display_mode(mode_file))
     print(json.dumps(payload, ensure_ascii=False))
     return 0
 
