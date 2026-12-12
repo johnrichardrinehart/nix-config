@@ -1,0 +1,683 @@
+From 431e7a11256cee76ee82431092ad432dd609fc6d Mon Sep 17 00:00:00 2001
+From: John Rinehart <johnrichardrinehart@gmail.com>
+Date: Sat, 12 Dec 2026 14:03:42 -0500
+Subject: [PATCH] tools: add canvas color picker tool
+
+Satty has no in-canvas eyedropper tool; users must open the GTK color dialog, click Customize, and use the portal picker.
+
+Add a ColorPicker tool (default shortcut 'k', CLI/config name 'color-picker', eyedropper-regular toolbar icon, crosshair cursor) that samples the pixel under the pointer on click or drag. When no annotations exist, sampling reads directly from the background Pixbuf; when annotations are present, it renders a 1x1 offscreen target to sample the composited RGBA pixel.
+
+The picked color updates the active style and the custom color swatch in StyleToolbar, displaying its hex value in the swatch tooltip.
+---
+ build.rs                  |   1 +
+ cli/src/command_line.rs   |   2 +
+ src/configuration.rs      |   3 +
+ src/femtovg_area/imp.rs   | 197 ++++++++++++++++++++++++++++++++++++++
+ src/femtovg_area/mod.rs   |   3 +
+ src/main.rs               |   8 ++
+ src/sketch_board.rs       |  29 +++++-
+ src/tools/color_picker.rs |  88 +++++++++++++++++
+ src/tools/mod.rs          |  12 +++
+ src/ui/toolbars.rs        |  22 +++++
+ 10 files changed, 364 insertions(+), 1 deletion(-)
+ create mode 100644 src/tools/color_picker.rs
+
+diff --git a/build.rs b/build.rs
+index 657def4..370ca93 100644
+--- a/build.rs
++++ b/build.rs
+@@ -51,6 +51,7 @@ fn main() -> Result<(), io::Error> {
+         [
+             "pen-regular",
+             "color-regular",
++            "eyedropper-regular",
+             "cursor-regular",
+             "number-circle-1-regular",
+             "drop-regular",
+diff --git a/cli/src/command_line.rs b/cli/src/command_line.rs
+index aa0e701..3f665c4 100644
+--- a/cli/src/command_line.rs
++++ b/cli/src/command_line.rs
+@@ -249,6 +249,7 @@ pub enum Tools {
+     Blur,
+     Highlight,
+     Brush,
++    ColorPicker,
+ }
+ 
+ #[derive(Debug, Clone, Copy, ValueEnum)]
+@@ -282,6 +283,7 @@ impl std::fmt::Display for Tools {
+             Blur => "blur",
+             Highlight => "highlight",
+             Brush => "brush",
++            ColorPicker => "color-picker",
+         };
+         f.write_str(s)
+     }
+diff --git a/src/configuration.rs b/src/configuration.rs
+index cb6e7b9..87f426e 100644
+--- a/src/configuration.rs
++++ b/src/configuration.rs
+@@ -129,6 +129,7 @@ impl Keybinds {
+         self.update_keybind(file_keybinds.marker, Tools::Marker);
+         self.update_keybind(file_keybinds.blur, Tools::Blur);
+         self.update_keybind(file_keybinds.highlight, Tools::Highlight);
++        self.update_keybind(file_keybinds.color_picker, Tools::ColorPicker);
+     }
+ }
+ 
+@@ -146,6 +147,7 @@ impl Default for Keybinds {
+         shortcuts.insert('m', Tools::Marker);
+         shortcuts.insert('u', Tools::Blur);
+         shortcuts.insert('g', Tools::Highlight);
++        shortcuts.insert('k', Tools::ColorPicker);
+ 
+         Self { shortcuts }
+     }
+@@ -821,6 +823,7 @@ struct KeybindsFile {
+     marker: Option<String>,
+     blur: Option<String>,
+     highlight: Option<String>,
++    color_picker: Option<String>,
+ }
+ 
+ #[derive(Deserialize)]
+diff --git a/src/femtovg_area/imp.rs b/src/femtovg_area/imp.rs
+index f147174..524bd5b 100644
+--- a/src/femtovg_area/imp.rs
++++ b/src/femtovg_area/imp.rs
+@@ -25,6 +25,7 @@ use crate::{
+     configuration::Action,
+     math::{Vec2D, rect_ensure_in_bounds, rect_round},
+     sketch_board::SketchBoardInput,
++    style::Color,
+     tools::{CropTool, Drawable, Tool},
+ };
+ 
+@@ -38,6 +39,7 @@ pub struct FemtoVGArea {
+     font: RefCell<Option<FontId>>,
+     inner: RefCell<Option<FemtoVgAreaMut>>,
+     request_render: RefCell<Option<Vec<Action>>>,
++    request_pick: RefCell<Option<Vec2D>>,
+     sender: RefCell<Option<Sender<SketchBoardInput>>>,
+ }
+ 
+@@ -149,6 +151,26 @@ impl GLAreaImpl for FemtoVGArea {
+             // reset request
+             *actions = None;
+         }
++        if let Some(pos) = self.request_pick.borrow_mut().take() {
++            match self
++                .inner()
++                .as_mut()
++                .expect("Did you call init before using FemtoVgArea?")
++                .sample_pixel(canvas, font, pos)
++            {
++                Ok(Some(color)) => {
++                    self.sender
++                        .borrow()
++                        .as_ref()
++                        .expect("Did you call init before using FemtoVgArea?")
++                        .emit(SketchBoardInput::ColorPicked(color));
++                }
++                Ok(None) => {}
++                Err(e) => {
++                    eprintln!("Error while sampling pixel color: {e}");
++                }
++            }
++        }
+         if let Err(e) = self
+             .inner()
+             .as_mut()
+@@ -321,6 +343,38 @@ impl FemtoVGArea {
+         self.request_render.borrow_mut().replace(actions.into());
+         self.obj().queue_render();
+     }
++    pub fn request_pick_color(&self, pos: Vec2D) {
++        if !pos.x.is_finite() || !pos.y.is_finite() {
++            return;
++        }
++        let immediate = {
++            let inner = self.inner.borrow();
++            let inner = inner
++                .as_ref()
++                .expect("Did you call init before using FemtoVgArea?");
++            if inner.drawables.is_empty() {
++                Some(sample_pixbuf_pixel(
++                    &inner.background_image,
++                    pos.x.floor() as i32,
++                    pos.y.floor() as i32,
++                ))
++            } else {
++                None
++            }
++        };
++        if let Some(color) = immediate {
++            if let Some(color) = color {
++                self.sender
++                    .borrow()
++                    .as_ref()
++                    .expect("Did you call init before using FemtoVgArea?")
++                    .emit(SketchBoardInput::ColorPicked(color));
++            }
++            return;
++        }
++        self.request_pick.borrow_mut().replace(pos);
++        self.obj().queue_render();
++    }
+     pub fn set_parent_sender(&self, sender: Sender<SketchBoardInput>) {
+         self.sender.borrow_mut().replace(sender);
+     }
+@@ -465,6 +519,76 @@ impl FemtoVgAreaMut {
+ 
+         Ok(result?)
+     }
++    pub fn sample_pixel(
++        &mut self,
++        canvas: &mut femtovg::Canvas<femtovg::renderer::OpenGl>,
++        font: FontId,
++        pos: Vec2D,
++    ) -> anyhow::Result<Option<Color>> {
++        if !pos.x.is_finite() || !pos.y.is_finite() {
++            return Ok(None);
++        }
++        let x = pos.x.floor() as i32;
++        let y = pos.y.floor() as i32;
++        if x < 0
++            || y < 0
++            || x >= self.background_image.width()
++            || y >= self.background_image.height()
++        {
++            return Ok(None);
++        }
++        if self.drawables.is_empty() {
++            return Ok(sample_pixbuf_pixel(&self.background_image, x, y));
++        }
++
++        let image_id = canvas.create_image_empty(1, 1, PixelFormat::Rgba8, ImageFlags::empty())?;
++        canvas.set_render_target(femtovg::RenderTarget::Image(image_id));
++
++        let mut transform = Transform2D::identity();
++        transform.translate(-(x as f32), -(y as f32));
++        canvas.reset_transform();
++        canvas.set_transform(&transform);
++
++        let render_result = self.render_without_active_tool(
++            canvas,
++            font,
++            femtovg::Color::rgbaf(0.0, 0.0, 0.0, 0.0),
++        );
++        let screenshot_result = render_result.and_then(|()| Ok(canvas.screenshot()?));
++
++        canvas.set_render_target(femtovg::RenderTarget::Screen);
++        canvas.delete_image(image_id);
++
++        let img = screenshot_result?;
++        Ok(img
++            .buf()
++            .first()
++            .map(|px| Color::new(px.r, px.g, px.b, px.a)))
++    }
++
++    fn render_without_active_tool(
++        &mut self,
++        canvas: &mut femtovg::Canvas<femtovg::renderer::OpenGl>,
++        font: FontId,
++        outside_bg_color: femtovg::Color,
++    ) -> Result<()> {
++        canvas.clear_rect(0, 0, canvas.width(), canvas.height(), outside_bg_color);
++        self.render_background_image(canvas, false)?;
++
++        let bounds = (
++            Vec2D::zero(),
++            Vec2D::new(
++                self.background_image.width() as f32,
++                self.background_image.height() as f32,
++            ),
++        );
++        for d in &mut self.drawables {
++            d.draw(canvas, font, bounds)?;
++        }
++
++        canvas.flush();
++        Ok(())
++    }
+ 
+     pub fn render_framebuffer(
+         &mut self,
+@@ -811,3 +935,76 @@ impl FemtoVgAreaMut {
+         self.is_drag = is_drag;
+     }
+ }
++
++fn sample_pixbuf_pixel(pixbuf: &Pixbuf, x: i32, y: i32) -> Option<Color> {
++    if x < 0 || y < 0 || x >= pixbuf.width() || y >= pixbuf.height() {
++        return None;
++    }
++    let n_channels = usize::try_from(pixbuf.n_channels()).ok()?;
++    if n_channels < 3 {
++        return None;
++    }
++    let rowstride = usize::try_from(pixbuf.rowstride()).ok()?;
++    let offset = (y as usize)
++        .checked_mul(rowstride)?
++        .checked_add((x as usize).checked_mul(n_channels)?)?;
++    let pixels = unsafe { pixbuf.pixels() };
++    let end = offset.checked_add(n_channels)?;
++    if end > pixels.len() {
++        return None;
++    }
++    let a = if n_channels >= 4 {
++        pixels[offset + 3]
++    } else {
++        255
++    };
++    Some(Color::new(
++        pixels[offset],
++        pixels[offset + 1],
++        pixels[offset + 2],
++        a,
++    ))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use relm4::gtk::gdk_pixbuf::Colorspace;
++
++    #[test]
++    fn sample_pixbuf_pixel_rgb_and_bounds() {
++        let pixbuf = Pixbuf::new(Colorspace::Rgb, false, 8, 2, 2).unwrap();
++        pixbuf.fill(0x123456ff);
++        let stride = pixbuf.rowstride() as usize;
++        unsafe {
++            let pixels = pixbuf.pixels();
++            // Set pixel (1, 1) to (0xAA, 0xBB, 0xCC)
++            let off = stride + 3;
++            pixels[off] = 0xAA;
++            pixels[off + 1] = 0xBB;
++            pixels[off + 2] = 0xCC;
++        }
++
++        assert_eq!(
++            sample_pixbuf_pixel(&pixbuf, 0, 0),
++            Some(Color::new(0x12, 0x34, 0x56, 255))
++        );
++        assert_eq!(
++            sample_pixbuf_pixel(&pixbuf, 1, 1),
++            Some(Color::new(0xAA, 0xBB, 0xCC, 255))
++        );
++        assert_eq!(sample_pixbuf_pixel(&pixbuf, -1, 0), None);
++        assert_eq!(sample_pixbuf_pixel(&pixbuf, 2, 0), None);
++        assert_eq!(sample_pixbuf_pixel(&pixbuf, 0, 2), None);
++    }
++
++    #[test]
++    fn sample_pixbuf_pixel_rgba_preserves_alpha() {
++        let pixbuf = Pixbuf::new(Colorspace::Rgb, true, 8, 2, 1).unwrap();
++        pixbuf.fill(0x11223380);
++        assert_eq!(
++            sample_pixbuf_pixel(&pixbuf, 1, 0),
++            Some(Color::new(0x11, 0x22, 0x33, 0x80))
++        );
++    }
++}
+diff --git a/src/femtovg_area/mod.rs b/src/femtovg_area/mod.rs
+index cafda09..6f5ecdb 100644
+--- a/src/femtovg_area/mod.rs
++++ b/src/femtovg_area/mod.rs
+@@ -72,6 +72,9 @@ impl FemtoVGArea {
+     pub fn request_render(&self, actions: &[Action]) {
+         self.imp().request_render(actions);
+     }
++    pub fn request_pick_color(&self, pos: Vec2D) {
++        self.imp().request_pick_color(pos);
++    }
+     pub fn clear_all(&mut self) -> bool {
+         self.imp()
+             .inner()
+diff --git a/src/main.rs b/src/main.rs
+index affbe6e..b464aa3 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -36,6 +36,7 @@ mod tools;
+ mod ui;
+ 
+ use crate::sketch_board::{SketchBoard, SketchBoardInput};
++use crate::style::Color;
+ use crate::tools::Tools;
+ 
+ pub static START_TIME: LazyLock<chrono::DateTime<chrono::Local>> =
+@@ -82,6 +83,7 @@ enum AppInput {
+     FullscreenChanged(bool),
+     DimensionsUpdate(Option<(i32, i32)>),
+     ToolEditingChanged(bool),
++    ColorPicked(Color),
+ }
+ 
+ #[derive(Debug)]
+@@ -286,6 +288,11 @@ impl Component for App {
+                     .sender()
+                     .emit(StyleToolbarInput::ColorButtonSelected(color_button));
+             }
++            AppInput::ColorPicked(color) => {
++                self.style_toolbar
++                    .sender()
++                    .emit(StyleToolbarInput::ColorPicked(color));
++            }
+             AppInput::ScaleFactorChanged => {
+                 self.sketch_board
+                     .sender()
+@@ -360,6 +367,7 @@ impl Component for App {
+                     SketchBoardOutput::ToolEditingChanged(editing) => {
+                         AppInput::ToolEditingChanged(editing)
+                     }
++                    SketchBoardOutput::ColorPicked(color) => AppInput::ColorPicked(color),
+                 });
+ 
+         // Toolbars
+diff --git a/src/sketch_board.rs b/src/sketch_board.rs
+index 6e96971..6beda9a 100644
+--- a/src/sketch_board.rs
++++ b/src/sketch_board.rs
+@@ -23,7 +23,7 @@ use crate::femtovg_area::FemtoVGArea;
+ use crate::ime::pango_adapter::spans_from_pango_attrs;
+ use crate::math::Vec2D;
+ use crate::notification::{log_result, log_result_with_pixbuf};
+-use crate::style::Style;
++use crate::style::{Color, Style};
+ use crate::tools::{Tool, ToolEvent, ToolUpdateResult, Tools, ToolsManager};
+ use crate::ui::toolbars::ToolbarEvent;
+ use xdg::BaseDirectories;
+@@ -46,6 +46,8 @@ pub enum SketchBoardInput {
+     Exit,
+     ScaleFactorChanged,
+     Output(SketchBoardOutput),
++    PickColor(Vec2D),
++    ColorPicked(Color),
+ }
+ 
+ #[derive(Debug, Clone)]
+@@ -55,6 +57,7 @@ pub enum SketchBoardOutput {
+     ColorSwitchShortcut(u64),
+     DimensionsUpdate(Option<(i32, i32)>),
+     ToolEditingChanged(bool),
++    ColorPicked(Color),
+ }
+ 
+ #[derive(Debug, Clone)]
+@@ -801,6 +804,10 @@ impl SketchBoard {
+                 // change active tool
+                 self.active_tool = self.tools.get(&tool);
+                 self.renderer.set_active_tool(self.active_tool.clone());
++                self.renderer.set_cursor_from_name(match tool {
++                    Tools::ColorPicker => Some("crosshair"),
++                    _ => None,
++                });
+                 let widget_ref: gtk::Widget = self.renderer.clone().upcast();
+                 self.active_tool
+                     .borrow_mut()
+@@ -1298,6 +1305,19 @@ impl Component for SketchBoard {
+                 sender.output_sender().emit(output);
+                 ToolUpdateResult::Unmodified
+             }
++            SketchBoardInput::PickColor(pos) => {
++                self.renderer.request_pick_color(pos);
++                ToolUpdateResult::Unmodified
++            }
++            SketchBoardInput::ColorPicked(color) => {
++                self.style.color = color;
++                sender
++                    .output_sender()
++                    .emit(SketchBoardOutput::ColorPicked(color));
++                self.active_tool
++                    .borrow_mut()
++                    .handle_event(ToolEvent::StyleChanged(self.style))
++            }
+         };
+ 
+         let editing = self.active_tool.borrow().active();
+@@ -1420,6 +1440,13 @@ impl Component for SketchBoard {
+                 im_context: model.im_context.clone(),
+                 widget: widget_ref,
+             }));
++        model
++            .active_tool
++            .borrow_mut()
++            .set_sender(sender.input_sender().clone());
++        if config.initial_tool() == Tools::ColorPicker {
++            model.renderer.set_cursor_from_name(Some("crosshair"));
++        }
+ 
+         ComponentParts { model, widgets }
+     }
+diff --git a/src/tools/color_picker.rs b/src/tools/color_picker.rs
+new file mode 100644
+index 0000000..1b4aa57
+--- /dev/null
++++ b/src/tools/color_picker.rs
+@@ -0,0 +1,88 @@
++use relm4::Sender;
++
++use crate::{
++    math::Vec2D,
++    sketch_board::{MouseButton, MouseEventMsg, MouseEventType, SketchBoardInput},
++};
++
++use super::{Drawable, Tool, ToolUpdateResult, Tools};
++
++#[derive(Default)]
++pub struct ColorPickerTool {
++    input_enabled: bool,
++    origin: Vec2D,
++    dragging: bool,
++    sender: Option<Sender<SketchBoardInput>>,
++}
++
++impl ColorPickerTool {
++    fn emit_pick(&self, pos: Vec2D) {
++        if let Some(sender) = &self.sender {
++            sender.emit(SketchBoardInput::PickColor(pos));
++        }
++    }
++}
++
++impl Tool for ColorPickerTool {
++    fn get_tool_type(&self) -> Tools {
++        Tools::ColorPicker
++    }
++
++    fn get_drawable(&self) -> Option<&dyn Drawable> {
++        None
++    }
++
++    fn input_enabled(&self) -> bool {
++        self.input_enabled
++    }
++
++    fn set_input_enabled(&mut self, value: bool) {
++        self.input_enabled = value;
++    }
++
++    fn set_sender(&mut self, sender: Sender<SketchBoardInput>) {
++        self.sender = Some(sender);
++    }
++
++    fn handle_deactivated(&mut self) -> ToolUpdateResult {
++        self.dragging = false;
++        ToolUpdateResult::Unmodified
++    }
++
++    fn handle_dismissed(&mut self) -> ToolUpdateResult {
++        self.dragging = false;
++        ToolUpdateResult::Unmodified
++    }
++
++    fn handle_mouse_event(&mut self, event: MouseEventMsg) -> ToolUpdateResult {
++        if event.button != MouseButton::Primary {
++            return ToolUpdateResult::Unmodified;
++        }
++        match event.type_ {
++            MouseEventType::Click => {
++                self.origin = event.pos;
++                self.dragging = true;
++                self.emit_pick(event.pos);
++                ToolUpdateResult::StopPropagation
++            }
++            MouseEventType::UpdateDrag => {
++                if self.dragging {
++                    self.emit_pick(self.origin + event.pos);
++                    ToolUpdateResult::StopPropagation
++                } else {
++                    ToolUpdateResult::Unmodified
++                }
++            }
++            MouseEventType::Release => {
++                if self.dragging {
++                    self.dragging = false;
++                    self.emit_pick(event.pos);
++                    ToolUpdateResult::StopPropagation
++                } else {
++                    ToolUpdateResult::Unmodified
++                }
++            }
++            _ => ToolUpdateResult::Unmodified,
++        }
++    }
++}
+diff --git a/src/tools/mod.rs b/src/tools/mod.rs
+index 73b4f50..a1bdd5c 100644
+--- a/src/tools/mod.rs
++++ b/src/tools/mod.rs
+@@ -31,6 +31,7 @@ use satty_cli::command_line;
+ mod arrow;
+ mod blur;
+ mod brush;
++mod color_picker;
+ mod crop;
+ mod drag_box;
+ mod ellipse;
+@@ -178,6 +179,7 @@ pub use rectangle::RectangleTool;
+ pub use text::TextTool;
+ 
+ use self::{brush::BrushTool, marker::MarkerTool, pointer::PointerTool};
++pub use color_picker::ColorPickerTool;
+ 
+ #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Hash, Deserialize)]
+ #[serde(rename_all = "lowercase")]
+@@ -193,6 +195,8 @@ pub enum Tools {
+     Blur = 8,
+     Highlight = 9,
+     Brush = 10,
++    #[serde(rename = "color-picker")]
++    ColorPicker = 11,
+ }
+ 
+ impl Tools {
+@@ -209,6 +213,7 @@ impl Tools {
+             Tools::Marker => "Numbered Marker",
+             Tools::Blur => "Blur",
+             Tools::Highlight => "Highlight",
++            Tools::ColorPicker => "Color Picker",
+         }
+     }
+ }
+@@ -228,6 +233,7 @@ impl Display for Tools {
+             Self::Blur => write!(f, "blur"),
+             Self::Highlight => write!(f, "highlight"),
+             Self::Brush => write!(f, "brush"),
++            Self::ColorPicker => write!(f, "color-picker"),
+         }
+     }
+ }
+@@ -263,6 +269,10 @@ impl ToolsManager {
+         );
+         tools.insert(Tools::Marker, Rc::new(RefCell::new(MarkerTool::default())));
+         tools.insert(Tools::Brush, Rc::new(RefCell::new(BrushTool::default())));
++        tools.insert(
++            Tools::ColorPicker,
++            Rc::new(RefCell::new(ColorPickerTool::default())),
++        );
+ 
+         let crop_tool = Rc::new(RefCell::new(CropTool::default()));
+         Self { tools, crop_tool }
+@@ -312,6 +322,7 @@ impl FromVariant for Tools {
+             8 => Some(Tools::Blur),
+             9 => Some(Tools::Highlight),
+             10 => Some(Tools::Brush),
++            11 => Some(Tools::ColorPicker),
+             _ => None,
+         })
+     }
+@@ -331,6 +342,7 @@ impl From<command_line::Tools> for Tools {
+             command_line::Tools::Blur => Self::Blur,
+             command_line::Tools::Highlight => Self::Highlight,
+             command_line::Tools::Brush => Self::Brush,
++            command_line::Tools::ColorPicker => Self::ColorPicker,
+         }
+     }
+ }
+diff --git a/src/ui/toolbars.rs b/src/ui/toolbars.rs
+index af439d4..4da4204 100644
+--- a/src/ui/toolbars.rs
++++ b/src/ui/toolbars.rs
+@@ -71,6 +71,7 @@ pub enum StyleToolbarInput {
+     ColorButtonSelected(ColorButtons),
+     ShowColorDialog,
+     ColorDialogFinished(Option<Color>),
++    ColorPicked(Color),
+     SetVisibility(bool),
+     ToggleVisibility,
+     DimensionsChanged((i32, i32)),
+@@ -245,6 +246,15 @@ impl SimpleComponent for ToolsToolbar {
+                 // tooltip set programmatically
+                 ActionablePlus::set_action::<ToolsAction>: Tools::Highlight,
+             },
++            #[name(color_picker_button)]
++            gtk::ToggleButton {
++                set_focusable: false,
++                set_hexpand: false,
++
++                set_icon_name: "eyedropper-regular",
++                // tooltip set programmatically
++                ActionablePlus::set_action::<ToolsAction>: Tools::ColorPicker,
++            },
+             gtk::Separator {},
+             gtk::Button {
+                 set_focusable: false,
+@@ -345,6 +355,7 @@ impl SimpleComponent for ToolsToolbar {
+             (Tools::Marker, widgets.marker_button.clone()),
+             (Tools::Blur, widgets.blur_button.clone()),
+             (Tools::Highlight, widgets.highlight_button.clone()),
++            (Tools::ColorPicker, widgets.color_picker_button.clone()),
+         ]);
+ 
+         // reverse shortcuts mapping
+@@ -474,6 +485,11 @@ impl Component for StyleToolbar {
+             gtk::ToggleButton {
+                 set_focusable: false,
+                 set_hexpand: false,
++                #[watch]
++                set_tooltip: &format!(
++                    "Custom color (#{:02X}{:02X}{:02X})",
++                    model.custom_color.r, model.custom_color.g, model.custom_color.b
++                ),
+ 
+                 gtk::Image::from_pixbuf(Some(&model.custom_color_pixbuf)) {
+                     #[watch]
+@@ -665,6 +681,12 @@ impl Component for StyleToolbar {
+                         .emit(ToolbarEvent::ColorSelected(color));
+                 }
+             }
++            StyleToolbarInput::ColorPicked(color) => {
++                self.custom_color = color;
++                self.custom_color_pixbuf = create_icon_pixbuf(color);
++                self.color_action
++                    .change_state(&ColorButtons::Custom.to_variant());
++            }
+             StyleToolbarInput::ColorButtonSelected(button) => {
+                 let color = self.map_button_to_color(button);
+                 self.color_action.change_state(&button.to_variant());
+-- 
+2.56.1
+
