@@ -93,6 +93,7 @@ class LearnedBatteryModel:
     hibernate_energy_wh: float
     ocv_curve: list[list[float]]
     charge_power_bins: list[list[float]]
+    discharge_wh_scale_bins: list[list[float]]
     load_power_intercept_w: float | None
     load_power_cpu_slope_w: float | None
     sample_count: int
@@ -885,6 +886,9 @@ def fit_battery_model(
     discharge_powers: list[tuple[float, float]] = []
     load_power_pts: list[tuple[float, float, float]] = []
     discharge_count = 0
+    discharge_scale_de = [0.0] * 10
+    discharge_scale_pdt = [0.0] * 10
+    prev_discharge: tuple[float, float, float, float] | None = None
 
     # Charging samples: fit P_chg(q), v_chg_max, and i_term_a.
     charge_bins: dict[int, list[tuple[float, float]]] = {}
@@ -919,7 +923,22 @@ def fit_battery_model(
             ):
                 b = min(9, int(q * 10))
                 discharge_bins.setdefault(b, []).append((i_a, v, w))
+            if p_w is not None and p_w >= 3.0:
+                if prev_discharge is not None:
+                    prev_ts, prev_e, prev_f, prev_p = prev_discharge
+                    dt_s = ts - prev_ts
+                    if 0.0 < dt_s <= 60.0 and abs(f_wh - prev_f) <= 0.5:
+                        de_wh = prev_e - e_wh
+                        if -0.1 <= de_wh <= 1.0:
+                            pdt_wh = 0.5 * (prev_p + p_w) * dt_s / 3600.0
+                            sb = min(9, int(max(0.0, min(0.999, prev_e / prev_f)) * 10))
+                            discharge_scale_de[sb] += w * max(0.0, de_wh)
+                            discharge_scale_pdt[sb] += w * pdt_wh
+                prev_discharge = (ts, e_wh, f_wh, p_w)
+            else:
+                prev_discharge = None
         elif st == "Charging":
+            prev_discharge = None
             charge_count += 1
             if v is not None and v > 2.0 * cell_count:
                 charge_voltages.append((v, w))
@@ -928,6 +947,8 @@ def fit_battery_model(
                 charge_bins.setdefault(cb, []).append((p_w, w))
             if i_a is not None and i_a > 0.02 and q >= 0.90:
                 high_soc_charge_currents.append((i_a, w))
+        else:
+            prev_discharge = None
 
     # Weighted OLS per discharge bin to learn R_int.
     r_estimates: list[tuple[float, float]] = []
@@ -1016,6 +1037,20 @@ def fit_battery_model(
                 [round((cb + 0.5) / 20.0, 4), round(_weighted_median(pts), 3)]
             )
 
+    # Empirical real-Wh-per-gauge-Wh calibration per SoC decile. Shrinks
+    # smoothly toward 1.0 when bin history is sparse (cold start or ideal BMS).
+    discharge_wh_scale_bins: list[list[float]] = []
+    if sum(discharge_scale_de) >= 1.0:
+        prior_wh = 1.5
+        for sb in range(10):
+            scale = (discharge_scale_pdt[sb] + prior_wh) / (
+                discharge_scale_de[sb] + prior_wh
+            )
+            scale = max(0.5, min(2.0, scale))
+            discharge_wh_scale_bins.append(
+                [round((sb + 0.5) / 10.0, 4), round(scale, 4)]
+            )
+
     # Typical discharging power and CPU-load -> power correlation.
     typical_power_w = _weighted_median(discharge_powers) if discharge_powers else 15.0
     load_intercept: float | None = None
@@ -1053,6 +1088,7 @@ def fit_battery_model(
         hibernate_energy_wh=round(hibernate_energy_wh, 2),
         ocv_curve=curve,
         charge_power_bins=charge_power_bins,
+        discharge_wh_scale_bins=discharge_wh_scale_bins,
         load_power_intercept_w=load_intercept,
         load_power_cpu_slope_w=load_slope,
         sample_count=len(rows),
@@ -1062,6 +1098,26 @@ def fit_battery_model(
         charge_complete_events=len(charge_complete_events),
         confidence=confidence,
     )
+
+
+def estimate_discharge_remaining_wh(
+    q_cut: float,
+    q_now: float,
+    full_wh: float,
+    scale_bins: list[list[float]],
+) -> float:
+    """Integrate learned real electrical Wh deliverable from q_now down to q_cut."""
+    if full_wh <= 0.0 or q_now <= q_cut:
+        return 0.0
+    if len(scale_bins) != 10:
+        return (q_now - q_cut) * full_wh
+    total = 0.0
+    for idx, (_q_mid, scale) in enumerate(scale_bins):
+        lo = max(q_cut, idx / 10.0)
+        hi = min(q_now, (idx + 1) / 10.0)
+        if hi > lo:
+            total += (hi - lo) * full_wh * float(scale)
+    return max(0.0, total)
 
 
 def estimate_charging_eta_seconds(
@@ -1172,6 +1228,7 @@ class BatteryStateEvaluator:
         self._v_fast: float | None = None
         self._i_slow: float | None = None
         self._p_slow: float | None = None
+        self._p_eta: float | None = None
         self._last_pct: float | None = None
         self._last_status: str | None = None
         self._last_ts: float | None = None
@@ -1203,12 +1260,18 @@ class BatteryStateEvaluator:
             self._last_pct = max(0.0, min(100.0, float(eff_pct)))
             self._last_status = status
             self._last_ts = float(updated_at)
+            eta_p = data.get("eta_power_w")
+            if not isinstance(eta_p, (int, float)):
+                eta_p = data.get("smoothed_power_w")
+            if isinstance(eta_p, (int, float)) and float(eta_p) > MIN_RATE_WATTS:
+                self._p_eta = float(eta_p)
 
     def reset_filters(self) -> None:
         self._v_slow = None
         self._v_fast = None
         self._i_slow = None
         self._p_slow = None
+        self._p_eta = None
         self._cv_history.clear()
 
     def evaluate(
@@ -1229,6 +1292,7 @@ class BatteryStateEvaluator:
         # brief CPU bursts do not produce lagged OCV dips.
         alpha_slow = 1.0 - math.exp(-dt / 25.0)
         alpha_fast = 1.0 - math.exp(-dt / 4.0)
+        alpha_eta = 1.0 - math.exp(-dt / 180.0)
 
         if sample.voltage_v is not None:
             self._v_slow = (
@@ -1253,10 +1317,16 @@ class BatteryStateEvaluator:
                 if self._p_slow is None
                 else alpha_slow * sample.power_w + (1.0 - alpha_slow) * self._p_slow
             )
+            self._p_eta = (
+                sample.power_w
+                if self._p_eta is None
+                else alpha_eta * sample.power_w + (1.0 - alpha_eta) * self._p_eta
+            )
 
         v_eff = self._v_slow if self._v_slow is not None else sample.voltage_v
         i_eff = self._i_slow if self._i_slow is not None else sample.current_a
         p_eff = self._p_slow if self._p_slow is not None else sample.power_w
+        p_eta = self._p_eta if self._p_eta is not None else p_eff
 
         # Determine effective full energy ("100% = charging current reaches 0").
         eff_full_wh = sample.full_wh
@@ -1322,8 +1392,12 @@ class BatteryStateEvaluator:
             cutoff_wh = q_cut * eff_full_wh
             usable_full_wh = max(0.0, eff_full_wh - cutoff_wh)
             usable_wh = (effective_pct / 100.0) * usable_full_wh
-            if p_eff is not None and p_eff > MIN_RATE_WATTS:
-                time_to_empty_s = max(0.0, (usable_wh / p_eff) * 3600.0)
+            q_eff = q_cut + (effective_pct / 100.0) * (1.0 - q_cut)
+            rem_electrical_wh = estimate_discharge_remaining_wh(
+                q_cut, q_eff, eff_full_wh, model.discharge_wh_scale_bins
+            )
+            if p_eta is not None and p_eta > MIN_RATE_WATTS:
+                time_to_empty_s = max(0.0, (rem_electrical_wh / p_eta) * 3600.0)
         else:
             # Charging, Full, Not charging, or Unknown.
             ocv_cut = model.v_cutoff_v + i_ref * model.r_int_ohm
@@ -1432,6 +1506,7 @@ class BatteryStateEvaluator:
             else None,
             "power_w": round(sample.power_w, 3) if sample.power_w is not None else None,
             "smoothed_power_w": round(p_eff, 3) if p_eff is not None else None,
+            "eta_power_w": round(p_eta, 3) if p_eta is not None else None,
             "cpu_util": round(sample.cpu_util, 1)
             if sample.cpu_util is not None
             else None,
@@ -1698,10 +1773,20 @@ def cmd_status(args: argparse.Namespace) -> int:
         f"Electrical:     {data.get('voltage_v')} V | "
         f"{data.get('power_w')} W | {data.get('current_a')} A"
     )
+    now_ts = data.get("updated_at")
+    base_ts = float(now_ts) if isinstance(now_ts, (int, float)) else time.time()
     if data.get("time_to_empty_s") is not None:
-        print(f"Time to 0%:     {data['time_to_empty_s'] / 60.0:.1f} min")
+        eta_s = float(data["time_to_empty_s"])
+        target = datetime.datetime.fromtimestamp(base_ts + eta_s).astimezone()
+        print(
+            f"Time to 0%:     {eta_s / 60.0:.1f} min (at {target.strftime('%H:%M %Z')})"
+        )
     if data.get("time_to_full_s") is not None:
-        print(f"Time to 100%:   {data['time_to_full_s'] / 60.0:.1f} min")
+        eta_s = float(data["time_to_full_s"])
+        target = datetime.datetime.fromtimestamp(base_ts + eta_s).astimezone()
+        print(
+            f"Time to 100%:   {eta_s / 60.0:.1f} min (at {target.strftime('%H:%M %Z')})"
+        )
     print(
         f"Learned model:  {m.get('cell_count')}S, R_int={m.get('r_int_ohm')} ohm, "
         f"V_cut={m.get('v_cutoff_v')} V, V_ocv_full={m.get('v_ocv_full_v')} V, "

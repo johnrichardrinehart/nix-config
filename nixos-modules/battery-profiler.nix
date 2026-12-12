@@ -53,7 +53,7 @@ in
 
     pollIntervalSeconds = lib.mkOption {
       type = lib.types.ints.positive;
-      default = 5;
+      default = 2;
       description = "Seconds between runtime state updates while discharging or charging.";
     };
 

@@ -515,6 +515,66 @@ class BatteryProfilerModelTest(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_learned_discharge_wh_scale_and_180s_eta_smoothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = mod.BatteryHistoryStore(pathlib.Path(tmp) / "history.db")
+            try:
+                now = 1_797_086_000.0
+                # Simulate a fuel gauge whose energy_wh decrements at 0.75x of
+                # real electrical power P (e.g., 30 W real draw -> 22.5 W gauge dE/dt).
+                e = 26.92
+                for step in range(90):
+                    ts = now - (90 - step) * 30.0
+                    store.insert_sample(
+                        make_sample(
+                            ts=ts,
+                            status="Discharging",
+                            energy_wh=e,
+                            full_wh=26.92,
+                            voltage_v=14.8 + 0.01 * (90 - step),
+                            current_a=2.0,
+                            power_w=30.0,
+                        )
+                    )
+                    e -= 22.5 * (30.0 / 3600.0)
+
+                probe = make_sample(
+                    ts=now,
+                    status="Discharging",
+                    energy_wh=20.0,
+                    full_wh=26.92,
+                    voltage_v=15.0,
+                    current_a=2.0,
+                    power_w=30.0,
+                )
+                model = mod.fit_battery_model(store, probe, now=now)
+                self.assertEqual(len(model.discharge_wh_scale_bins), 10)
+                # High-SoC bins observed ~30 / 22.5 = 1.33x real Wh per gauge Wh.
+                self.assertGreater(model.discharge_wh_scale_bins[7][1], 1.15)
+
+                ev = mod.BatteryStateEvaluator()
+                s1 = ev.evaluate(probe, model)
+                naive_eta_s = (s1["usable_energy_wh"] / 30.0) * 3600.0
+                # Scale-calibrated ETA must exceed uncalibrated gauge-Wh ETA.
+                self.assertGreater(s1["time_to_empty_s"], naive_eta_s * 1.10)
+
+                # A brief 10s dip from 30 W to 15 W must not jump ETA wildly (180s EWMA).
+                s2 = ev.evaluate(
+                    make_sample(
+                        ts=now + 10.0,
+                        status="Discharging",
+                        energy_wh=19.95,
+                        full_wh=26.92,
+                        voltage_v=15.3,
+                        current_a=1.0,
+                        power_w=15.0,
+                    ),
+                    model,
+                )
+                self.assertLess(s2["time_to_empty_s"], s1["time_to_empty_s"] * 1.08)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
