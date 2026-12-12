@@ -286,6 +286,8 @@ EOF
     export VAKHTA_TLS_CERT_FILE="$CREDENTIALS_DIRECTORY/vakhtad.pem"
     export VAKHTA_TLS_KEY_FILE="$CREDENTIALS_DIRECTORY/vakhtad.key"
     export VAKHTA_MTLS_CLIENT_CA_FILE="$CREDENTIALS_DIRECTORY/ca.pem"
+    export VAKHTA_AUTO_RENEW_HOSTS="uz801-*"
+    export VAKHTA_RUNNER_CERT_TTL_SECS="2592000"
     mkdir -p "$VAKHTA_DATA_DIR"
     chmod 0700 "$VAKHTA_DATA_DIR"
     exec ${vakhtaPkgs.vakhtad}/bin/vakhtad

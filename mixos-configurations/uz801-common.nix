@@ -64,7 +64,9 @@ let
       --tls-key "$KEY_FILE" \
       --spiffe-id "$SPIFFE_ID" \
       --host-id "$HOST_ID" \
-      --session-dir "$SESSION_DIR"
+      --session-dir "$SESSION_DIR" \
+      --auto-renew-cert \
+      --cert-remount-dir /state
   '';
   rmuxDeckPkg = pkgs.callPackage ../packages/rmux-deck.nix {
     rmuxSrc = inputs.rmux;
