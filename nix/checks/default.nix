@@ -59,6 +59,13 @@ in
     firmwareSource = pkgs.dev.johnrinehart.slicemk-firmware.src;
   };
   sleep-deadman = import ./sleep-deadman.nix { inherit pkgs; };
+  waybar-battery = pkgs.runCommand "waybar-battery-check" { } ''
+    export PYTHONDONTWRITEBYTECODE=1
+    cd ${../../packages/waybar-battery}
+    ${pkgs.python3}/bin/python3 -m unittest -v test_waybar_battery
+    test -x ${pkgs.dev.johnrinehart.waybar-battery}/bin/waybar-battery
+    touch "$out"
+  '';
   waybar-slicemk-battery =
     let
       python = pkgs.python3.withPackages (ps: [ ps.dbus-fast ]);

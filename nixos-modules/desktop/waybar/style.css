@@ -195,7 +195,8 @@ tooltip label {
 * Battery
 * -------------------------------------------------------------------------- */
 
-#battery {
+#battery,
+#custom-battery {
   background: @background-primary;
   color: @green;
   border-left: 4px solid @green;
@@ -204,18 +205,21 @@ tooltip label {
   border-radius: 12px;
 }
 
-#battery.charging {
+#battery.charging,
+#custom-battery.charging {
   color: @yellow;
   border-left: 4px solid @yellow;
 }
 
-#battery.warning {
+#battery.warning,
+#custom-battery.warning {
   background: @warning;
   color: @base;
   border-left: 4px solid @peach;
 }
 
-#battery.critical:not(.charging) {
+#battery.critical:not(.charging),
+#custom-battery.critical:not(.charging) {
   background: @error;
   color: @base;
   border-left: 4px solid @maroon;
@@ -441,6 +445,7 @@ tooltip label {
 
 #clock:hover,
 #battery:hover,
+#custom-battery:hover,
 #custom-slicemk-battery:hover,
 #disk:hover,
 #cpu:hover,

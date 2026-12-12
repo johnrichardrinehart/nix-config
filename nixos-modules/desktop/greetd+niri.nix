@@ -116,6 +116,7 @@ let
     brightness-notify
     keyboard-brightness-notify
     volume-notify
+    waybar-battery
     waybar-slicemk-battery
     ;
   input-toggle-notify = pkgs.dev.johnrinehart.input-toggle-notify.override {
@@ -401,6 +402,61 @@ in
       waybar = {
         systemd.enable = lib.mkEnableOption "Waybar systemd service";
         slicemkBattery.enable = lib.mkEnableOption "SliceMK split keyboard battery module in Waybar";
+        batteryCalibration = lib.mkOption {
+          type = lib.types.nullOr (
+            lib.types.submodule {
+              options = {
+                battery = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  example = "BAT1";
+                  description = ''
+                    Power supply name under /sys/class/power_supply to monitor.
+                    Leave null to auto-detect the first system battery.
+                  '';
+                };
+                emptyEnergyWh = lib.mkOption {
+                  type = lib.types.number;
+                  example = 10.0;
+                  description = ''
+                    Battery energy floor (Wh) displayed as 0% usable charge.
+                  '';
+                };
+                criticalVoltage = lib.mkOption {
+                  type = lib.types.nullOr lib.types.number;
+                  default = null;
+                  example = 12.5;
+                  description = ''
+                    Optional pack voltage (V) at or below which discharging
+                    status is marked critical even if fuel-gauge energy reads
+                    higher.
+                  '';
+                };
+                warningPercent = lib.mkOption {
+                  type = lib.types.ints.between 0 100;
+                  default = 30;
+                  description = "Calibrated percentage at or below which warning state activates.";
+                };
+                criticalPercent = lib.mkOption {
+                  type = lib.types.ints.between 0 100;
+                  default = 15;
+                  description = "Calibrated percentage at or below which critical state activates.";
+                };
+                intervalSeconds = lib.mkOption {
+                  type = lib.types.ints.positive;
+                  default = 5;
+                  description = "Polling interval in seconds.";
+                };
+              };
+            }
+          );
+          default = null;
+          description = ''
+            Recalibrate the Waybar battery percentage against a usable energy
+            floor instead of raw firmware capacity. Leave null to use Waybar's
+            built-in battery module.
+          '';
+        };
         connectivityInterfacePattern = lib.mkOption {
           type = lib.types.nullOr lib.types.str;
           default = null;
@@ -469,6 +525,24 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = lib.optionals (cfg.waybar.batteryCalibration != null) [
+      {
+        assertion = cfg.waybar.batteryCalibration.emptyEnergyWh >= 0;
+        message = "dev.johnrinehart.desktop.greetd_niri.waybar.batteryCalibration.emptyEnergyWh must be non-negative.";
+      }
+      {
+        assertion =
+          cfg.waybar.batteryCalibration.criticalPercent <= cfg.waybar.batteryCalibration.warningPercent;
+        message = "dev.johnrinehart.desktop.greetd_niri.waybar.batteryCalibration.criticalPercent must not exceed warningPercent.";
+      }
+      {
+        assertion =
+          cfg.waybar.batteryCalibration.criticalVoltage == null
+          || cfg.waybar.batteryCalibration.criticalVoltage > 0;
+        message = "dev.johnrinehart.desktop.greetd_niri.waybar.batteryCalibration.criticalVoltage must be positive when set.";
+      }
+    ];
+
     environment.sessionVariables = {
       NIXOS_OZONE_WL = "1";
       XCURSOR_THEME = xcursorTheme;
@@ -663,6 +737,7 @@ in
         # (builtins.getFlake "github:niri-wm/niri?rev=${niriRev}").packages.${pkgs.stdenv.hostPlatform.system}.niri
       ]
       ++ lib.optional cfg.waybar.slicemkBattery.enable waybar-slicemk-battery
+      ++ lib.optional (cfg.waybar.batteryCalibration != null) waybar-battery
       ++ [
         myMako
       ];
@@ -722,6 +797,8 @@ in
         defaultHwmonLine = ''// "hwmon-path": "/sys/class/hwmon/hwmon2/temp1_input",'';
         defaultSlicemkModuleEntry = ''// "custom/slicemk-battery",'';
         defaultSlicemkModuleConfig = ''// "custom/slicemk-battery": {},'';
+        defaultBatteryModuleEntry = ''"battery",'';
+        defaultBatteryModuleConfig = ''// "custom/battery": {},'';
         configuredHwmonLine =
           let
             sensor = cfg.waybar.temperatureSensor;
@@ -756,6 +833,46 @@ in
               },''
           else
             defaultSlicemkModuleConfig;
+        configuredBatteryModuleEntry =
+          if cfg.waybar.batteryCalibration != null then ''"custom/battery",'' else defaultBatteryModuleEntry;
+        configuredBatteryModuleConfig =
+          let
+            cal = cfg.waybar.batteryCalibration;
+          in
+          if cal != null then
+            let
+              execCmd = lib.escapeShellArgs (
+                [
+                  (lib.getExe waybar-battery)
+                  "--empty-energy-wh"
+                  (toString cal.emptyEnergyWh)
+                  "--warning-percent"
+                  (toString cal.warningPercent)
+                  "--critical-percent"
+                  (toString cal.criticalPercent)
+                ]
+                ++ lib.optionals (cal.battery != null) [
+                  "--battery"
+                  cal.battery
+                ]
+                ++ lib.optionals (cal.criticalVoltage != null) [
+                  "--critical-voltage"
+                  (toString cal.criticalVoltage)
+                ]
+              );
+            in
+            ''
+              "custom/battery": {
+                "exec": ${builtins.toJSON execCmd},
+                "return-type": "json",
+                "interval": ${toString cal.intervalSeconds},
+                "format": "{text}",
+                "hide-empty-text": true,
+                "escape": true,
+                "tooltip": true,
+              },''
+          else
+            defaultBatteryModuleConfig;
         waybarConfig = pkgs.substitute {
           src = ./waybar/config.jsonc;
           substitutions = [
@@ -771,6 +888,12 @@ in
             "--replace-fail"
             defaultSlicemkModuleConfig
             configuredSlicemkModuleConfig
+            "--replace-fail"
+            defaultBatteryModuleEntry
+            configuredBatteryModuleEntry
+            "--replace-fail"
+            defaultBatteryModuleConfig
+            configuredBatteryModuleConfig
             # Waybar's user unit runs with a minimal PATH, so bare names from
             # the system profile do not resolve.
             "--subst-var-by"
