@@ -159,22 +159,68 @@ class BatteryProfilerModelTest(unittest.TestCase):
                     current_a=0.12,
                     power_w=2.1,
                 )
-                sample = make_sample(
+                # Still delivering 0.19 A (3.3 W) at 98% raw: must NOT snap to 100% yet.
+                still_charging = make_sample(
                     ts=now,
+                    status="Charging",
+                    energy_wh=26.47,
+                    full_wh=26.92,
+                    voltage_v=17.38,
+                    current_a=0.19,
+                    power_w=3.3,
+                )
+                model = mod.fit_battery_model(store, still_charging, now=now)
+                ev = mod.BatteryStateEvaluator()
+                st_mid = ev.evaluate(still_charging, model)
+                self.assertLess(st_mid["effective_percent_int"], 100)
+                self.assertGreater(st_mid["time_to_full_s"] or 0.0, 0.0)
+
+                # Once charging current drops to <= 0.05 A, effective % snaps to 100%.
+                done = make_sample(
+                    ts=now + 60,
                     status="Charging",
                     energy_wh=26.9,
                     full_wh=35.0,
-                    voltage_v=17.36,
-                    current_a=0.08,
-                    power_w=1.4,
+                    voltage_v=17.38,
+                    current_a=0.04,
+                    power_w=0.7,
                 )
-                model = mod.fit_battery_model(store, sample, now=now)
-                ev = mod.BatteryStateEvaluator()
-                state = ev.evaluate(sample, model)
+                state = ev.evaluate(done, model)
                 self.assertEqual(state["effective_percent_int"], 100)
                 self.assertEqual(state["time_to_full_s"], 0.0)
             finally:
                 store.close()
+
+    def test_framework_ac_online_100pct_discharging_quirk_normalized(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ps = pathlib.Path(tmp)
+            ac = ps / "ACAD"
+            ac.mkdir()
+            (ac / "type").write_text("Mains\n", encoding="utf-8")
+            (ac / "online").write_text("1\n", encoding="utf-8")
+            bat = ps / "BAT1"
+            bat.mkdir()
+            for k, v in {
+                "type": "Battery",
+                "present": "1",
+                "status": "Discharging",
+                "voltage_min_design": "15400000",
+                "voltage_now": "17385000",
+                "charge_full": "1748000",
+                "charge_now": "1748000",
+                "current_now": "155000",
+                "capacity": "100",
+            }.items():
+                (bat / k).write_text(f"{v}\n", encoding="utf-8")
+
+            s_trickle = mod.read_raw_sample(bat, now=1000.0, boot_id="b1")
+            assert s_trickle is not None
+            self.assertEqual(s_trickle.status, "Charging")
+
+            (bat / "current_now").write_text("20000\n", encoding="utf-8")
+            s_done = mod.read_raw_sample(bat, now=1060.0, boot_id="b1")
+            assert s_done is not None
+            self.assertEqual(s_done.status, "Full")
 
     def test_unclean_cutoff_detection_lifts_v_cutoff(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

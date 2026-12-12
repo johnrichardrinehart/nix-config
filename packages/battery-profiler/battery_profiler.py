@@ -200,6 +200,23 @@ def find_battery_dir(
     return candidates[0]
 
 
+CHARGE_ZERO_CURRENT_A = 0.05
+
+
+def is_mains_online(
+    power_supply_root: pathlib.Path = DEFAULT_POWER_SUPPLY_ROOT,
+) -> bool:
+    """Return True if any Mains power supply under power_supply_root is online."""
+    if not power_supply_root.is_dir():
+        return False
+    for entry in power_supply_root.iterdir():
+        if not entry.is_dir():
+            continue
+        if _read_text(entry / "type") == "Mains" and _read_int(entry / "online") == 1:
+            return True
+    return False
+
+
 def make_battery_id(
     manufacturer: str, model_name: str, serial_number: str, device_name: str
 ) -> str:
@@ -284,6 +301,20 @@ def read_raw_sample(
 
     temp_raw = _read_int(bat_dir / "temp")
     temp_c = temp_raw / 10.0 if temp_raw is not None else None
+    # Some EC firmware (e.g. Framework 13 hx20) flips BAT1/status to "Discharging"
+    # once capacity hits 100% even while AC is online and CV trickle current is
+    # still flowing at the charging rail (>= 4.25 V/cell, above 4.20 V/cell OCV).
+    if (
+        status == "Discharging"
+        and voltage_v is not None
+        and is_mains_online(bat_dir.parent)
+        and voltage_v >= 4.25 * infer_cell_count(voltage_design_v, voltage_v)
+    ):
+        status = (
+            "Full"
+            if (current_a is not None and current_a <= CHARGE_ZERO_CURRENT_A)
+            else "Charging"
+        )
 
     return RawBatterySample(
         ts=ts,
@@ -1301,7 +1332,7 @@ class BatteryStateEvaluator:
                 or (
                     sample.status == "Charging"
                     and sample.current_a is not None
-                    and sample.current_a <= model.i_term_a
+                    and sample.current_a <= CHARGE_ZERO_CURRENT_A
                     and sample.voltage_v is not None
                     and sample.voltage_v >= 0.98 * model.v_chg_max_v
                 )
@@ -1318,12 +1349,19 @@ class BatteryStateEvaluator:
                     else max(0.0, min(1.0, (q_e - q_cut) / (1.0 - q_cut)))
                 )
                 energy_based_pct = 100.0 * f_e
-                # Strictly non-decreasing while charging (and never drops on plug-in).
+                # Strictly non-decreasing while charging (and never drops on plug-in),
+                # but stay below 100% while charging current is still flowing.
                 effective_pct = (
                     max(self._last_pct, energy_based_pct)
                     if self._last_pct is not None
                     else energy_based_pct
                 )
+                if (
+                    sample.status == "Charging"
+                    and sample.current_a is not None
+                    and sample.current_a > CHARGE_ZERO_CURRENT_A
+                ):
+                    effective_pct = min(99.4, effective_pct)
                 usable_wh = (effective_pct / 100.0) * usable_full_wh
                 if sample.status == "Charging":
                     if (
@@ -1485,7 +1523,7 @@ def run_daemon(args: argparse.Namespace) -> int:
                     or (
                         sample.status == "Charging"
                         and sample.current_a is not None
-                        and sample.current_a <= 0.08
+                        and sample.current_a <= CHARGE_ZERO_CURRENT_A
                         and sample.voltage_v is not None
                         and sample.voltage_v >= 4.10 * model.cell_count
                     )
