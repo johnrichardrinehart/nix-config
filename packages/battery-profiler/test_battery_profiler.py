@@ -325,6 +325,123 @@ class BatteryProfilerModelTest(unittest.TestCase):
             self.assertGreaterEqual(out["model"]["sample_count"], 30)
             self.assertGreater(out["effective_percent"], 0.0)
 
+    def test_monotonic_unplug_and_load_burst_no_rebound(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = mod.BatteryHistoryStore(pathlib.Path(tmp) / "history.db")
+            try:
+                now = 1_797_086_000.0
+                for q, ocv in (
+                    (0.25, 14.90),
+                    (0.45, 15.20),
+                    (0.65, 15.70),
+                    (0.85, 16.40),
+                ):
+                    for cur_i in (0.6, 1.5, 2.5, 3.5):
+                        for rep in range(3):
+                            v = ocv - 0.60 * cur_i
+                            store.insert_sample(
+                                make_sample(
+                                    ts=now - 3600 + rep * 10,
+                                    energy_wh=q * 26.9,
+                                    full_wh=26.9,
+                                    voltage_v=v,
+                                    current_a=cur_i,
+                                    power_w=v * cur_i,
+                                )
+                            )
+                model = mod.fit_battery_model(
+                    store, make_sample(ts=now, energy_wh=23.9, full_wh=26.9), now=now
+                )
+                ev = mod.BatteryStateEvaluator()
+                # Charging just before unplug
+                s_chg = ev.evaluate(
+                    make_sample(
+                        ts=now,
+                        status="Charging",
+                        energy_wh=23.95,
+                        full_wh=26.92,
+                        voltage_v=17.36,
+                        current_a=0.45,
+                        power_w=7.8,
+                    ),
+                    model,
+                )
+                # Unplug at idle: must never jump up above charging percentage.
+                s_unplug = ev.evaluate(
+                    make_sample(
+                        ts=now + 5,
+                        status="Discharging",
+                        energy_wh=23.95,
+                        full_wh=26.92,
+                        voltage_v=16.44,
+                        current_a=0.75,
+                        power_w=12.3,
+                    ),
+                    model,
+                )
+                self.assertLessEqual(
+                    s_unplug["effective_percent"], s_chg["effective_percent"]
+                )
+
+                # 12s CPU burst with lagged current & instant V drop, then 10s idle rebound:
+                # must stay strictly non-increasing and never drop ~10% and bounce back.
+                prev = s_unplug["effective_percent"]
+                for k in range(1, 13):
+                    cur_i = 0.75 + (1.37 - 0.75) * (k / 12.0)
+                    e_wh = 23.95 - (35.0 * k / 3600.0)
+                    cur = ev.evaluate(
+                        make_sample(
+                            ts=now + 5 + k,
+                            status="Discharging",
+                            energy_wh=e_wh,
+                            full_wh=26.92,
+                            voltage_v=15.29,
+                            current_a=cur_i,
+                            power_w=15.29 * cur_i,
+                        ),
+                        model,
+                    )["effective_percent"]
+                    self.assertLessEqual(cur, prev)
+                    prev = cur
+                after_load = prev
+                # No fake ~10% drop on a 12s burst at 89% SoC.
+                self.assertGreater(after_load, s_unplug["effective_percent"] - 2.0)
+
+                for k in range(1, 11):
+                    cur_i = 1.37 - (1.37 - 0.75) * (k / 10.0)
+                    e_wh = 23.95 - (35.0 * 12 / 3600.0) - (12.0 * k / 3600.0)
+                    cur = ev.evaluate(
+                        make_sample(
+                            ts=now + 17 + k,
+                            status="Discharging",
+                            energy_wh=e_wh,
+                            full_wh=26.92,
+                            voltage_v=16.35,
+                            current_a=cur_i,
+                            power_w=16.35 * cur_i,
+                        ),
+                        model,
+                    )["effective_percent"]
+                    self.assertLessEqual(cur, prev)
+                    prev = cur
+
+                # Plugging back in must never drop percentage.
+                s_plug = ev.evaluate(
+                    make_sample(
+                        ts=now + 30,
+                        status="Charging",
+                        energy_wh=23.75,
+                        full_wh=26.92,
+                        voltage_v=17.34,
+                        current_a=0.50,
+                        power_w=8.7,
+                    ),
+                    model,
+                )
+                self.assertGreaterEqual(s_plug["effective_percent"], prev)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

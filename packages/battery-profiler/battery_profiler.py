@@ -1108,60 +1108,103 @@ def estimate_charging_eta_seconds(
 
 
 class BatteryStateEvaluator:
-    """Maintains short-horizon smoothing and evaluates calibrated state from a model."""
+    """Maintains matched-lag smoothing and monotonic calibrated percentage."""
 
     def __init__(self) -> None:
-        self._smooth_v: float | None = None
-        self._smooth_i: float | None = None
-        self._smooth_p: float | None = None
+        self._v_slow: float | None = None
+        self._v_fast: float | None = None
+        self._i_slow: float | None = None
+        self._p_slow: float | None = None
+        self._last_pct: float | None = None
         self._last_status: str | None = None
+        self._last_ts: float | None = None
         self._cv_history: collections.deque[tuple[float, float]] = collections.deque(
             maxlen=120
         )
 
-    def reset_smoothing(self) -> None:
-        self._smooth_v = None
-        self._smooth_i = None
-        self._smooth_p = None
+    def seed_from_state_file(
+        self, state_file: pathlib.Path, *, boot_id: str, now: float
+    ) -> None:
+        """Preserve continuity across daemon restarts within the same boot."""
+        if not state_file.is_file():
+            return
+        try:
+            data = json.loads(state_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(data, dict) or data.get("boot_id") != boot_id:
+            return
+        updated_at = data.get("updated_at")
+        eff_pct = data.get("effective_percent")
+        status = data.get("status")
+        if (
+            isinstance(updated_at, (int, float))
+            and abs(now - float(updated_at)) <= 90.0
+            and isinstance(eff_pct, (int, float))
+            and isinstance(status, str)
+        ):
+            self._last_pct = max(0.0, min(100.0, float(eff_pct)))
+            self._last_status = status
+            self._last_ts = float(updated_at)
+
+    def reset_filters(self) -> None:
+        self._v_slow = None
+        self._v_fast = None
+        self._i_slow = None
+        self._p_slow = None
         self._cv_history.clear()
 
     def evaluate(
         self, sample: RawBatterySample, model: LearnedBatteryModel
     ) -> dict[str, Any]:
-        if self._last_status is not None and self._last_status != sample.status:
-            self.reset_smoothing()
-        self._last_status = sample.status
+        gap = (sample.ts - self._last_ts) if self._last_ts is not None else 0.0
+        if gap > 90.0:
+            # Across sleep/hibernate or long pause, release monotonic latch and filters.
+            self.reset_filters()
+            self._last_pct = None
+        elif self._last_status is not None and self._last_status != sample.status:
+            # Across plug/unplug transitions, reset electrical filters while keeping
+            # _last_pct so unplugging never jumps up and plugging in never jumps down.
+            self.reset_filters()
 
-        # Asymmetric voltage smoothing: track downward sag quickly, recover smoothly.
+        dt = max(1.0, min(30.0, gap if gap > 0.0 else 5.0))
+        # Match V and I smoothing (25 s) to SBS fuel-gauge current averaging so
+        # brief CPU bursts do not produce lagged OCV dips.
+        alpha_slow = 1.0 - math.exp(-dt / 25.0)
+        alpha_fast = 1.0 - math.exp(-dt / 4.0)
+
         if sample.voltage_v is not None:
-            if self._smooth_v is None:
-                self._smooth_v = sample.voltage_v
-            else:
-                alpha_v = 0.55 if sample.voltage_v < self._smooth_v else 0.25
-                self._smooth_v = (
-                    alpha_v * sample.voltage_v + (1.0 - alpha_v) * self._smooth_v
-                )
+            self._v_slow = (
+                sample.voltage_v
+                if self._v_slow is None
+                else alpha_slow * sample.voltage_v + (1.0 - alpha_slow) * self._v_slow
+            )
+            self._v_fast = (
+                sample.voltage_v
+                if self._v_fast is None
+                else alpha_fast * sample.voltage_v + (1.0 - alpha_fast) * self._v_fast
+            )
         if sample.current_a is not None:
-            if self._smooth_i is None:
-                self._smooth_i = sample.current_a
-            else:
-                self._smooth_i = 0.35 * sample.current_a + 0.65 * self._smooth_i
+            self._i_slow = (
+                sample.current_a
+                if self._i_slow is None
+                else alpha_slow * sample.current_a + (1.0 - alpha_slow) * self._i_slow
+            )
         if sample.power_w is not None:
-            if self._smooth_p is None:
-                self._smooth_p = sample.power_w
-            else:
-                self._smooth_p = 0.35 * sample.power_w + 0.65 * self._smooth_p
+            self._p_slow = (
+                sample.power_w
+                if self._p_slow is None
+                else alpha_slow * sample.power_w + (1.0 - alpha_slow) * self._p_slow
+            )
 
-        v_eff = self._smooth_v if self._smooth_v is not None else sample.voltage_v
-        i_eff = self._smooth_i if self._smooth_i is not None else sample.current_a
-        p_eff = self._smooth_p if self._smooth_p is not None else sample.power_w
+        v_eff = self._v_slow if self._v_slow is not None else sample.voltage_v
+        i_eff = self._i_slow if self._i_slow is not None else sample.current_a
+        p_eff = self._p_slow if self._p_slow is not None else sample.power_w
 
         # Determine effective full energy ("100% = charging current reaches 0").
         eff_full_wh = sample.full_wh
         if model.effective_full_wh is not None and model.effective_full_wh > 1.0:
-            # Never let learned full sit below current live charge (e.g. charge limit raised).
             eff_full_wh = max(model.effective_full_wh, sample.energy_wh)
-            # Also track if sysfs full_wh dropped below historical full (battery degraded further).
             if sample.full_wh > 1.0 and sample.full_wh < eff_full_wh:
                 eff_full_wh = sample.full_wh
 
@@ -1171,6 +1214,7 @@ class BatteryStateEvaluator:
             if eff_full_wh > 0
             else 0.0
         )
+        i_ref = model.typical_power_w / v_nom if v_nom > 0 else 1.0
 
         time_to_empty_s: float | None = None
         time_to_full_s: float | None = None
@@ -1178,10 +1222,10 @@ class BatteryStateEvaluator:
         energy_based_pct: float = 0.0
 
         if sample.status == "Discharging":
+            # Anchor cutoff baseline at max(typical, sustained) so light idle never
+            # invents extra % over charging, while sustained heavy load accelerates drain.
             i_load = (
-                i_eff
-                if (i_eff is not None and i_eff > 0.05)
-                else (model.typical_power_w / v_nom)
+                max(i_ref, i_eff) if (i_eff is not None and i_eff > 0.05) else i_ref
             )
             ocv_cut = model.v_cutoff_v + i_load * model.r_int_ohm
             q_cut = min(0.95, _invert_curve(model.ocv_curve, ocv_cut))
@@ -1192,21 +1236,56 @@ class BatteryStateEvaluator:
             )
             energy_based_pct = 100.0 * f_e
 
-            if v_eff is not None and v_eff > 0:
-                if v_eff <= model.v_cutoff_v:
-                    f_v = 0.0
+            # Fast voltage guard engages in the low-voltage cutoff knee (<= V_cut + 0.25 V/cell);
+            # above the knee, use matched-lag (v_slow, i_slow) only when OCV indicates low SoC.
+            v_low_probe = (
+                min(sample.voltage_v, self._v_fast)
+                if (sample.voltage_v is not None and self._v_fast is not None)
+                else (
+                    sample.voltage_v if sample.voltage_v is not None else self._v_fast
+                )
+            )
+            near_cutoff = (
+                v_low_probe is not None
+                and v_low_probe <= model.v_cutoff_v + 0.25 * model.cell_count
+            )
+            if near_cutoff and v_low_probe is not None:
+                if v_low_probe <= model.v_cutoff_v:
+                    voltage_based_pct = 0.0
                 else:
-                    ocv_now = v_eff + i_load * model.r_int_ohm
-                    q_v = _invert_curve(model.ocv_curve, ocv_now)
+                    i_live = i_eff if (i_eff is not None and i_eff > 0.05) else i_load
+                    ocv_cut_live = model.v_cutoff_v + i_live * model.r_int_ohm
+                    q_cut_live = min(0.95, _invert_curve(model.ocv_curve, ocv_cut_live))
+                    q_v = _invert_curve(
+                        model.ocv_curve, v_low_probe + i_live * model.r_int_ohm
+                    )
                     f_v = (
                         0.0
-                        if q_cut >= 0.99
-                        else max(0.0, min(1.0, (q_v - q_cut) / (1.0 - q_cut)))
+                        if q_cut_live >= 0.99
+                        else max(0.0, min(1.0, (q_v - q_cut_live) / (1.0 - q_cut_live)))
                     )
-                voltage_based_pct = 100.0 * f_v
-                effective_pct = min(energy_based_pct, voltage_based_pct)
-            else:
-                effective_pct = energy_based_pct
+                    voltage_based_pct = 100.0 * f_v
+            elif self._v_slow is not None and self._i_slow is not None:
+                q_v = _invert_curve(
+                    model.ocv_curve, self._v_slow + self._i_slow * model.r_int_ohm
+                )
+                f_v_slow = (
+                    0.0
+                    if q_cut >= 0.99
+                    else max(0.0, min(1.0, (q_v - q_cut) / (1.0 - q_cut)))
+                )
+                if f_v_slow < 0.35:
+                    voltage_based_pct = 100.0 * f_v_slow
+
+            raw_eff = (
+                min(energy_based_pct, voltage_based_pct)
+                if voltage_based_pct is not None
+                else energy_based_pct
+            )
+            # Strictly non-increasing while discharging (and never jumps up on unplug).
+            effective_pct = (
+                min(self._last_pct, raw_eff) if self._last_pct is not None else raw_eff
+            )
 
             cutoff_wh = q_cut * eff_full_wh
             usable_full_wh = max(0.0, eff_full_wh - cutoff_wh)
@@ -1215,7 +1294,6 @@ class BatteryStateEvaluator:
                 time_to_empty_s = max(0.0, (usable_wh / p_eff) * 3600.0)
         else:
             # Charging, Full, Not charging, or Unknown.
-            i_ref = model.typical_power_w / v_nom if v_nom > 0 else 1.0
             ocv_cut = model.v_cutoff_v + i_ref * model.r_int_ohm
             q_cut = min(0.95, _invert_curve(model.ocv_curve, ocv_cut))
             cutoff_wh = q_cut * eff_full_wh
@@ -1248,7 +1326,12 @@ class BatteryStateEvaluator:
                     else max(0.0, min(1.0, (q_e - q_cut) / (1.0 - q_cut)))
                 )
                 energy_based_pct = 100.0 * f_e
-                effective_pct = energy_based_pct
+                # Strictly non-decreasing while charging (and never drops on plug-in).
+                effective_pct = (
+                    max(self._last_pct, energy_based_pct)
+                    if self._last_pct is not None
+                    else energy_based_pct
+                )
                 usable_wh = (effective_pct / 100.0) * usable_full_wh
                 if sample.status == "Charging":
                     if (
@@ -1273,6 +1356,9 @@ class BatteryStateEvaluator:
                     )
 
         effective_pct = max(0.0, min(100.0, effective_pct))
+        self._last_pct = effective_pct
+        self._last_status = sample.status
+        self._last_ts = sample.ts
         return {
             "schema_version": SCHEMA_VERSION,
             "updated_at": round(sample.ts, 3),
@@ -1330,6 +1416,8 @@ def run_daemon(args: argparse.Namespace) -> int:
 
     store = BatteryHistoryStore(state_dir / "history.db")
     evaluator = BatteryStateEvaluator()
+    boot_id = read_boot_id()
+    evaluator.seed_from_state_file(state_file, boot_id=boot_id, now=time.time())
     stop_requested = False
 
     def handle_signal(_signum: int, _frame: Any) -> None:
