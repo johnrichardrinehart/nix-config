@@ -402,60 +402,39 @@ in
       waybar = {
         systemd.enable = lib.mkEnableOption "Waybar systemd service";
         slicemkBattery.enable = lib.mkEnableOption "SliceMK split keyboard battery module in Waybar";
-        batteryCalibration = lib.mkOption {
-          type = lib.types.nullOr (
-            lib.types.submodule {
-              options = {
-                battery = lib.mkOption {
-                  type = lib.types.nullOr lib.types.str;
-                  default = null;
-                  example = "BAT1";
-                  description = ''
-                    Power supply name under /sys/class/power_supply to monitor.
-                    Leave null to auto-detect the first system battery.
-                  '';
-                };
-                emptyEnergyWh = lib.mkOption {
-                  type = lib.types.number;
-                  example = 10.0;
-                  description = ''
-                    Battery energy floor (Wh) displayed as 0% usable charge.
-                  '';
-                };
-                criticalVoltage = lib.mkOption {
-                  type = lib.types.nullOr lib.types.number;
-                  default = null;
-                  example = 12.5;
-                  description = ''
-                    Optional pack voltage (V) at or below which discharging
-                    status is marked critical even if fuel-gauge energy reads
-                    higher.
-                  '';
-                };
-                warningPercent = lib.mkOption {
-                  type = lib.types.ints.between 0 100;
-                  default = 30;
-                  description = "Calibrated percentage at or below which warning state activates.";
-                };
-                criticalPercent = lib.mkOption {
-                  type = lib.types.ints.between 0 100;
-                  default = 15;
-                  description = "Calibrated percentage at or below which critical state activates.";
-                };
-                intervalSeconds = lib.mkOption {
-                  type = lib.types.ints.positive;
-                  default = 5;
-                  description = "Polling interval in seconds.";
-                };
-              };
-            }
-          );
-          default = null;
-          description = ''
-            Recalibrate the Waybar battery percentage against a usable energy
-            floor instead of raw firmware capacity. Leave null to use Waybar's
-            built-in battery module.
-          '';
+        batteryProfiler = {
+          enable = lib.mkEnableOption "battery-profiler calibrated Waybar battery module" // {
+            default = config.dev.johnrinehart.battery-profiler.enable;
+          };
+          stateFile = lib.mkOption {
+            type = lib.types.str;
+            default = "/run/battery-profile/state.json";
+            description = "Runtime state JSON published by battery-profiler.";
+          };
+          battery = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            example = "BAT1";
+            description = ''
+              Power supply name under /sys/class/power_supply for sysfs fallback.
+              Leave null to auto-detect the first system battery.
+            '';
+          };
+          warningPercent = lib.mkOption {
+            type = lib.types.ints.between 0 100;
+            default = 30;
+            description = "Calibrated percentage at or below which warning state activates.";
+          };
+          criticalPercent = lib.mkOption {
+            type = lib.types.ints.between 0 100;
+            default = 15;
+            description = "Calibrated percentage at or below which critical state activates.";
+          };
+          intervalSeconds = lib.mkOption {
+            type = lib.types.ints.positive;
+            default = 5;
+            description = "Polling interval in seconds.";
+          };
         };
         connectivityInterfacePattern = lib.mkOption {
           type = lib.types.nullOr lib.types.str;
@@ -525,21 +504,10 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    assertions = lib.optionals (cfg.waybar.batteryCalibration != null) [
+    assertions = lib.optionals cfg.waybar.batteryProfiler.enable [
       {
-        assertion = cfg.waybar.batteryCalibration.emptyEnergyWh >= 0;
-        message = "dev.johnrinehart.desktop.greetd_niri.waybar.batteryCalibration.emptyEnergyWh must be non-negative.";
-      }
-      {
-        assertion =
-          cfg.waybar.batteryCalibration.criticalPercent <= cfg.waybar.batteryCalibration.warningPercent;
-        message = "dev.johnrinehart.desktop.greetd_niri.waybar.batteryCalibration.criticalPercent must not exceed warningPercent.";
-      }
-      {
-        assertion =
-          cfg.waybar.batteryCalibration.criticalVoltage == null
-          || cfg.waybar.batteryCalibration.criticalVoltage > 0;
-        message = "dev.johnrinehart.desktop.greetd_niri.waybar.batteryCalibration.criticalVoltage must be positive when set.";
+        assertion = cfg.waybar.batteryProfiler.criticalPercent <= cfg.waybar.batteryProfiler.warningPercent;
+        message = "dev.johnrinehart.desktop.greetd_niri.waybar.batteryProfiler.criticalPercent must not exceed warningPercent.";
       }
     ];
 
@@ -602,6 +570,7 @@ in
       ];
       partOf = [ "graphical-session.target" ];
       requisite = [ "graphical-session.target" ];
+      restartTriggers = [ config.environment.etc."xdg/waybar".source ];
       path = [
         pkgs.fuzzel
         pkgs.pavucontrol
@@ -737,7 +706,7 @@ in
         # (builtins.getFlake "github:niri-wm/niri?rev=${niriRev}").packages.${pkgs.stdenv.hostPlatform.system}.niri
       ]
       ++ lib.optional cfg.waybar.slicemkBattery.enable waybar-slicemk-battery
-      ++ lib.optional (cfg.waybar.batteryCalibration != null) waybar-battery
+      ++ lib.optional cfg.waybar.batteryProfiler.enable waybar-battery
       ++ [
         myMako
       ];
@@ -834,30 +803,26 @@ in
           else
             defaultSlicemkModuleConfig;
         configuredBatteryModuleEntry =
-          if cfg.waybar.batteryCalibration != null then ''"custom/battery",'' else defaultBatteryModuleEntry;
+          if cfg.waybar.batteryProfiler.enable then ''"custom/battery",'' else defaultBatteryModuleEntry;
         configuredBatteryModuleConfig =
           let
-            cal = cfg.waybar.batteryCalibration;
+            bp = cfg.waybar.batteryProfiler;
           in
-          if cal != null then
+          if bp.enable then
             let
               execCmd = lib.escapeShellArgs (
                 [
                   (lib.getExe waybar-battery)
-                  "--empty-energy-wh"
-                  (toString cal.emptyEnergyWh)
+                  "--state-file"
+                  bp.stateFile
                   "--warning-percent"
-                  (toString cal.warningPercent)
+                  (toString bp.warningPercent)
                   "--critical-percent"
-                  (toString cal.criticalPercent)
+                  (toString bp.criticalPercent)
                 ]
-                ++ lib.optionals (cal.battery != null) [
+                ++ lib.optionals (bp.battery != null) [
                   "--battery"
-                  cal.battery
-                ]
-                ++ lib.optionals (cal.criticalVoltage != null) [
-                  "--critical-voltage"
-                  (toString cal.criticalVoltage)
+                  bp.battery
                 ]
               );
             in
@@ -865,7 +830,7 @@ in
               "custom/battery": {
                 "exec": ${builtins.toJSON execCmd},
                 "return-type": "json",
-                "interval": ${toString cal.intervalSeconds},
+                "interval": ${toString bp.intervalSeconds},
                 "format": "{text}",
                 "hide-empty-text": true,
                 "escape": true,

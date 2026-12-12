@@ -1,4 +1,4 @@
-"""Tests for waybar-battery floor calibration and voltage warnings."""
+"""Tests for waybar-battery consuming battery-profiler state and sysfs fallback."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import io
 import json
 import pathlib
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 
@@ -23,180 +24,161 @@ def write_sysfs_device(
 
 
 class WaybarBatteryTest(unittest.TestCase):
-    def test_auto_detect_skips_peripheral_batteries(self) -> None:
+    def test_reads_fresh_profiler_state_discharging(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = pathlib.Path(tmp) / "state.json"
+            now = time.time()
+            state_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "updated_at": now,
+                        "status": "Discharging",
+                        "effective_percent": 7.4,
+                        "raw_percent": 31.0,
+                        "energy_wh": 11.8,
+                        "effective_full_wh": 38.0,
+                        "cutoff_energy_wh": 7.6,
+                        "usable_energy_wh": 2.25,
+                        "usable_full_wh": 30.4,
+                        "voltage_v": 12.19,
+                        "power_w": 43.2,
+                        "current_a": 3.54,
+                        "time_to_empty_s": 188.0,
+                        "time_to_full_s": None,
+                        "model": {
+                            "cell_count": 4,
+                            "r_int_ohm": 0.63,
+                            "v_cutoff_v": 12.0,
+                            "confidence": "high",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            state = mod.read_profiler_state(state_path, now=now + 2.0)
+            assert state is not None
+            payload = mod.format_waybar_payload(state)
+            self.assertEqual(payload["percentage"], 7)
+            self.assertEqual(payload["text"], f"7% {mod.LEVEL_ICONS[0]}")
+            self.assertEqual(payload["class"], ["critical"])
+            self.assertIn(
+                "Usable: 7% (2.2 / 30.4 Wh above 7.6 Wh cutoff)", payload["tooltip"]
+            )
+            self.assertIn("Raw: 31% (11.8 / 38.0 Wh)", payload["tooltip"])
+            self.assertIn("Discharging: 43.2 W (3.54 A)", payload["tooltip"])
+            self.assertIn("Time to 0%: 3m", payload["tooltip"])
+            self.assertIn("Profile: 4S | R_int 0.63", payload["tooltip"])
+
+    def test_reads_fresh_profiler_state_charging_cc_cv_eta(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = pathlib.Path(tmp) / "state.json"
+            now = time.time()
+            state_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "updated_at": now,
+                        "status": "Charging",
+                        "effective_percent": 52.0,
+                        "raw_percent": 67.0,
+                        "energy_wh": 18.0,
+                        "effective_full_wh": 26.9,
+                        "cutoff_energy_wh": 4.8,
+                        "usable_energy_wh": 11.5,
+                        "usable_full_wh": 22.1,
+                        "voltage_v": 17.32,
+                        "power_w": 16.9,
+                        "current_a": 0.98,
+                        "time_to_empty_s": None,
+                        "time_to_full_s": 3900.0,
+                        "model": {
+                            "cell_count": 4,
+                            "r_int_ohm": 0.63,
+                            "v_cutoff_v": 12.0,
+                            "confidence": "high",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            state = mod.read_profiler_state(state_path, now=now + 1.0)
+            assert state is not None
+            payload = mod.format_waybar_payload(state)
+            self.assertEqual(payload["percentage"], 52)
+            self.assertEqual(payload["text"], f"52% {mod.CHARGING_ICON}")
+            self.assertEqual(payload["class"], ["charging"])
+            self.assertIn("Charging: 16.9 W (0.98 A)", payload["tooltip"])
+            self.assertIn("Time to 100%: 1h 05m", payload["tooltip"])
+
+    def test_stale_profiler_state_falls_back_to_sysfs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            write_sysfs_device(
-                root,
-                "ACAD",
-                {"type": "Mains", "online": "1"},
+            state_path = root / "state.json"
+            state_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "updated_at": 1000.0,
+                        "status": "Discharging",
+                        "effective_percent": 5.0,
+                    }
+                ),
+                encoding="utf-8",
             )
+            ps_root = root / "ps"
             write_sysfs_device(
-                root,
+                ps_root,
                 "hidpp_battery_0",
                 {
                     "type": "Battery",
                     "scope": "Device",
                     "present": "1",
-                    "capacity": "80",
+                    "capacity": "90",
                 },
             )
-            bat1 = write_sysfs_device(
-                root,
+            write_sysfs_device(
+                ps_root,
                 "BAT1",
-                {"type": "Battery", "present": "1", "capacity": "50"},
-            )
-            self.assertEqual(mod.find_battery_dir(root), bat1)
-
-    def test_framie_charge_sysfs_calibration_and_critical_states(self) -> None:
-        # Reproduce 2026-12-12 pre-cutoff reading: 11.41 / 38.02 Wh (raw 30%) at 11.979 V, 43.7 W.
-        with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp)
-            bat = write_sysfs_device(
-                root,
-                "BAT1",
-                {
-                    "type": "Battery",
-                    "present": "1",
-                    "status": "Discharging",
-                    "voltage_min_design": "15400000",
-                    "voltage_now": "11979000",
-                    "charge_full": "2468831",  # 38.02 Wh at 15.4 V
-                    "charge_now": "740909",  # 11.41 Wh at 15.4 V
-                    "current_now": "3648050",  # 43.7 W at 11.979 V
-                    "capacity": "30",
-                },
-            )
-            reading = mod.read_battery(bat)
-            assert reading is not None
-            payload = mod.format_waybar_payload(
-                reading, empty_energy_wh=10.0, critical_voltage=12.5
-            )
-            self.assertEqual(payload["percentage"], 5)
-            self.assertEqual(payload["text"], f"5% {mod.LEVEL_ICONS[0]}")
-            self.assertEqual(payload["class"], ["critical"])
-            self.assertIn(
-                "Usable: 5% (1.4 / 28.0 Wh above 10.0 Wh floor)", payload["tooltip"]
-            )
-            self.assertIn("Raw: 30% (11.4 / 38.0 Wh)", payload["tooltip"])
-            self.assertIn("critical <= 12.5 V", payload["tooltip"])
-            self.assertIn("Discharging: 43.7 W (3.65 A)", payload["tooltip"])
-            self.assertIn("Time to floor: 2m", payload["tooltip"])
-
-    def test_below_floor_discharging_clamps_to_zero(self) -> None:
-        reading = mod.BatteryReading(
-            name="BAT1",
-            status="Discharging",
-            energy_wh=9.96,
-            full_wh=39.84,
-            raw_percent=25,
-            voltage_v=12.80,
-            power_w=40.7,
-        )
-        payload = mod.format_waybar_payload(
-            reading, empty_energy_wh=10.0, critical_voltage=12.5
-        )
-        self.assertEqual(payload["percentage"], 0)
-        self.assertEqual(payload["class"], ["critical"])
-        self.assertIn("Time to floor: 0m (at floor)", payload["tooltip"])
-
-    def test_below_floor_charging_shows_zero_and_charging_class(self) -> None:
-        reading = mod.BatteryReading(
-            name="BAT1",
-            status="Charging",
-            energy_wh=7.28,
-            full_wh=26.92,
-            raw_percent=27,
-            voltage_v=17.25,
-            power_w=30.0,
-        )
-        payload = mod.format_waybar_payload(
-            reading, empty_energy_wh=10.0, critical_voltage=12.5
-        )
-        self.assertEqual(payload["percentage"], 0)
-        self.assertEqual(payload["text"], f"0% {mod.CHARGING_ICON}")
-        self.assertEqual(payload["class"], ["charging"])
-        self.assertIn("to floor)", payload["tooltip"])
-        self.assertIn("Charging: 30.0 W (1.74 A)", payload["tooltip"])
-
-    def test_voltage_sag_forces_critical_even_above_percent_threshold(self) -> None:
-        reading = mod.BatteryReading(
-            name="BAT1",
-            status="Discharging",
-            energy_wh=20.0,
-            full_wh=38.0,
-            raw_percent=53,
-            voltage_v=12.45,
-            power_w=42.0,
-        )
-        payload = mod.format_waybar_payload(
-            reading, empty_energy_wh=10.0, critical_voltage=12.5
-        )
-        self.assertEqual(payload["percentage"], 36)
-        self.assertEqual(payload["class"], ["critical"])
-        self.assertIn("critical <= 12.5 V", payload["tooltip"])
-
-    def test_voltage_below_threshold_while_charging_is_not_critical(self) -> None:
-        reading = mod.BatteryReading(
-            name="BAT1",
-            status="Charging",
-            energy_wh=14.0,
-            full_wh=38.0,
-            raw_percent=37,
-            voltage_v=12.40,
-            power_w=25.0,
-        )
-        payload = mod.format_waybar_payload(
-            reading, empty_energy_wh=10.0, critical_voltage=12.5
-        )
-        self.assertEqual(payload["class"], ["charging"])
-
-    def test_energy_sysfs_convention_and_warning_state(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp)
-            bat = write_sysfs_device(
-                root,
-                "BAT0",
                 {
                     "type": "Battery",
                     "present": "1",
                     "status": "Discharging",
                     "energy_full": "50000000",
-                    "energy_now": "18000000",
-                    "power_now": "16000000",
-                    "voltage_now": "14800000",
-                    "capacity": "36",
+                    "energy_now": "12500000",
+                    "power_now": "15000000",
+                    "voltage_now": "15000000",
+                    "capacity": "25",
                 },
             )
-            reading = mod.read_battery(bat)
-            assert reading is not None
-            payload = mod.format_waybar_payload(
-                reading, empty_energy_wh=10.0, critical_voltage=12.5
-            )
-            self.assertEqual(payload["percentage"], 20)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = mod.main(
+                    [
+                        "--state-file",
+                        str(state_path),
+                        "--power-supply-root",
+                        str(ps_root),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["percentage"], 25)
             self.assertEqual(payload["class"], ["warning"])
-            self.assertIn("Time to floor: 30m", payload["tooltip"])
-            self.assertIn("Discharging: 16.0 W (1.08 A)", payload["tooltip"])
+            self.assertIn("Discharging: 15.0 W (1.00 A)", payload["tooltip"])
 
-    def test_degraded_full_below_floor_does_not_divide_by_zero(self) -> None:
-        reading = mod.BatteryReading(
-            name="BAT1",
-            status="Discharging",
-            energy_wh=8.0,
-            full_wh=9.0,
-            raw_percent=89,
-            voltage_v=13.0,
-            power_w=10.0,
-        )
-        payload = mod.format_waybar_payload(reading, empty_energy_wh=10.0)
-        self.assertEqual(payload["percentage"], 0)
-        self.assertEqual(payload["class"], ["critical"])
-
-    def test_cli_outputs_valid_json_when_missing_battery(self) -> None:
+    def test_missing_state_and_battery_returns_empty(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             buf = io.StringIO()
             with redirect_stdout(buf):
-                rc = mod.main(["--power-supply-root", tmp, "--empty-energy-wh", "10"])
+                rc = mod.main(
+                    [
+                        "--state-file",
+                        f"{tmp}/missing.json",
+                        "--power-supply-root",
+                        tmp,
+                    ]
+                )
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(buf.getvalue()), {"text": "", "class": []})
 

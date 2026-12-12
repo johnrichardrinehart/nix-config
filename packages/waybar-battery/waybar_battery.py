@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Report floor-calibrated laptop battery percentage for Waybar."""
+"""Report battery-profiler calibrated percentage and CC-CV ETA for Waybar."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import pathlib
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -13,20 +14,28 @@ LEVEL_ICONS = ("\uf244", "\uf243", "\uf242", "\uf241", "\uf240")
 CHARGING_ICON = "\uf5e7"
 PLUGGED_ICON = "\uf1e6"
 MIN_RATE_WATTS = 0.5
+DEFAULT_STATE_FILE = "/run/battery-profile/state.json"
+MAX_STATE_AGE_SECONDS = 60.0
 
 
 @dataclass(frozen=True)
-class BatteryReading:
-    """Raw measurements read from a sysfs power_supply battery directory."""
+class DisplayBatteryState:
+    """Normalized battery snapshot ready for Waybar JSON formatting."""
 
-    name: str
     status: str
+    effective_percent: int
+    raw_percent: int
+    usable_wh: float
+    usable_full_wh: float
+    cutoff_wh: float
     energy_wh: float
     full_wh: float
-    raw_percent: int
     voltage_v: float | None
     power_w: float | None
-    current_a: float | None = None
+    current_a: float | None
+    time_to_empty_s: float | None
+    time_to_full_s: float | None
+    model_summary: str | None = None
 
 
 def _read_text(path: pathlib.Path) -> str | None:
@@ -77,8 +86,90 @@ def find_battery_dir(
     return candidates[0]
 
 
-def read_battery(bat_dir: pathlib.Path) -> BatteryReading | None:
-    """Read energy, capacity, voltage, and power from a sysfs battery directory."""
+def read_profiler_state(
+    state_file: pathlib.Path,
+    *,
+    now: float | None = None,
+    max_age_seconds: float = MAX_STATE_AGE_SECONDS,
+) -> DisplayBatteryState | None:
+    """Read fresh calibrated state published by battery-profiler."""
+    if not state_file.is_file():
+        return None
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or data.get("schema_version") != 1:
+        return None
+    updated_at = data.get("updated_at")
+    if not isinstance(updated_at, (int, float)):
+        return None
+    ts_now = time.time() if now is None else now
+    if abs(ts_now - float(updated_at)) > max_age_seconds:
+        return None
+
+    eff_pct = data.get("effective_percent")
+    if not isinstance(eff_pct, (int, float)):
+        return None
+    raw_pct = data.get("raw_percent")
+    energy_wh = float(data.get("energy_wh") or 0.0)
+    full_wh = float(data.get("effective_full_wh") or data.get("full_energy_wh") or 0.0)
+    cutoff_wh = float(data.get("cutoff_energy_wh") or 0.0)
+    usable_wh = float(data.get("usable_energy_wh") or 0.0)
+    usable_full_wh = float(data.get("usable_full_wh") or 0.0)
+
+    voltage_v = data.get("voltage_v")
+    power_w = data.get("power_w")
+    current_a = data.get("current_a")
+    tte = data.get("time_to_empty_s")
+    ttf = data.get("time_to_full_s")
+
+    model = data.get("model")
+    model_summary: str | None = None
+    if isinstance(model, dict):
+        cells = model.get("cell_count")
+        r_int = model.get("r_int_ohm")
+        v_cut = model.get("v_cutoff_v")
+        conf = model.get("confidence")
+        parts: list[str] = []
+        if isinstance(cells, int):
+            parts.append(f"{cells}S")
+        if isinstance(r_int, (int, float)):
+            parts.append(f"R_int {float(r_int):.2f} \u03a9")
+        if isinstance(v_cut, (int, float)):
+            parts.append(f"V_cut {float(v_cut):.1f} V")
+        if parts:
+            suffix = f" ({conf})" if conf else ""
+            model_summary = f"Profile: {' | '.join(parts)}{suffix}"
+
+    return DisplayBatteryState(
+        status=str(data.get("status") or "Unknown"),
+        effective_percent=max(0, min(100, int(round(float(eff_pct))))),
+        raw_percent=max(
+            0,
+            min(
+                100,
+                int(round(float(raw_pct)))
+                if isinstance(raw_pct, (int, float))
+                else int(round(float(eff_pct))),
+            ),
+        ),
+        usable_wh=usable_wh,
+        usable_full_wh=usable_full_wh,
+        cutoff_wh=cutoff_wh,
+        energy_wh=energy_wh,
+        full_wh=full_wh,
+        voltage_v=float(voltage_v) if isinstance(voltage_v, (int, float)) else None,
+        power_w=float(power_w) if isinstance(power_w, (int, float)) else None,
+        current_a=float(current_a) if isinstance(current_a, (int, float)) else None,
+        time_to_empty_s=float(tte) if isinstance(tte, (int, float)) else None,
+        time_to_full_s=float(ttf) if isinstance(ttf, (int, float)) else None,
+        model_summary=model_summary,
+    )
+
+
+def read_sysfs_fallback(bat_dir: pathlib.Path) -> DisplayBatteryState | None:
+    """Fallback direct sysfs reading when battery-profiler state is absent."""
     status = _read_text(bat_dir / "status") or "Unknown"
     voltage_uv = _read_int(bat_dir / "voltage_now")
     voltage_v = (
@@ -113,27 +204,43 @@ def read_battery(bat_dir: pathlib.Path) -> BatteryReading | None:
         power_w = current_a * voltage_v
     else:
         power_w = None
-    raw_capacity = _read_int(bat_dir / "capacity")
-    if raw_capacity is None:
-        raw_percent = max(0, min(100, round(100.0 * energy_wh / full_wh)))
-    else:
-        raw_percent = max(0, min(100, raw_capacity))
 
-    return BatteryReading(
-        name=bat_dir.name,
+    raw_capacity = _read_int(bat_dir / "capacity")
+    raw_percent = (
+        max(0, min(100, raw_capacity))
+        if raw_capacity is not None
+        else max(0, min(100, round(100.0 * energy_wh / full_wh)))
+    )
+
+    tte: float | None = None
+    ttf: float | None = None
+    if power_w is not None and power_w > MIN_RATE_WATTS:
+        if status == "Discharging":
+            tte = max(0.0, (energy_wh / power_w) * 3600.0)
+        elif status == "Charging":
+            ttf = max(0.0, (max(0.0, full_wh - energy_wh) / power_w) * 3600.0)
+
+    return DisplayBatteryState(
         status=status,
+        effective_percent=raw_percent,
+        raw_percent=raw_percent,
+        usable_wh=energy_wh,
+        usable_full_wh=full_wh,
+        cutoff_wh=0.0,
         energy_wh=energy_wh,
         full_wh=full_wh,
-        raw_percent=raw_percent,
         voltage_v=voltage_v,
         power_w=power_w,
         current_a=current_a,
+        time_to_empty_s=tte,
+        time_to_full_s=ttf,
+        model_summary=None,
     )
 
 
-def format_duration(hours: float) -> str:
-    """Format a duration in hours as 'Xh YYm' or 'Ym'."""
-    total_minutes = round(max(0.0, hours) * 60.0)
+def format_duration_seconds(seconds: float) -> str:
+    """Format a duration in seconds as 'Xh YYm' or 'Ym'."""
+    total_minutes = round(max(0.0, seconds) / 60.0)
     if total_minutes <= 0:
         return "0m"
     whole_hours, minutes = divmod(total_minutes, 60)
@@ -150,32 +257,17 @@ def select_level_icon(percent: int) -> str:
 
 
 def format_waybar_payload(
-    reading: BatteryReading | None,
+    state: DisplayBatteryState | None,
     *,
-    empty_energy_wh: float = 0.0,
-    critical_voltage: float | None = None,
     warning_percent: int = 30,
     critical_percent: int = 15,
 ) -> dict[str, Any]:
-    """Build the JSON object consumed by Waybar's custom module."""
-    if reading is None:
+    """Build the JSON object consumed by Waybar's custom/battery module."""
+    if state is None:
         return {"text": "", "class": []}
 
-    floor_wh = max(0.0, empty_energy_wh)
-    usable_wh = max(0.0, reading.energy_wh - floor_wh)
-    usable_full_wh = max(0.0, reading.full_wh - floor_wh)
-    if usable_full_wh <= 0.0:
-        percent = 0
-    else:
-        percent = max(0, min(100, round(100.0 * usable_wh / usable_full_wh)))
-
-    status = reading.status
-    voltage_critical = (
-        status == "Discharging"
-        and critical_voltage is not None
-        and reading.voltage_v is not None
-        and reading.voltage_v <= critical_voltage
-    )
+    percent = max(0, min(100, state.effective_percent))
+    status = state.status
 
     if status == "Charging":
         icon = CHARGING_ICON
@@ -192,24 +284,28 @@ def format_waybar_payload(
     elif status == "Full":
         classes.append("full")
     elif status == "Discharging":
-        if percent <= critical_percent or voltage_critical:
+        if percent <= critical_percent:
             classes.append("critical")
         elif percent <= warning_percent:
             classes.append("warning")
 
-    tooltip_lines = [
-        f"Usable: {percent}% ({usable_wh:.1f} / {usable_full_wh:.1f} Wh above {floor_wh:.1f} Wh floor)",
-        f"Raw: {reading.raw_percent}% ({reading.energy_wh:.1f} / {reading.full_wh:.1f} Wh)",
-    ]
+    tooltip_lines: list[str] = []
+    if state.cutoff_wh > 0.05:
+        tooltip_lines.append(
+            f"Usable: {percent}% ({state.usable_wh:.1f} / {state.usable_full_wh:.1f} Wh "
+            f"above {state.cutoff_wh:.1f} Wh cutoff)"
+        )
+    else:
+        tooltip_lines.append(
+            f"Usable: {percent}% ({state.usable_wh:.1f} / {state.usable_full_wh:.1f} Wh)"
+        )
+    tooltip_lines.append(
+        f"Raw: {state.raw_percent}% ({state.energy_wh:.1f} / {state.full_wh:.1f} Wh)"
+    )
 
     metrics: list[str] = []
-    if reading.voltage_v is not None:
-        if voltage_critical and critical_voltage is not None:
-            metrics.append(
-                f"Voltage: {reading.voltage_v:.2f} V (critical <= {critical_voltage:g} V)"
-            )
-        else:
-            metrics.append(f"Voltage: {reading.voltage_v:.2f} V")
+    if state.voltage_v is not None:
+        metrics.append(f"Voltage: {state.voltage_v:.2f} V")
     rate_label = (
         "Charging"
         if status == "Charging"
@@ -217,41 +313,41 @@ def format_waybar_payload(
         if status == "Discharging"
         else "Power"
     )
-    current_a = reading.current_a
+    current_a = state.current_a
     if (
         current_a is None
-        and reading.power_w is not None
-        and reading.voltage_v is not None
-        and reading.voltage_v > 0
+        and state.power_w is not None
+        and state.voltage_v is not None
+        and state.voltage_v > 0
     ):
-        current_a = reading.power_w / reading.voltage_v
-    if reading.power_w is not None:
+        current_a = state.power_w / state.voltage_v
+    if state.power_w is not None:
         if current_a is not None:
-            metrics.append(f"{rate_label}: {reading.power_w:.1f} W ({current_a:.2f} A)")
+            metrics.append(f"{rate_label}: {state.power_w:.1f} W ({current_a:.2f} A)")
         else:
-            metrics.append(f"{rate_label}: {reading.power_w:.1f} W")
+            metrics.append(f"{rate_label}: {state.power_w:.1f} W")
     elif current_a is not None:
         metrics.append(f"{rate_label}: {current_a:.2f} A")
     if metrics:
         tooltip_lines.append(" | ".join(metrics))
 
-    if reading.power_w is not None and reading.power_w > MIN_RATE_WATTS:
-        if status == "Discharging":
-            if usable_wh <= 0.0:
-                tooltip_lines.append("Time to floor: 0m (at floor)")
-            else:
-                tooltip_lines.append(
-                    f"Time to floor: {format_duration(usable_wh / reading.power_w)}"
-                )
-        elif status == "Charging":
-            to_full_wh = max(0.0, reading.full_wh - reading.energy_wh)
-            line = f"Time to full: {format_duration(to_full_wh / reading.power_w)}"
-            if reading.energy_wh < floor_wh:
-                to_floor = format_duration(
-                    (floor_wh - reading.energy_wh) / reading.power_w
-                )
-                line += f" ({to_floor} to floor)"
-            tooltip_lines.append(line)
+    if status == "Discharging" and state.time_to_empty_s is not None:
+        if state.time_to_empty_s <= 0.0:
+            tooltip_lines.append("Time to 0%: 0m (cutoff imminent)")
+        else:
+            tooltip_lines.append(
+                f"Time to 0%: {format_duration_seconds(state.time_to_empty_s)}"
+            )
+    elif status == "Charging" and state.time_to_full_s is not None:
+        if state.time_to_full_s <= 0.0:
+            tooltip_lines.append("Time to 100%: 0m")
+        else:
+            tooltip_lines.append(
+                f"Time to 100%: {format_duration_seconds(state.time_to_full_s)}"
+            )
+
+    if state.model_summary:
+        tooltip_lines.append(state.model_summary)
 
     return {
         "text": f"{percent}% {icon}",
@@ -264,29 +360,22 @@ def format_waybar_payload(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="waybar-battery",
-        description="Report floor-calibrated laptop battery percentage for Waybar.",
+        description="Report battery-profiler calibrated percentage and ETA for Waybar.",
+    )
+    parser.add_argument(
+        "--state-file",
+        default=DEFAULT_STATE_FILE,
+        help="Runtime state JSON published by battery-profiler.",
     )
     parser.add_argument(
         "--battery",
         default=None,
-        help="Power supply name under --power-supply-root (auto-detect when omitted).",
+        help="Power supply name for sysfs fallback (auto-detect when omitted).",
     )
     parser.add_argument(
         "--power-supply-root",
         default="/sys/class/power_supply",
-        help="Sysfs power_supply directory.",
-    )
-    parser.add_argument(
-        "--empty-energy-wh",
-        type=float,
-        default=0.0,
-        help="Energy floor (Wh) reported as 0%% usable charge.",
-    )
-    parser.add_argument(
-        "--critical-voltage",
-        type=float,
-        default=None,
-        help="Discharging pack voltage (V) at or below which status becomes critical.",
+        help="Sysfs power_supply directory for fallback.",
     )
     parser.add_argument(
         "--warning-percent",
@@ -305,12 +394,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    bat_dir = find_battery_dir(pathlib.Path(args.power_supply_root), args.battery)
-    reading = read_battery(bat_dir) if bat_dir is not None else None
+    state = read_profiler_state(pathlib.Path(args.state_file))
+    if state is None:
+        bat_dir = find_battery_dir(pathlib.Path(args.power_supply_root), args.battery)
+        state = read_sysfs_fallback(bat_dir) if bat_dir is not None else None
     payload = format_waybar_payload(
-        reading,
-        empty_energy_wh=args.empty_energy_wh,
-        critical_voltage=args.critical_voltage,
+        state,
         warning_percent=args.warning_percent,
         critical_percent=args.critical_percent,
     )
