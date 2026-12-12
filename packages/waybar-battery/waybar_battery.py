@@ -26,6 +26,7 @@ class BatteryReading:
     raw_percent: int
     voltage_v: float | None
     power_w: float | None
+    current_a: float | None = None
 
 
 def _read_text(path: pathlib.Path) -> str | None:
@@ -101,16 +102,17 @@ def read_battery(bat_dir: pathlib.Path) -> BatteryReading | None:
         energy_wh = max(0.0, (charge_now / 1_000_000.0) * v_nom)
         full_wh = (charge_full / 1_000_000.0) * v_nom
 
+    current_ua = _read_int(bat_dir / "current_now")
+    current_a = abs(current_ua) / 1_000_000.0 if current_ua is not None else None
     power_uw = _read_int(bat_dir / "power_now")
     if power_uw is not None:
         power_w: float | None = abs(power_uw) / 1_000_000.0
+        if current_a is None and voltage_v is not None and voltage_v > 0:
+            current_a = power_w / voltage_v
+    elif current_a is not None and voltage_v is not None:
+        power_w = current_a * voltage_v
     else:
-        current_ua = _read_int(bat_dir / "current_now")
-        if current_ua is not None and voltage_v is not None:
-            power_w = (abs(current_ua) / 1_000_000.0) * voltage_v
-        else:
-            power_w = None
-
+        power_w = None
     raw_capacity = _read_int(bat_dir / "capacity")
     if raw_capacity is None:
         raw_percent = max(0, min(100, round(100.0 * energy_wh / full_wh)))
@@ -125,6 +127,7 @@ def read_battery(bat_dir: pathlib.Path) -> BatteryReading | None:
         raw_percent=raw_percent,
         voltage_v=voltage_v,
         power_w=power_w,
+        current_a=current_a,
     )
 
 
@@ -207,8 +210,28 @@ def format_waybar_payload(
             )
         else:
             metrics.append(f"Voltage: {reading.voltage_v:.2f} V")
+    rate_label = (
+        "Charging"
+        if status == "Charging"
+        else "Discharging"
+        if status == "Discharging"
+        else "Power"
+    )
+    current_a = reading.current_a
+    if (
+        current_a is None
+        and reading.power_w is not None
+        and reading.voltage_v is not None
+        and reading.voltage_v > 0
+    ):
+        current_a = reading.power_w / reading.voltage_v
     if reading.power_w is not None:
-        metrics.append(f"Power: {reading.power_w:.1f} W")
+        if current_a is not None:
+            metrics.append(f"{rate_label}: {reading.power_w:.1f} W ({current_a:.2f} A)")
+        else:
+            metrics.append(f"{rate_label}: {reading.power_w:.1f} W")
+    elif current_a is not None:
+        metrics.append(f"{rate_label}: {current_a:.2f} A")
     if metrics:
         tooltip_lines.append(" | ".join(metrics))
 

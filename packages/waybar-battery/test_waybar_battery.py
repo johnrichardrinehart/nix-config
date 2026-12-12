@@ -80,6 +80,7 @@ class WaybarBatteryTest(unittest.TestCase):
             )
             self.assertIn("Raw: 30% (11.4 / 38.0 Wh)", payload["tooltip"])
             self.assertIn("critical <= 12.5 V", payload["tooltip"])
+            self.assertIn("Discharging: 43.7 W (3.65 A)", payload["tooltip"])
             self.assertIn("Time to floor: 2m", payload["tooltip"])
 
     def test_below_floor_discharging_clamps_to_zero(self) -> None:
@@ -116,6 +117,7 @@ class WaybarBatteryTest(unittest.TestCase):
         self.assertEqual(payload["text"], f"0% {mod.CHARGING_ICON}")
         self.assertEqual(payload["class"], ["charging"])
         self.assertIn("to floor)", payload["tooltip"])
+        self.assertIn("Charging: 30.0 W (1.74 A)", payload["tooltip"])
 
     def test_voltage_sag_forces_critical_even_above_percent_threshold(self) -> None:
         reading = mod.BatteryReading(
@@ -174,6 +176,7 @@ class WaybarBatteryTest(unittest.TestCase):
             self.assertEqual(payload["percentage"], 20)
             self.assertEqual(payload["class"], ["warning"])
             self.assertIn("Time to floor: 30m", payload["tooltip"])
+            self.assertIn("Discharging: 16.0 W (1.08 A)", payload["tooltip"])
 
     def test_degraded_full_below_floor_does_not_divide_by_zero(self) -> None:
         reading = mod.BatteryReading(
