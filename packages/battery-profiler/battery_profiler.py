@@ -1173,8 +1173,22 @@ def estimate_charging_eta_seconds(
     for the specific battery, accounting for the nominal-vs-charging voltage
     ratio) with live CV exponential current decay when active.
     """
+    if full_wh <= 0:
+        return 0.0
     remaining_wh = max(0.0, full_wh - energy_wh)
-    if remaining_wh <= 0.05 or full_wh <= 0:
+    if remaining_wh <= 0.05:
+        if current_a is not None and current_a > CHARGE_ZERO_CURRENT_A:
+            # Fuel gauge reached full_wh while CV trickle current is still flowing
+            # (held at 99% until current_a <= CHARGE_ZERO_CURRENT_A). Estimate
+            # remaining tail from live CV exponential decay instead of returning 0m.
+            tau_s: float = 1200.0
+            if cv_history and len(cv_history) >= 4:
+                t0, i0 = cv_history[0]
+                t1, i1 = cv_history[-1]
+                dt = t1 - t0
+                if dt >= 180.0 and i0 > i1 * 1.03 and i1 > 0.05:
+                    tau_s = max(300.0, min(7200.0, dt / math.log(i0 / i1)))
+            return max(60.0, tau_s * math.log(current_a / CHARGE_ZERO_CURRENT_A))
         return 0.0
     if power_w is None or power_w <= MIN_RATE_WATTS:
         return None

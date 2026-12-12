@@ -658,6 +658,30 @@ class BatteryProfilerModelTest(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_cv_trickle_tail_at_full_wh_never_returns_zero_eta_at_99_pct(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = mod.BatteryHistoryStore(pathlib.Path(tmp) / "history.db")
+            try:
+                now = 1_797_086_000.0
+                probe = make_sample(
+                    ts=now,
+                    status="Charging",
+                    energy_wh=26.92,
+                    full_wh=26.92,
+                    voltage_v=17.38,
+                    current_a=0.15,
+                    power_w=2.6,
+                )
+                model = mod.fit_battery_model(store, probe, now=now)
+                ev = mod.BatteryStateEvaluator()
+                state = ev.evaluate(probe, model)
+                self.assertEqual(state["effective_percent_int"], 99)
+                assert state["time_to_full_s"] is not None
+                # Must not report 0m while still held at 99% with 0.15 A flowing.
+                self.assertGreaterEqual(state["time_to_full_s"], 60.0)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
