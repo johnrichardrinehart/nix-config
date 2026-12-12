@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import datetime
+import os
+import signal
 import json
 import pathlib
 import time
@@ -16,6 +19,8 @@ PLUGGED_ICON = "\uf1e6"
 MIN_RATE_WATTS = 0.5
 DEFAULT_STATE_FILE = "/run/battery-profile/state.json"
 MAX_STATE_AGE_SECONDS = 60.0
+DISPLAY_MODES = ("percent", "time", "energy_voltage")
+WAYBAR_COMM_NAMES = frozenset({"waybar", ".waybar-wrapped"})
 
 
 @dataclass(frozen=True)
@@ -249,6 +254,63 @@ def format_duration_seconds(seconds: float) -> str:
     return f"{minutes}m"
 
 
+def format_local_clock(seconds_from_now: float, *, now: float | None = None) -> str:
+    """Format the local clock time (HH:MM) after adding seconds_from_now."""
+    base = time.time() if now is None else now
+    target = datetime.datetime.fromtimestamp(
+        base + max(0.0, seconds_from_now)
+    ).astimezone()
+    return target.strftime("%H:%M")
+
+
+def default_mode_file() -> pathlib.Path:
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime_dir:
+        return pathlib.Path(runtime_dir) / "waybar-battery-mode"
+    return pathlib.Path(f"/tmp/waybar-battery-mode-{os.getuid()}")
+
+
+def read_display_mode(mode_file: pathlib.Path) -> str:
+    try:
+        raw = mode_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return DISPLAY_MODES[0]
+    return raw if raw in DISPLAY_MODES else DISPLAY_MODES[0]
+
+
+def cycle_display_mode(mode_file: pathlib.Path) -> str:
+    current = read_display_mode(mode_file)
+    next_mode = DISPLAY_MODES[(DISPLAY_MODES.index(current) + 1) % len(DISPLAY_MODES)]
+    mode_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = mode_file.with_suffix(".tmp")
+    tmp.write_text(f"{next_mode}\n", encoding="utf-8")
+    tmp.replace(mode_file)
+    return next_mode
+
+
+def signal_waybar(sig_offset: int) -> int:
+    """Send SIGRTMIN+sig_offset to the current user's running Waybar processes."""
+    sig = signal.SIGRTMIN + sig_offset
+    uid = os.getuid()
+    signaled = 0
+    proc_root = pathlib.Path("/proc")
+    if not proc_root.is_dir():
+        return 0
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            if entry.stat().st_uid != uid:
+                continue
+            comm = (entry / "comm").read_text(encoding="utf-8").strip()
+            if comm in WAYBAR_COMM_NAMES:
+                os.kill(int(entry.name), sig)
+                signaled += 1
+        except OSError:
+            continue
+    return signaled
+
+
 def select_level_icon(percent: int) -> str:
     """Pick the Waybar battery level glyph for a 0..100 percentage."""
     clamped = max(0, min(100, percent))
@@ -261,6 +323,8 @@ def format_waybar_payload(
     *,
     warning_percent: int = 30,
     critical_percent: int = 15,
+    mode: str = "percent",
+    now: float | None = None,
 ) -> dict[str, Any]:
     """Build the JSON object consumed by Waybar's custom/battery module."""
     if state is None:
@@ -341,26 +405,46 @@ def format_waybar_payload(
     if metrics:
         tooltip_lines.append(" | ".join(metrics))
 
+    eta_pill: str | None = None
     if status == "Discharging" and state.time_to_empty_s is not None:
         if state.time_to_empty_s <= 0.0:
             tooltip_lines.append("Time to 0%: 0m (cutoff imminent)")
+            eta_pill = "0m"
         else:
-            tooltip_lines.append(
-                f"Time to 0%: {format_duration_seconds(state.time_to_empty_s)}"
-            )
+            dur = format_duration_seconds(state.time_to_empty_s)
+            clock = format_local_clock(state.time_to_empty_s, now=now)
+            tooltip_lines.append(f"Time to 0%: {dur} (at {clock})")
+            eta_pill = f"{dur} ({clock})"
     elif status == "Charging" and state.time_to_full_s is not None:
         if state.time_to_full_s <= 0.0:
             tooltip_lines.append("Time to 100%: 0m")
+            eta_pill = "0m"
         else:
-            tooltip_lines.append(
-                f"Time to 100%: {format_duration_seconds(state.time_to_full_s)}"
-            )
+            dur = format_duration_seconds(state.time_to_full_s)
+            clock = format_local_clock(state.time_to_full_s, now=now)
+            tooltip_lines.append(f"Time to 100%: {dur} (at {clock})")
+            eta_pill = f"{dur} ({clock})"
 
     if state.model_summary:
         tooltip_lines.append(state.model_summary)
 
+    if mode == "time":
+        if eta_pill is not None:
+            pill_text = f"{eta_pill} {icon}"
+        elif status == "Full":
+            pill_text = f"Full {icon}"
+        else:
+            pill_text = f"{percent}% {icon}"
+    elif mode == "energy_voltage":
+        if state.voltage_v is not None:
+            pill_text = f"{usable_d:.1f} Wh / {state.voltage_v:.1f} V {icon}"
+        else:
+            pill_text = f"{usable_d:.1f} Wh {icon}"
+    else:
+        pill_text = f"{percent}% {icon}"
+
     return {
-        "text": f"{percent}% {icon}",
+        "text": pill_text,
         "tooltip": "\n".join(tooltip_lines),
         "class": classes,
         "percentage": percent,
@@ -399,11 +483,33 @@ def build_parser() -> argparse.ArgumentParser:
         default=15,
         help="Calibrated percentage at or below which critical state activates.",
     )
+    parser.add_argument(
+        "--mode-file",
+        default=None,
+        help="Path storing the active Waybar pill display mode.",
+    )
+    parser.add_argument(
+        "--cycle-mode",
+        action="store_true",
+        help="Advance the pill display mode (percent -> time -> energy_voltage) and exit.",
+    )
+    parser.add_argument(
+        "--signal",
+        type=int,
+        default=None,
+        help="Send SIGRTMIN+N to the user's Waybar process after cycling mode.",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    mode_file = pathlib.Path(args.mode_file) if args.mode_file else default_mode_file()
+    if args.cycle_mode:
+        cycle_display_mode(mode_file)
+        if args.signal is not None:
+            signal_waybar(args.signal)
+        return 0
     state = read_profiler_state(pathlib.Path(args.state_file))
     if state is None:
         bat_dir = find_battery_dir(pathlib.Path(args.power_supply_root), args.battery)
@@ -412,6 +518,7 @@ def main(argv: list[str] | None = None) -> int:
         state,
         warning_percent=args.warning_percent,
         critical_percent=args.critical_percent,
+        mode=read_display_mode(mode_file),
     )
     print(json.dumps(payload, ensure_ascii=False))
     return 0

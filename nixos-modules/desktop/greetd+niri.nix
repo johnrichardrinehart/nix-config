@@ -432,7 +432,7 @@ in
           };
           intervalSeconds = lib.mkOption {
             type = lib.types.ints.positive;
-            default = 5;
+            default = 2;
             description = "Polling interval in seconds.";
           };
         };
@@ -825,12 +825,20 @@ in
                   bp.battery
                 ]
               );
+              cycleCmd = lib.escapeShellArgs [
+                (lib.getExe waybar-battery)
+                "--cycle-mode"
+                "--signal"
+                "8"
+              ];
             in
             ''
               "custom/battery": {
                 "exec": ${builtins.toJSON execCmd},
+                "on-click": ${builtins.toJSON cycleCmd},
                 "return-type": "json",
                 "interval": ${toString bp.intervalSeconds},
+                "signal": 8,
                 "format": "{text}",
                 "hide-empty-text": true,
                 "escape": true,

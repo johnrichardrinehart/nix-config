@@ -209,6 +209,68 @@ class WaybarBatteryTest(unittest.TestCase):
         )
         self.assertIn("Raw: 100% (26.9 / 26.9 Wh)", payload["tooltip"])
 
+    def test_click_cycle_modes_and_local_target_time(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mode_file = pathlib.Path(tmp) / "mode"
+            self.assertEqual(mod.read_display_mode(mode_file), "percent")
+            self.assertEqual(mod.cycle_display_mode(mode_file), "time")
+            self.assertEqual(mod.cycle_display_mode(mode_file), "energy_voltage")
+            self.assertEqual(mod.cycle_display_mode(mode_file), "percent")
+
+            now = 1_797_096_000.0
+            expected_clock = mod.format_local_clock(2520.0, now=now)
+            state = mod.DisplayBatteryState(
+                status="Discharging",
+                effective_percent=75,
+                raw_percent=77,
+                usable_wh=18.2,
+                usable_full_wh=24.4,
+                cutoff_wh=2.5,
+                energy_wh=20.7,
+                full_wh=26.9,
+                voltage_v=15.18,
+                power_w=25.2,
+                current_a=1.66,
+                time_to_empty_s=2520.0,
+                time_to_full_s=None,
+                model_summary="4S | R_int 0.68 Ω | V_cut 12.0 V (high)",
+            )
+            p_pct = mod.format_waybar_payload(state, mode="percent", now=now)
+            p_time = mod.format_waybar_payload(state, mode="time", now=now)
+            p_ev = mod.format_waybar_payload(state, mode="energy_voltage", now=now)
+
+            self.assertEqual(p_pct["text"], f"75% {mod.LEVEL_ICONS[3]}")
+            self.assertEqual(
+                p_time["text"], f"42m ({expected_clock}) {mod.LEVEL_ICONS[3]}"
+            )
+            self.assertEqual(p_ev["text"], f"18.2 Wh / 15.2 V {mod.LEVEL_ICONS[3]}")
+            for payload in (p_pct, p_time, p_ev):
+                self.assertIn(
+                    f"Time to 0%: 42m (at {expected_clock})", payload["tooltip"]
+                )
+
+            chg_clock = mod.format_local_clock(1680.0, now=now)
+            chg_state = mod.DisplayBatteryState(
+                status="Charging",
+                effective_percent=85,
+                raw_percent=87,
+                usable_wh=20.7,
+                usable_full_wh=24.4,
+                cutoff_wh=2.5,
+                energy_wh=23.2,
+                full_wh=26.9,
+                voltage_v=17.35,
+                power_w=9.5,
+                current_a=0.55,
+                time_to_empty_s=None,
+                time_to_full_s=1680.0,
+            )
+            p_chg_time = mod.format_waybar_payload(chg_state, mode="time", now=now)
+            self.assertEqual(
+                p_chg_time["text"], f"28m ({chg_clock}) {mod.CHARGING_ICON}"
+            )
+            self.assertIn(f"Time to 100%: 28m (at {chg_clock})", p_chg_time["tooltip"])
+
 
 if __name__ == "__main__":
     unittest.main()
