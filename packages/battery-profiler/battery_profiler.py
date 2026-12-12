@@ -1032,12 +1032,14 @@ def estimate_charging_eta_seconds(
     current_a: float | None,
     voltage_v: float | None,
     model: LearnedBatteryModel,
+    v_nom: float | None = None,
     cv_history: list[tuple[float, float]] | None = None,
 ) -> float | None:
     """Estimate remaining seconds until charging current reaches 0 (100%).
 
     Combines learned per-SoC charging power bins (handling both CC and CV taper
-    for the specific battery) with live CV exponential current decay when active.
+    for the specific battery, accounting for the nominal-vs-charging voltage
+    ratio) with live CV exponential current decay when active.
     """
     remaining_wh = max(0.0, full_wh - energy_wh)
     if remaining_wh <= 0.05 or full_wh <= 0:
@@ -1051,11 +1053,18 @@ def estimate_charging_eta_seconds(
         and model.v_chg_max_v > 0
         and voltage_v >= model.v_chg_max_v - 0.15 * model.cell_count
     )
+    nom_v = v_nom if (v_nom is not None and v_nom > 0) else (3.85 * model.cell_count)
+    # energy_wh uses nominal voltage (V_nom) while power_w uses charging voltage
+    # (V_chg > V_nom); scale delivered power by V_nom / V_chg so dE/P matches Ah/I.
+    v_ratio = nom_v / model.v_chg_max_v if model.v_chg_max_v > nom_v > 0 else 1.0
 
     # 1. Integrate learned charge_power_bins from q_now to 1.0, scaled to live charger.
-    bins = model.charge_power_bins
+    bins = list(model.charge_power_bins)
     if len(bins) >= 4:
-        # Interpolate expected charging power at q_now to adapt for different chargers.
+        p_term = model.i_term_a * model.v_chg_max_v
+        if bins[-1][0] < 1.0:
+            bins.append([1.0, min(bins[-1][1], p_term)])
+
         def interp_chg_w(q: float) -> float:
             if q <= bins[0][0]:
                 return bins[0][1]
@@ -1090,10 +1099,9 @@ def estimate_charging_eta_seconds(
                 base_w = interp_chg_w(q_mid)
                 # Apply charger scaling only in the CC plateau; keep CV taper unscaled.
                 bin_scale = cc_scale if base_w >= 0.85 * max_bin_w else 1.0
-                p_est = max(model.i_term_a * model.v_chg_max_v, base_w * bin_scale)
-                hours += (dq * full_wh) / p_est
+                p_stored = max(p_term, base_w * bin_scale) * v_ratio
+                hours += (dq * full_wh) / p_stored
             return max(0.0, hours * 3600.0)
-    # 2. Live CV exponential decay fit: I(t) = I0 * exp(-t / tau) => t_rem = tau * ln(I / I_term).
     if in_cv and current_a is not None and current_a > model.i_term_a:
         tau_s: float | None = None
         if cv_history and len(cv_history) >= 4:
@@ -1245,47 +1253,22 @@ class BatteryStateEvaluator:
             )
             energy_based_pct = 100.0 * f_e
 
-            # Fast voltage guard engages in the low-voltage cutoff knee (<= V_cut + 0.25 V/cell);
-            # above the knee, use matched-lag (v_slow, i_slow) only when OCV indicates low SoC.
-            v_low_probe = (
-                min(sample.voltage_v, self._v_fast)
-                if (sample.voltage_v is not None and self._v_fast is not None)
-                else (
-                    sample.voltage_v if sample.voltage_v is not None else self._v_fast
+            # Lag-free terminal-voltage cutoff knee guard:
+            # Above V_cut + 0.15 V/cell, trust coulomb energy against load-adjusted
+            # q_cut (Li-ion's mid-SoC OCV plateau is too flat for OCV inversion, and
+            # mixing fast V with lagged fuel-gauge I creates false dips). Inside the
+            # steep low-voltage knee, map smoothed terminal voltage directly to 0..10%,
+            # snapping to 0% immediately if live voltage hits V_cut.
+            v_knee_span = 0.15 * model.cell_count
+            if sample.voltage_v is not None and sample.voltage_v <= model.v_cutoff_v:
+                voltage_based_pct = 0.0
+            elif (
+                self._v_fast is not None
+                and self._v_fast <= model.v_cutoff_v + v_knee_span
+            ):
+                voltage_based_pct = 10.0 * max(
+                    0.0, (self._v_fast - model.v_cutoff_v) / v_knee_span
                 )
-            )
-            near_cutoff = (
-                v_low_probe is not None
-                and v_low_probe <= model.v_cutoff_v + 0.25 * model.cell_count
-            )
-            if near_cutoff and v_low_probe is not None:
-                if v_low_probe <= model.v_cutoff_v:
-                    voltage_based_pct = 0.0
-                else:
-                    i_live = i_eff if (i_eff is not None and i_eff > 0.05) else i_load
-                    ocv_cut_live = model.v_cutoff_v + i_live * model.r_int_ohm
-                    q_cut_live = min(0.95, _invert_curve(model.ocv_curve, ocv_cut_live))
-                    q_v = _invert_curve(
-                        model.ocv_curve, v_low_probe + i_live * model.r_int_ohm
-                    )
-                    f_v = (
-                        0.0
-                        if q_cut_live >= 0.99
-                        else max(0.0, min(1.0, (q_v - q_cut_live) / (1.0 - q_cut_live)))
-                    )
-                    voltage_based_pct = 100.0 * f_v
-            elif self._v_slow is not None and self._i_slow is not None:
-                q_v = _invert_curve(
-                    model.ocv_curve, self._v_slow + self._i_slow * model.r_int_ohm
-                )
-                f_v_slow = (
-                    0.0
-                    if q_cut >= 0.99
-                    else max(0.0, min(1.0, (q_v - q_cut) / (1.0 - q_cut)))
-                )
-                if f_v_slow < 0.35:
-                    voltage_based_pct = 100.0 * f_v_slow
-
             raw_eff = (
                 min(energy_based_pct, voltage_based_pct)
                 if voltage_based_pct is not None
@@ -1361,6 +1344,7 @@ class BatteryStateEvaluator:
                         current_a=i_eff,
                         voltage_v=v_eff,
                         model=model,
+                        v_nom=v_nom,
                         cv_history=list(self._cv_history),
                     )
 

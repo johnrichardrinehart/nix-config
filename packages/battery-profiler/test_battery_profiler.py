@@ -273,6 +273,22 @@ class BatteryProfilerModelTest(unittest.TestCase):
                 )
                 assert eta_75_inrush is not None
                 self.assertAlmostEqual(eta_75_inrush, eta_75, delta=30.0)
+                # Above cutoff knee (12.95 V > 12.60 V) at 44% raw under load ramp,
+                # mid-plateau voltage must not cause a false <=10% dip.
+                ev_mid = mod.BatteryStateEvaluator()
+                s_mid = ev_mid.evaluate(
+                    make_sample(
+                        ts=now,
+                        status="Discharging",
+                        energy_wh=0.44 * 38.0,
+                        full_wh=38.0,
+                        voltage_v=12.95,
+                        current_a=3.2,
+                        power_w=41.5,
+                    ),
+                    model,
+                )
+                self.assertGreater(s_mid["effective_percent"], 20.0)
             finally:
                 store.close()
 
