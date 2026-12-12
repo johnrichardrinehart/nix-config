@@ -993,12 +993,16 @@ in
             ./hyprlock-face-preview.patch
           ];
         });
-        # Add an in-canvas eyedropper/color-picker tool (shortcut 'k',
-        # CLI/config 'color-picker'); upstream Satty v0.23.0 and main still lack
-        # one outside GTK's modal ColorChooserDialog.
+        # Local Satty patches:
+        # - In-canvas color picker tool with loupe/HEX/RGBA/HSL/HSV preview
+        #   overlay (shortcut 'k', CLI/config 'color-picker'); upstream v0.23.0
+        #   and main still lack one outside GTK's modal ColorChooserDialog.
+        # - Runtime corner-roundness toggle and px spinbox in StyleToolbar for
+        #   rectangles, blur regions, and block highlights.
         satty = prev.satty.overrideAttrs (old: {
           patches = (old.patches or [ ]) ++ [
             ../../patches/satty-color-picker.patch
+            ../../patches/satty-corner-roundness.patch
           ];
         });
       })
