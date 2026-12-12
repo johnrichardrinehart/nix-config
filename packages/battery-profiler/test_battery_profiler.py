@@ -682,6 +682,109 @@ class BatteryProfilerModelTest(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_charging_continuity_across_heavy_load_plugin_and_hibernate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = mod.BatteryHistoryStore(pathlib.Path(tmp) / "history.db")
+            try:
+                now = 1_797_110_580.0
+                # Build a realistic degraded 4S pack (26.92 Wh, R_int ~0.70 ohm)
+                # matching the heavy-load hibernate-then-plug-in scenario.
+                model = mod.LearnedBatteryModel(
+                    battery_id="NVT-Framewo-0196",
+                    cell_count=4,
+                    v_cutoff_v=12.0,
+                    r_int_ohm=0.6991,
+                    ocv_curve=[
+                        [0.0, 12.0],
+                        [0.25, 15.05],
+                        [0.35, 15.22],
+                        [0.55, 15.57],
+                        [0.75, 16.07],
+                        [0.95, 16.88],
+                        [1.0, 16.93],
+                    ],
+                    typical_power_w=28.92,
+                    v_chg_max_v=17.38,
+                    v_ocv_full_v=16.93,
+                    i_term_a=0.15,
+                    effective_full_wh=None,
+                    load_power_intercept_w=12.0,
+                    load_power_cpu_slope_w=18.9,
+                    charge_power_bins=[],
+                    discharge_wh_scale_bins=[],
+                    charge_wh_scale_bins=[],
+                    hibernate_duration_s=72.0,
+                    hibernate_energy_wh=0.14,
+                    sample_count=4000,
+                    discharge_sample_count=2000,
+                    charge_sample_count=2000,
+                    cutoff_events=0,
+                    charge_complete_events=0,
+                    confidence="high",
+                )
+                ev = mod.BatteryStateEvaluator()
+                # Sustained heavy load (35.7 W, 2.78 A) depresses effective_percent to ~9.5%.
+                s_heavy = make_sample(
+                    ts=now,
+                    status="Discharging",
+                    energy_wh=6.453,
+                    full_wh=26.919,
+                    voltage_v=12.80,
+                    current_a=2.783,
+                    power_w=35.7,
+                )
+                st_heavy = ev.evaluate(s_heavy, model)
+                self.assertLess(st_heavy["effective_percent"], 10.0)
+
+                # 1) Live plug-in at the exact same energy_wh must not jump.
+                s_plug = make_sample(
+                    ts=now + 2.0,
+                    status="Charging",
+                    energy_wh=6.453,
+                    full_wh=26.919,
+                    voltage_v=16.92,
+                    current_a=2.46,
+                    power_w=41.6,
+                )
+                st_plug = ev.evaluate(s_plug, model)
+                self.assertAlmostEqual(
+                    st_plug["effective_percent"], st_heavy["effective_percent"], delta=0.05
+                )
+                self.assertIsNotNone(st_plug["charge_anchor_energy_wh"])
+
+                # 2) Across a >90 s hibernate gap with +0.68 Wh gained, wake smoothly
+                # (~12.5%) rather than jumping to the unanchored ~17.2% baseline.
+                ev_hib = mod.BatteryStateEvaluator()
+                st_pre = ev_hib.evaluate(s_heavy, model)
+                s_wake = make_sample(
+                    ts=now + 100.0,
+                    status="Charging",
+                    energy_wh=7.038,
+                    full_wh=26.919,
+                    voltage_v=16.92,
+                    current_a=2.46,
+                    power_w=41.6,
+                )
+                st_wake = ev_hib.evaluate(s_wake, model)
+                self.assertGreater(st_wake["effective_percent"], st_pre["effective_percent"])
+                self.assertLess(st_wake["effective_percent"], 13.5)
+
+                # 3) Converges cleanly to 100% on charge completion and clears anchor.
+                s_full = make_sample(
+                    ts=now + 3600.0,
+                    status="Full",
+                    energy_wh=26.919,
+                    full_wh=26.919,
+                    voltage_v=17.38,
+                    current_a=0.02,
+                    power_w=0.3,
+                )
+                st_full = ev_hib.evaluate(s_full, model)
+                self.assertEqual(st_full["effective_percent"], 100.0)
+                self.assertIsNone(st_full["charge_anchor_energy_wh"])
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

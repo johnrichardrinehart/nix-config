@@ -1297,6 +1297,9 @@ class BatteryStateEvaluator:
         self._last_pct: float | None = None
         self._last_status: str | None = None
         self._last_ts: float | None = None
+        self._last_energy_wh: float | None = None
+        self._charge_anchor_energy_wh: float | None = None
+        self._charge_anchor_pct: float | None = None
         self._charge_started_ts: float | None = None
         self._cv_history: collections.deque[tuple[float, float]] = collections.deque(
             maxlen=120
@@ -1326,6 +1329,14 @@ class BatteryStateEvaluator:
             self._last_pct = max(0.0, min(100.0, float(eff_pct)))
             self._last_status = status
             self._last_ts = float(updated_at)
+            energy_wh = data.get("energy_wh")
+            if isinstance(energy_wh, (int, float)):
+                self._last_energy_wh = float(energy_wh)
+            anchor_e = data.get("charge_anchor_energy_wh")
+            anchor_p = data.get("charge_anchor_pct")
+            if isinstance(anchor_e, (int, float)) and isinstance(anchor_p, (int, float)):
+                self._charge_anchor_energy_wh = float(anchor_e)
+                self._charge_anchor_pct = max(0.0, min(100.0, float(anchor_p)))
             eta_p = data.get("eta_power_w")
             if not isinstance(eta_p, (int, float)):
                 eta_p = data.get("smoothed_power_w")
@@ -1345,13 +1356,22 @@ class BatteryStateEvaluator:
         self, sample: RawBatterySample, model: LearnedBatteryModel
     ) -> dict[str, Any]:
         gap = (sample.ts - self._last_ts) if self._last_ts is not None else 0.0
+        prev_pct = self._last_pct
+        prev_energy_wh = self._last_energy_wh
+        prev_status = self._last_status
         if gap > 90.0:
-            # Across sleep/hibernate or long pause, release monotonic latch and filters.
+            # Across sleep/hibernate or long pause, reset electrical filters.
+            # When waking into Discharging, release the monotonic latch (the pack
+            # may have been charged while off); when waking into Charging, retain
+            # pre-sleep state so charging resumes continuously from prev_pct.
             self.reset_filters()
-            self._last_pct = None
-        elif self._last_status is not None and self._last_status != sample.status:
+            if sample.status == "Discharging":
+                self._last_pct = None
+                self._charge_anchor_energy_wh = None
+                self._charge_anchor_pct = None
+        elif prev_status is not None and prev_status != sample.status:
             # Across plug/unplug transitions, reset electrical filters while keeping
-            # _last_pct so unplugging never jumps up and plugging in never jumps down.
+            # _last_pct so unplugging never jumps up and plugging in stays continuous.
             self.reset_filters()
 
         dt = max(1.0, min(30.0, gap if gap > 0.0 else 5.0))
@@ -1416,6 +1436,8 @@ class BatteryStateEvaluator:
         energy_based_pct: float = 0.0
 
         if sample.status == "Discharging":
+            self._charge_anchor_energy_wh = None
+            self._charge_anchor_pct = None
             # Anchor cutoff baseline at max(typical, sustained) so light idle never
             # invents extra % over charging, while sustained heavy load accelerates drain.
             i_load = (
@@ -1488,6 +1510,8 @@ class BatteryStateEvaluator:
                 )
             )
             if charge_complete_now:
+                self._charge_anchor_energy_wh = None
+                self._charge_anchor_pct = None
                 energy_based_pct = 100.0
                 effective_pct = 100.0
                 usable_wh = usable_full_wh
@@ -1499,12 +1523,57 @@ class BatteryStateEvaluator:
                     else max(0.0, min(1.0, (q_e - q_cut) / (1.0 - q_cut)))
                 )
                 energy_based_pct = 100.0 * f_e
+                # Preserve continuity when transitioning from a heavy-load or
+                # voltage-knee-depressed discharge into charging (including across
+                # sleep/hibernate): linearly ramp from (E_0, P_0) to (full, 100%).
+                if (
+                    self._charge_anchor_energy_wh is None
+                    and prev_pct is not None
+                    and prev_status == "Discharging"
+                    and eff_full_wh > 0.0
+                ):
+                    anchor_e = (
+                        prev_energy_wh
+                        if prev_energy_wh is not None
+                        else sample.energy_wh
+                    )
+                    q_anchor = max(0.0, min(1.0, anchor_e / eff_full_wh))
+                    baseline_at_anchor = (
+                        0.0
+                        if q_cut >= 0.99
+                        else 100.0
+                        * max(0.0, min(1.0, (q_anchor - q_cut) / (1.0 - q_cut)))
+                    )
+                    if prev_pct < baseline_at_anchor - 1e-6:
+                        self._charge_anchor_energy_wh = anchor_e
+                        self._charge_anchor_pct = prev_pct
+
+                if (
+                    self._charge_anchor_energy_wh is not None
+                    and self._charge_anchor_pct is not None
+                    and eff_full_wh > self._charge_anchor_energy_wh + 1e-6
+                ):
+                    frac = max(
+                        0.0,
+                        min(
+                            1.0,
+                            (sample.energy_wh - self._charge_anchor_energy_wh)
+                            / (eff_full_wh - self._charge_anchor_energy_wh),
+                        ),
+                    )
+                    target_pct = (
+                        self._charge_anchor_pct
+                        + (100.0 - self._charge_anchor_pct) * frac
+                    )
+                else:
+                    target_pct = energy_based_pct
+
                 # Strictly non-decreasing while charging (and never drops on plug-in),
                 # but stay below 100% while charging current is still flowing.
                 effective_pct = (
-                    max(self._last_pct, energy_based_pct)
+                    max(self._last_pct, target_pct)
                     if self._last_pct is not None
-                    else energy_based_pct
+                    else target_pct
                 )
                 if (
                     sample.status == "Charging"
@@ -1544,6 +1613,7 @@ class BatteryStateEvaluator:
         self._last_pct = effective_pct
         self._last_status = sample.status
         self._last_ts = sample.ts
+        self._last_energy_wh = sample.energy_wh
         return {
             "schema_version": SCHEMA_VERSION,
             "updated_at": round(sample.ts, 3),
@@ -1568,6 +1638,16 @@ class BatteryStateEvaluator:
             "cutoff_energy_wh": round(cutoff_wh, 3),
             "usable_energy_wh": round(usable_wh, 3),
             "usable_full_wh": round(usable_full_wh, 3),
+            "charge_anchor_energy_wh": (
+                round(self._charge_anchor_energy_wh, 3)
+                if self._charge_anchor_energy_wh is not None
+                else None
+            ),
+            "charge_anchor_pct": (
+                round(self._charge_anchor_pct, 2)
+                if self._charge_anchor_pct is not None
+                else None
+            ),
             "voltage_v": round(sample.voltage_v, 4)
             if sample.voltage_v is not None
             else None,
