@@ -1,4 +1,4 @@
-From 1ad5b43dcad7ed747bffec51ec95b20c24566092 Mon Sep 17 00:00:00 2001
+From a488221d4cc51313dfac51b7c30561b5bd8c629e Mon Sep 17 00:00:00 2001
 From: John Rinehart <johnrichardrinehart@gmail.com>
 Date: Sat, 12 Dec 2026 14:03:42 -0500
 Subject: [PATCH] tools: add canvas color picker tool with preview overlay
@@ -15,15 +15,15 @@ When no annotations exist, sampling reads directly from the background Pixbuf; w
  build.rs                  |   1 +
  cli/src/command_line.rs   |   2 +
  src/configuration.rs      |   3 +
- src/femtovg_area/imp.rs   | 265 +++++++++++++++++++++++++-
+ src/femtovg_area/imp.rs   | 265 ++++++++++++++++++++++++-
  src/femtovg_area/mod.rs   |   3 +
  src/main.rs               |   8 +
  src/sketch_board.rs       |  70 ++++++-
  src/style.rs              | 105 ++++++++++
- src/tools/color_picker.rs | 390 ++++++++++++++++++++++++++++++++++++++
+ src/tools/color_picker.rs | 393 ++++++++++++++++++++++++++++++++++++++
  src/tools/mod.rs          |  25 ++-
  src/ui/toolbars.rs        |  24 +++
- 11 files changed, 890 insertions(+), 6 deletions(-)
+ 11 files changed, 893 insertions(+), 6 deletions(-)
  create mode 100644 src/tools/color_picker.rs
 
 diff --git a/build.rs b/build.rs
@@ -714,10 +714,10 @@ index 832be14..55fc6ba 100644
 +}
 diff --git a/src/tools/color_picker.rs b/src/tools/color_picker.rs
 new file mode 100644
-index 0000000..79e23ae
+index 0000000..dd9cbe0
 --- /dev/null
 +++ b/src/tools/color_picker.rs
-@@ -0,0 +1,390 @@
+@@ -0,0 +1,393 @@
 +use std::f32::consts::PI;
 +
 +use femtovg::{Align, Baseline, Canvas, Color as VgColor, FontId, Paint, Path, renderer::OpenGl};
@@ -790,9 +790,12 @@ index 0000000..79e23ae
 +        _bounds: (Vec2D, Vec2D),
 +    ) -> anyhow::Result<()> {
 +        let sample = &self.sample;
-+        let dpi = sample.dpi_scale.max(1.0);
++        let base_dpi = sample.dpi_scale.max(1.0);
 +        let vw = canvas.width() as f32;
 +        let vh = canvas.height() as f32;
++        // Scale 2x linear (4x area) for crisp legibility on high-DPI panels,
++        // shrinking gracefully in small non-fullscreen windows.
++        let dpi = base_dpi * (2.0 * (vw.min(vh) / (600.0 * base_dpi)).clamp(0.5, 1.0));
 +
 +        let xform = canvas.transform();
 +        let (cx, cy) = xform.transform_point(sample.x as f32 + 0.5, sample.y as f32 + 0.5);

@@ -1,20 +1,21 @@
-From e987f7075526adb2325164ed603bfea9f6ad35e0 Mon Sep 17 00:00:00 2001
+From 4c542603f31bf6293a9b94871eed818eeb6516c0 Mon Sep 17 00:00:00 2001
 From: John Rinehart <johnrichardrinehart@gmail.com>
 Date: Sat, 12 Dec 2026 14:14:40 -0500
 Subject: [PATCH] ui: add runtime corner roundness control for shapes
 
 Corner roundness for rectangles, blur regions, and block highlights is read directly from static config (APP_CONFIG.corner_roundness()) and cannot be changed while annotating.
 
-Move corner_roundness into Style (initialized from config) so each shape stores its own radius, and add a rounded-corner toggle button (switching between 0 px and the last non-zero radius, defaulting to 12 px) alongside a 0-200 px SpinButton in StyleToolbar.
+Move corner_roundness into Style (initialized from config) so each shape stores its own radius. Recycle StyleToolbar's Toggle Round Caps button into a Toggle rounded corners button (switching between 0 px and the last non-zero radius, defaulting to 12 px) alongside a 0-200 px SpinButton whenever Rectangle, Blur, or Highlight is active.
 ---
- build.rs               |  1 +
- src/sketch_board.rs    |  6 +++
- src/style.rs           |  2 +
- src/tools/blur.rs      |  5 +--
- src/tools/highlight.rs |  2 +-
- src/tools/rectangle.rs |  3 +-
- src/ui/toolbars.rs     | 97 ++++++++++++++++++++++++++++++++++++++++++
- 7 files changed, 110 insertions(+), 6 deletions(-)
+ build.rs               |   1 +
+ src/main.rs            |   7 +++
+ src/sketch_board.rs    |  10 ++++
+ src/style.rs           |   2 +
+ src/tools/blur.rs      |   5 +-
+ src/tools/highlight.rs |   2 +-
+ src/tools/rectangle.rs |   3 +-
+ src/ui/toolbars.rs     | 127 +++++++++++++++++++++++++++++++++++++----
+ 8 files changed, 141 insertions(+), 16 deletions(-)
 
 diff --git a/build.rs b/build.rs
 index 370ca93..29208e9 100644
@@ -28,11 +29,61 @@ index 370ca93..29208e9 100644
          ],
      );
  
+diff --git a/src/main.rs b/src/main.rs
+index b464aa3..08ea313 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -84,6 +84,7 @@ enum AppInput {
+     DimensionsUpdate(Option<(i32, i32)>),
+     ToolEditingChanged(bool),
+     ColorPicked(Color),
++    ActiveToolChanged(Tools),
+ }
+ 
+ #[derive(Debug)]
+@@ -293,6 +294,11 @@ impl Component for App {
+                     .sender()
+                     .emit(StyleToolbarInput::ColorPicked(color));
+             }
++            AppInput::ActiveToolChanged(tool) => {
++                self.style_toolbar
++                    .sender()
++                    .emit(StyleToolbarInput::ActiveToolChanged(tool));
++            }
+             AppInput::ScaleFactorChanged => {
+                 self.sketch_board
+                     .sender()
+@@ -368,6 +374,7 @@ impl Component for App {
+                         AppInput::ToolEditingChanged(editing)
+                     }
+                     SketchBoardOutput::ColorPicked(color) => AppInput::ColorPicked(color),
++                    SketchBoardOutput::ActiveToolChanged(tool) => AppInput::ActiveToolChanged(tool),
+                 });
+ 
+         // Toolbars
 diff --git a/src/sketch_board.rs b/src/sketch_board.rs
-index 2a131cd..3cd1cc9 100644
+index 2a131cd..2cbfed2 100644
 --- a/src/sketch_board.rs
 +++ b/src/sketch_board.rs
-@@ -881,6 +881,12 @@ impl SketchBoard {
+@@ -63,6 +63,7 @@ pub enum SketchBoardOutput {
+     DimensionsUpdate(Option<(i32, i32)>),
+     ToolEditingChanged(bool),
+     ColorPicked(Color),
++    ActiveToolChanged(Tools),
+ }
+ 
+ #[derive(Debug, Clone)]
+@@ -813,6 +814,9 @@ impl SketchBoard {
+                 // change active tool
+                 self.active_tool = self.tools.get(&tool);
+                 self.renderer.set_active_tool(self.active_tool.clone());
++                sender
++                    .output_sender()
++                    .emit(SketchBoardOutput::ActiveToolChanged(tool));
+                 self.renderer.set_cursor_from_name(match tool {
+                     Tools::ColorPicker => Some("crosshair"),
+                     _ => None,
+@@ -881,6 +885,12 @@ impl SketchBoard {
                      .borrow_mut()
                      .handle_event(ToolEvent::StyleChanged(self.style))
              }
@@ -130,19 +181,21 @@ index 44e4ab1..424c4ac 100644
  
          if !self.finishing && self.centered {
 diff --git a/src/ui/toolbars.rs b/src/ui/toolbars.rs
-index 3357eaf..8dab355 100644
+index 3357eaf..de8d1f4 100644
 --- a/src/ui/toolbars.rs
 +++ b/src/ui/toolbars.rs
-@@ -35,6 +35,8 @@ pub struct StyleToolbar {
+@@ -35,6 +35,10 @@ pub struct StyleToolbar {
      visible: bool,
      output_dimensions: String,
      editing: bool,
++    active_tool: Tools,
++    round_caps: bool,
 +    corner_roundness: f32,
 +    last_nonzero_corner_roundness: f32,
  }
  
  #[derive(Debug, Copy, Clone)]
-@@ -50,6 +52,7 @@ pub enum ToolbarEvent {
+@@ -50,6 +54,7 @@ pub enum ToolbarEvent {
      ToggleFill,
      ToggleRoundCaps,
      AnnotationSizeFactorChanged(f32),
@@ -150,35 +203,60 @@ index 3357eaf..8dab355 100644
      ClearAll,
      SaveFileAs,
      Resize,
-@@ -76,6 +79,8 @@ pub enum StyleToolbarInput {
+@@ -76,6 +81,13 @@ pub enum StyleToolbarInput {
      ToggleVisibility,
      DimensionsChanged((i32, i32)),
      SetToolEditing(bool),
-+    ToggleCornerRoundness,
++    ActiveToolChanged(Tools),
++    ToggleCornerOrRoundCaps,
 +    CornerRoundnessChanged(f32),
++}
++
++fn uses_corner_roundness(tool: Tools) -> bool {
++    matches!(tool, Tools::Rectangle | Tools::Blur | Tools::Highlight)
  }
  
  fn create_icon_pixbuf(color: Color) -> Pixbuf {
-@@ -638,6 +643,65 @@ impl Component for StyleToolbar {
-                 },
-             },
-             gtk::Separator {},
-+            gtk::Button {
-+                set_focusable: false,
-+                set_hexpand: false,
-+                set_tooltip: "Toggle rounded corners",
+@@ -621,20 +633,72 @@ impl Component for StyleToolbar {
+             gtk::Button {
+                 set_focusable: false,
+                 set_hexpand: false,
+-                set_tooltip: "Toggle Round Caps",
+-                set_icon_name: if APP_CONFIG.read().default_round_caps() {
 +                #[watch]
-+                set_icon_name: if model.corner_roundness > 0.0 {
-+                    "rounded-corner"
++                set_tooltip: if uses_corner_roundness(model.active_tool) {
++                    "Toggle rounded corners"
 +                } else {
-+                    "square-regular"
++                    "Toggle Round Caps"
 +                },
-+                connect_clicked => StyleToolbarInput::ToggleCornerRoundness,
++                #[watch]
++                set_icon_name: if uses_corner_roundness(model.active_tool) {
++                    if model.corner_roundness > 0.0 {
++                        "rounded-corner"
++                    } else {
++                        "square-regular"
++                    }
++                } else if model.round_caps {
+                     "circle-line-filled"
+                 } else {
+                     "square-filled"
+                 },
+-                connect_clicked[sender] => move |button| {
+-                    sender.output_sender().emit(ToolbarEvent::ToggleRoundCaps);
+-                    let new_icon = if button.icon_name() == Some("circle-line-filled".into()) {
+-                        "square-filled"
+-                    } else {
+-                        "circle-line-filled"
+-                    };
+-                    button.set_icon_name(new_icon);
++                connect_clicked => StyleToolbarInput::ToggleCornerOrRoundCaps,
 +            },
 +            #[name(corner_roundness_spin_button)]
 +            gtk::SpinButton {
 +                set_focusable: true,
 +                set_hexpand: false,
++                #[watch]
++                set_visible: uses_corner_roundness(model.active_tool),
 +                set_tooltip: "Shape corner roundness (px)",
 +                set_adjustment: &gtk::Adjustment::new(
 +                    APP_CONFIG.read().corner_roundness() as f64,
@@ -219,27 +297,32 @@ index 3357eaf..8dab355 100644
 +                            corner_roundness_spin_button.adjustment().set_step_increment(1.0);
 +                        }
 +                    },
-+                },
-+            },
-+            gtk::Separator {},
-             gtk::Button {
-                 set_focusable: false,
-                 set_hexpand: false,
-@@ -707,6 +771,31 @@ impl Component for StyleToolbar {
+                 },
+             },
+             gtk::Separator {},
+@@ -707,6 +771,39 @@ impl Component for StyleToolbar {
              StyleToolbarInput::SetToolEditing(editing) => {
                  self.editing = editing;
              }
-+            StyleToolbarInput::ToggleCornerRoundness => {
-+                let next = if self.corner_roundness > 0.0 {
-+                    self.last_nonzero_corner_roundness = self.corner_roundness;
-+                    0.0
++            StyleToolbarInput::ActiveToolChanged(tool) => {
++                self.active_tool = tool;
++            }
++            StyleToolbarInput::ToggleCornerOrRoundCaps => {
++                if uses_corner_roundness(self.active_tool) {
++                    let next = if self.corner_roundness > 0.0 {
++                        self.last_nonzero_corner_roundness = self.corner_roundness;
++                        0.0
++                    } else {
++                        self.last_nonzero_corner_roundness
++                    };
++                    self.corner_roundness = next;
++                    sender
++                        .output_sender()
++                        .emit(ToolbarEvent::CornerRoundnessChanged(next));
 +                } else {
-+                    self.last_nonzero_corner_roundness
-+                };
-+                self.corner_roundness = next;
-+                sender
-+                    .output_sender()
-+                    .emit(ToolbarEvent::CornerRoundnessChanged(next));
++                    self.round_caps = !self.round_caps;
++                    sender.output_sender().emit(ToolbarEvent::ToggleRoundCaps);
++                }
 +            }
 +            StyleToolbarInput::CornerRoundnessChanged(value) => {
 +                let value = value.clamp(0.0, 200.0);
@@ -257,7 +340,7 @@ index 3357eaf..8dab355 100644
          }
      }
  
-@@ -762,6 +851,12 @@ impl Component for StyleToolbar {
+@@ -762,6 +859,12 @@ impl Component for StyleToolbar {
              .unwrap_or(Color::red());
          let custom_color_pixbuf = create_icon_pixbuf(custom_color);
  
@@ -270,10 +353,12 @@ index 3357eaf..8dab355 100644
          // create model
          let model = StyleToolbar {
              custom_color,
-@@ -770,6 +865,8 @@ impl Component for StyleToolbar {
+@@ -770,6 +873,10 @@ impl Component for StyleToolbar {
              visible: !APP_CONFIG.read().default_hide_toolbars(),
              output_dimensions: String::new(),
              editing: false,
++            active_tool: APP_CONFIG.read().initial_tool(),
++            round_caps: APP_CONFIG.read().default_round_caps(),
 +            corner_roundness,
 +            last_nonzero_corner_roundness,
          };
