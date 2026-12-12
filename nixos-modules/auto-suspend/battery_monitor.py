@@ -29,6 +29,8 @@ class BatteryReading:
     energy_rate_w: float | None
     voltage_v: float | None
     source: str = "upower"
+    time_to_empty_s: float | None = None
+    raw_percentage: float | None = None
 
     @property
     def percentage_int(self) -> int:
@@ -36,6 +38,8 @@ class BatteryReading:
 
     @property
     def percent_exact(self) -> float:
+        if self.source == "profiler":
+            return float(self.percentage)
         if (
             self.energy_wh is not None
             and self.energy_full_wh
@@ -198,6 +202,10 @@ class AutoSuspendController:
             os.environ.get("AUTO_SUSPEND_SYSFS_DIR")
             or config.get("sysfsDir", "/sys/class/power_supply")
         )
+        self.profile_state_file = Path(
+            os.environ.get("AUTO_SUSPEND_PROFILE_STATE_FILE")
+            or config.get("profileStateFile", "/run/battery-profile/state.json")
+        )
 
         self.state_file = self.state_dir / "last-action"
         self.notified_file = self.state_dir / "notified-levels"
@@ -220,26 +228,6 @@ class AutoSuspendController:
         )
 
         self.hibernate_level = int(config["hibernateLevel"])
-        self.hibernate_energy_wh = (
-            float(config["hibernateEnergyWh"])
-            if config.get("hibernateEnergyWh") is not None
-            else None
-        )
-        self.hibernate_voltage = (
-            float(config["hibernateVoltage"])
-            if config.get("hibernateVoltage") is not None
-            else None
-        )
-        self.emergency_energy_wh = (
-            float(config["emergencyEnergyWh"])
-            if config.get("emergencyEnergyWh") is not None
-            else None
-        )
-        self.emergency_voltage = (
-            float(config["emergencyVoltage"])
-            if config.get("emergencyVoltage") is not None
-            else None
-        )
         self.emergency_level = (
             int(config["emergencyLevel"])
             if config.get("emergencyLevel") is not None
@@ -252,7 +240,6 @@ class AutoSuspendController:
 
         pred = config.get("predictive", {})
         self.predictive_enable = bool(pred.get("enable", True))
-        self.predictive_empty_percent = int(pred.get("emptyPercent", 5))
         self.predictive_hibernate_minutes = float(pred.get("hibernateMinutes", 3))
         self.predictive_window_seconds = int(pred.get("windowSeconds", 120))
 
@@ -261,8 +248,7 @@ class AutoSuspendController:
         self.poll_elevated = int(poll.get("elevatedIntervalSeconds", 5))
         self.poll_countdown = int(poll.get("countdownIntervalSeconds", 1))
         self.poll_elevated_threshold = float(poll.get("elevatedThresholdSeconds", 300))
-        self.poll_energy_margin_wh = float(poll.get("energyMarginWh", 3.0))
-        self.poll_voltage_margin_v = float(poll.get("voltageMarginV", 0.4))
+        self.poll_percent_margin = float(poll.get("percentMargin", 5.0))
         self.power_smoothing_window = int(poll.get("powerSmoothingWindowSeconds", 20))
         self.min_power_sustained_seconds = int(poll.get("minPowerSustainedSeconds", 15))
 
@@ -440,7 +426,66 @@ class AutoSuspendController:
             source="sysfs",
         )
 
+    def _read_profiler_state(self) -> BatteryReading | None:
+        if not self.profile_state_file.is_file():
+            return None
+        try:
+            data = json.loads(self.profile_state_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        if not isinstance(data, dict) or data.get("schema_version") != 1:
+            return None
+        updated_at = data.get("updated_at")
+        if not isinstance(updated_at, (int, float)):
+            return None
+        if abs(self.now() - float(updated_at)) > 60.0:
+            return None
+        status_raw = str(data.get("status") or "")
+        state = _normalize_sysfs_status(status_raw) if status_raw else "unknown"
+        dev_name = str(data.get("device_name") or "") or None
+        if dev_name:
+            live_status = _read_text_file(self.sysfs_dir / dev_name / "status")
+            if live_status:
+                state = _normalize_sysfs_status(live_status)
+        eff_pct = data.get("effective_percent")
+        if not isinstance(eff_pct, (int, float)):
+            return None
+        usable_wh = data.get("usable_energy_wh")
+        usable_full_wh = data.get("usable_full_wh")
+        power_w = data.get("smoothed_power_w")
+        if not isinstance(power_w, (int, float)):
+            power_w = data.get("power_w")
+        voltage_v = data.get("smoothed_voltage_v")
+        if not isinstance(voltage_v, (int, float)):
+            voltage_v = data.get("voltage_v")
+        tte = data.get("time_to_empty_s")
+        raw_pct = data.get("raw_percent")
+        return BatteryReading(
+            battery_path=f"/org/freedesktop/UPower/devices/battery_{dev_name or 'BAT0'}",
+            native_path=dev_name,
+            state=state,
+            percentage=float(eff_pct),
+            capacity_level=str(data.get("capacity_level") or "Normal"),
+            energy_wh=float(usable_wh) if isinstance(usable_wh, (int, float)) else None,
+            energy_full_wh=(
+                float(usable_full_wh)
+                if isinstance(usable_full_wh, (int, float))
+                else None
+            ),
+            energy_rate_w=float(power_w) if isinstance(power_w, (int, float)) else None,
+            voltage_v=float(voltage_v) if isinstance(voltage_v, (int, float)) else None,
+            source="profiler",
+            time_to_empty_s=float(tte) if isinstance(tte, (int, float)) else None,
+            raw_percentage=float(raw_pct)
+            if isinstance(raw_pct, (int, float))
+            else None,
+        )
+
     def read_battery(self, battery_path: str | None = None) -> BatteryReading | None:
+        if battery_path is None:
+            profiled = self._read_profiler_state()
+            if profiled is not None:
+                return profiled
         bpath = battery_path or self.find_battery_path()
         if not bpath:
             return None
@@ -451,12 +496,16 @@ class AutoSuspendController:
         return self._overlay_sysfs(reading)
 
     def current_state(self, reading: BatteryReading) -> str:
-        if reading.source == "sysfs" and reading.native_path:
+        if reading.source in ("sysfs", "profiler") and reading.native_path:
             status_raw = _read_text_file(
                 self.sysfs_dir / reading.native_path / "status"
             )
             if status_raw:
                 return _normalize_sysfs_status(status_raw)
+        if reading.source == "profiler":
+            fresh = self._read_profiler_state()
+            if fresh is not None:
+                return fresh.state
         proc = self._run([self.upower_bin, "-i", reading.battery_path])
         if proc.returncode != 0:
             return reading.state
@@ -642,9 +691,7 @@ class AutoSuspendController:
             if dt <= self.predictive_window_seconds and dt >= 45:
                 rate = (old_p - percent_exact) / dt * 60.0
                 if rate > 0:
-                    left = max(
-                        0.0, (percent_exact - self.predictive_empty_percent) / rate
-                    )
+                    left = max(0.0, percent_exact / rate)
                     rate_pct_per_min = rate
                     minutes_left = left
                 break
@@ -694,14 +741,6 @@ class AutoSuspendController:
         if span >= self.min_power_sustained_seconds:
             sustained_w = sum(w for (_, w) in kept) / len(kept)
         return (energy_rate_w, sustained_w)
-
-    def _calc_energy_threshold(
-        self, energy_full_wh: float | None, pct: int, floor_wh: float | None
-    ) -> float:
-        base = (energy_full_wh or 0.0) * pct / 100.0
-        if floor_wh is not None and floor_wh > base:
-            return floor_wh
-        return base
 
     def _format_step_notification(
         self,
@@ -884,7 +923,6 @@ class AutoSuspendController:
         countdown_active: bool,
         hibernate_triggered: bool,
         reading: BatteryReading,
-        hibernate_energy_threshold: float,
     ) -> int:
         if countdown_active or hibernate_triggered:
             return self.poll_countdown
@@ -900,21 +938,7 @@ class AutoSuspendController:
         if best_eta is not None and best_eta <= self.poll_elevated_threshold:
             return self.poll_elevated
 
-        if (
-            reading.energy_wh is not None
-            and hibernate_energy_threshold > 0
-            and (reading.energy_wh - hibernate_energy_threshold)
-            <= self.poll_energy_margin_wh
-        ):
-            return self.poll_elevated
-
-        if (
-            self.hibernate_voltage is not None
-            and reading.voltage_v is not None
-            and reading.voltage_v > 0
-            and (reading.voltage_v - self.hibernate_voltage)
-            <= self.poll_voltage_margin_v
-        ):
+        if (reading.percent_exact - self.hibernate_level) <= self.poll_percent_margin:
             return self.poll_elevated
 
         return self.poll_normal
@@ -949,11 +973,8 @@ class AutoSuspendController:
             return CheckOutcome(state=reading.state, poll_interval_seconds=None)
 
         now = self.now()
-        hibernate_energy_threshold = self._calc_energy_threshold(
-            reading.energy_full_wh, self.hibernate_level, self.hibernate_energy_wh
-        )
 
-        # Predictive drain model (charge samples + smoothed instantaneous power draw).
+        # Predictive drain model (calibrated % drain rate, sustained power, and profiler ETA).
         predicted_hibernate = False
         drain_per_min: float | None = None
         minutes_left: float | None = None
@@ -968,8 +989,9 @@ class AutoSuspendController:
                 now, reading.energy_rate_w
             )
 
-            power_min_left: float | None = None
-            power_rate_pm: float | None = None
+            candidates: list[tuple[float, float | None]] = []
+            if sample_min_left is not None:
+                candidates.append((sample_min_left, sample_rate_pm))
             if (
                 sustained_w is not None
                 and sustained_w > 0
@@ -977,34 +999,32 @@ class AutoSuspendController:
                 and reading.energy_full_wh
                 and reading.energy_full_wh > 0
             ):
-                empty_wh = (
-                    reading.energy_full_wh * self.predictive_empty_percent / 100.0
-                )
-                power_min_left = max(
-                    0.0, (reading.energy_wh - empty_wh) / sustained_w * 60.0
-                )
+                power_min_left = max(0.0, reading.energy_wh / sustained_w * 60.0)
                 power_rate_pm = (sustained_w / reading.energy_full_wh) * 100.0 / 60.0
-
-            if sample_min_left is not None and power_min_left is not None:
-                if power_min_left < sample_min_left:
-                    minutes_left = power_min_left
-                    drain_per_min = power_rate_pm
-                else:
-                    minutes_left = sample_min_left
-                    drain_per_min = sample_rate_pm
-            elif sample_min_left is not None:
-                minutes_left = sample_min_left
-                drain_per_min = sample_rate_pm
-            elif power_min_left is not None:
-                minutes_left = power_min_left
-                drain_per_min = power_rate_pm
-
-            if drain_per_min is not None and minutes_left is not None:
-                print(
-                    f"Draining {drain_per_min:.2f}%/min: about {minutes_left:.1f} min "
-                    f"until {self.predictive_empty_percent}%",
-                    flush=True,
+                candidates.append((power_min_left, power_rate_pm))
+            if (
+                reading.time_to_empty_s is not None
+                and sustained_w is not None
+                and sustained_w > 0
+            ):
+                prof_min = max(0.0, reading.time_to_empty_s / 60.0)
+                prof_rate = (
+                    (reading.percent_exact / prof_min) if prof_min > 0.05 else None
                 )
+                candidates.append((prof_min, prof_rate))
+
+            if candidates:
+                minutes_left, drain_per_min = min(candidates, key=lambda c: c[0])
+                if drain_per_min is not None:
+                    print(
+                        f"Draining {drain_per_min:.2f}%/min: about {minutes_left:.1f} min until 0%",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"Projected about {minutes_left:.1f} min until 0%",
+                        flush=True,
+                    )
                 if minutes_left <= self.predictive_hibernate_minutes:
                     predicted_hibernate = True
 
@@ -1022,21 +1042,26 @@ class AutoSuspendController:
             if reading.energy_rate_w is not None and reading.energy_rate_w > 0
             else ""
         )
-        hib_v_part = (
-            f", hibernate-voltage={_format_compact(self.hibernate_voltage)} V"
-            if self.hibernate_voltage is not None
+        raw_part = (
+            f", raw {int(round(reading.raw_percentage))}%"
+            if reading.raw_percentage is not None
+            else ""
+        )
+        emerg_part = (
+            f", emergency={self.emergency_level}%"
+            if self.emergency_level is not None
             else ""
         )
         print(
-            f"Battery at {reading.percentage_int}% ({_format_num(reading.energy_wh)} Wh of "
-            f"{_format_num(reading.energy_full_wh)} Wh{voltage_part}{power_part}), "
+            f"Battery at {reading.percentage_int}% [{reading.source}] "
+            f"({_format_num(reading.energy_wh)} Wh of "
+            f"{_format_num(reading.energy_full_wh)} Wh{voltage_part}{power_part}{raw_part}), "
             f"capacity-level: {reading.capacity_level}, state: {reading.state}, "
             f"last action: {last_action}",
             flush=True,
         )
         print(
-            f"Thresholds: hibernate={self.hibernate_level}% "
-            f"({hibernate_energy_threshold:.4f} Wh){hib_v_part}",
+            f"Thresholds: hibernate={self.hibernate_level}%{emerg_part}",
             flush=True,
         )
 
@@ -1105,45 +1130,18 @@ class AutoSuspendController:
                     for level in newly_marked:
                         nf.write(f"{level}\n")
 
-        # Determine active hibernate triggers.
+        # Determine active hibernate triggers (percentage-only).
         cap_lower = reading.capacity_level.lower()
-        hibernate_by_level = cap_lower == "critical" or (
-            reading.energy_wh is not None
-            and reading.energy_wh < hibernate_energy_threshold
+        hibernate_by_level = (
+            cap_lower == "critical" or reading.percent_exact <= self.hibernate_level
         )
-        hibernate_by_voltage = (
-            self.hibernate_voltage is not None
-            and reading.voltage_v is not None
-            and reading.voltage_v > 0
-            and reading.voltage_v <= self.hibernate_voltage
-        )
-        hibernate_triggered = (
-            hibernate_by_level or hibernate_by_voltage or predicted_hibernate
-        )
+        hibernate_triggered = hibernate_by_level or predicted_hibernate
 
         emergency_triggered = False
         emergency_reason = ""
         if (
-            self.emergency_energy_wh is not None
-            and reading.energy_wh is not None
-            and reading.energy_wh <= self.emergency_energy_wh
-        ):
-            emergency_triggered = True
-            emergency_reason = f"energy {reading.energy_wh:.2f} Wh <= emergency {self.emergency_energy_wh:.2f} Wh"
-        elif (
-            self.emergency_voltage is not None
-            and reading.voltage_v is not None
-            and reading.voltage_v > 0
-            and reading.voltage_v <= self.emergency_voltage
-        ):
-            emergency_triggered = True
-            emergency_reason = (
-                f"voltage {_format_compact(reading.voltage_v)} V <= "
-                f"emergency {_format_compact(self.emergency_voltage)} V"
-            )
-        elif (
             self.emergency_level is not None
-            and reading.percentage_int <= self.emergency_level
+            and reading.percent_exact <= self.emergency_level
         ):
             emergency_triggered = True
             emergency_reason = (
@@ -1170,31 +1168,31 @@ class AutoSuspendController:
             if (
                 watts is not None
                 and watts > 0
-                and reading.energy_wh is not None
-                and hibernate_energy_threshold > 0
-            ):
-                candidates.append(
-                    max(
-                        0.0,
-                        (reading.energy_wh - hibernate_energy_threshold)
-                        / watts
-                        * 3600.0,
-                    )
-                )
-            if (
-                watts is not None
-                and watts > 0
-                and self.predictive_enable
-                and reading.energy_wh is not None
                 and reading.energy_full_wh
                 and reading.energy_full_wh > 0
             ):
-                empty_wh = (
-                    reading.energy_full_wh * self.predictive_empty_percent / 100.0
-                )
-                sec_to_empty = max(0.0, (reading.energy_wh - empty_wh) / watts * 3600.0)
+                pct_above_hib = max(0.0, reading.percent_exact - self.hibernate_level)
+                wh_to_hib = reading.energy_full_wh * pct_above_hib / 100.0
+                candidates.append(max(0.0, wh_to_hib / watts * 3600.0))
+                if self.predictive_enable:
+                    wh_to_empty = (
+                        reading.energy_wh
+                        if reading.energy_wh is not None
+                        else reading.energy_full_wh * reading.percent_exact / 100.0
+                    )
+                    sec_to_empty = max(0.0, wh_to_empty / watts * 3600.0)
+                    candidates.append(
+                        max(
+                            0.0, sec_to_empty - self.predictive_hibernate_minutes * 60.0
+                        )
+                    )
+            elif reading.time_to_empty_s is not None and reading.percent_exact > 0:
+                pct_above_hib = max(0.0, reading.percent_exact - self.hibernate_level)
                 candidates.append(
-                    max(0.0, sec_to_empty - self.predictive_hibernate_minutes * 60.0)
+                    max(
+                        0.0,
+                        reading.time_to_empty_s * pct_above_hib / reading.percent_exact,
+                    )
                 )
             return min(candidates) if candidates else None
 
@@ -1308,7 +1306,6 @@ class AutoSuspendController:
                     countdown_active=cd is not None,
                     hibernate_triggered=False,
                     reading=reading,
-                    hibernate_energy_threshold=hibernate_energy_threshold,
                 )
                 self.write_next_poll(poll_sec)
                 return CheckOutcome(state=reading.state, poll_interval_seconds=poll_sec)
@@ -1316,23 +1313,15 @@ class AutoSuspendController:
             if hibernate_by_level:
                 reason_log = (
                     f"Battery critical (capacity-level={reading.capacity_level} or "
-                    f"{_format_num(reading.energy_wh)} Wh < {hibernate_energy_threshold:.4f} Wh "
-                    f"[{self.hibernate_level}%]), hibernating"
+                    f"{reading.percentage_int}% <= {self.hibernate_level}%), hibernating"
                 )
-                short_reason = "low battery energy"
-            elif hibernate_by_voltage:
-                reason_log = (
-                    f"Battery voltage critical ({_format_compact(reading.voltage_v or 0.0)} V <= "
-                    f"{_format_compact(self.hibernate_voltage or 0.0)} V), hibernating"
-                )
-                short_reason = "voltage sag"
+                short_reason = "low battery"
             else:
                 reason_log = (
                     f"Battery draining at {drain_per_min or 0.0:.2f}%/min, "
                     f"about {minutes_left or 0.0:.1f} min left, hibernating"
                 )
                 short_reason = "rapid battery drain"
-
             if emergency_triggered:
                 cd = self.load_countdown()
                 replace_id = (
@@ -1357,9 +1346,7 @@ class AutoSuspendController:
             if not self.countdown_enable or not self.countdown_steps:
                 return execute_hibernate(
                     reason_log,
-                    fast_drain_notice=(
-                        not hibernate_by_level and not hibernate_by_voltage
-                    ),
+                    fast_drain_notice=(not hibernate_by_level),
                 )
 
             latest_state = self.current_state(reading)
@@ -1496,7 +1483,6 @@ class AutoSuspendController:
             countdown_active=cd is not None,
             hibernate_triggered=False,
             reading=reading,
-            hibernate_energy_threshold=hibernate_energy_threshold,
         )
         self.write_next_poll(poll_sec)
         return CheckOutcome(state=reading.state, poll_interval_seconds=poll_sec)

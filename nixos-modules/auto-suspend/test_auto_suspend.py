@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import struct
 import tempfile
@@ -139,18 +140,14 @@ def _base_config(tmp: Path) -> dict:
         "runtimeDir": str(tmp / "run"),
         "powerStateFile": str(tmp / "run" / "power-state"),
         "sysfsDir": str(tmp / "sysfs"),
-        "hibernateLevel": 20,
-        "hibernateEnergyWh": 9.0,
-        "hibernateVoltage": 12.4,
-        "emergencyEnergyWh": 8.2,
-        "emergencyVoltage": 12.0,
-        "emergencyLevel": None,
-        "notificationLevels": [45, 40, 35, 30, 25, 20],
+        "profileStateFile": str(tmp / "run" / "battery-profile-state.json"),
+        "hibernateLevel": 10,
+        "emergencyLevel": 4,
+        "notificationLevels": [30, 20, 15, 10],
         "repeatSeconds": 180,
         "eventCheckIntervalSeconds": 15,
         "predictive": {
             "enable": True,
-            "emptyPercent": 10,
             "hibernateMinutes": 3,
             "windowSeconds": 120,
         },
@@ -160,8 +157,7 @@ def _base_config(tmp: Path) -> dict:
             "countdownIntervalSeconds": 1,
             "elevatedThresholdSeconds": 300,
             "countdownThresholdSeconds": None,
-            "energyMarginWh": 3.0,
-            "voltageMarginV": 0.4,
+            "percentMargin": 5,
             "powerSmoothingWindowSeconds": 20,
             "minPowerSustainedSeconds": 15,
         },
@@ -232,33 +228,35 @@ class BatteryMonitorTests(unittest.TestCase):
     def test_adaptive_polling_tiers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _base_config(Path(tmp))
-            # Comfortable battery at 10 W: ~3960s to hibernate -> normal 30s polling.
+            # Comfortable battery at 10 W: 50% (20 Wh) -> normal 30s polling.
             ctrl = FakeAutoSuspendController(
-                cfg, reading=_reading(energy_wh=20.0, energy_rate_w=10.0), now_ts=1000
+                cfg,
+                reading=_reading(percentage=50, energy_wh=20.0, energy_rate_w=10.0),
+                now_ts=1000,
             )
             out = ctrl.check_once()
             self.assertEqual(out.poll_interval_seconds, 30)
 
-            # Heavy CPU spike at 45 W with 12.2 Wh: (12.2 - 9) / 45 * 3600 = 256s <= 300s (> 195s) -> elevated 5s.
+            # Heavy CPU spike at 45 W with 18% (7.2 Wh): (7.2 - 4.0) / 45 * 3600 = 256s <= 300s (> 195s) -> elevated 5s.
             ctrl.fake_reading = _reading(
-                percentage=31, energy_wh=12.2, energy_rate_w=45.0
+                percentage=18, energy_wh=7.2, energy_rate_w=45.0
             )
             ctrl.fake_now = 1005
             out = ctrl.check_once()
             self.assertEqual(out.poll_interval_seconds, 5)
             self.assertFalse(out.acted)
 
-            # Voltage approaches hibernateVoltage (12.4 + 0.3 = 12.7 V <= 12.8 V margin) -> elevated 5s.
+            # Within percentMargin (14% - 10% = 4% <= 5%) at light load -> elevated 5s.
             ctrl.fake_reading = _reading(
-                percentage=50, energy_wh=20.0, energy_rate_w=10.0, voltage_v=12.7
+                percentage=14, energy_wh=5.6, energy_rate_w=10.0
             )
             ctrl.fake_now = 1010
             out = ctrl.check_once()
             self.assertEqual(out.poll_interval_seconds, 5)
 
-            # Approaching countdown window: 11.3 Wh at 45 W -> 184s <= 195s -> countdown 1s polling.
+            # Approaching countdown window: 15.75% (6.3 Wh) at 45 W -> 184s <= 195s -> countdown 1s polling.
             ctrl.fake_reading = _reading(
-                percentage=28, energy_wh=11.3, energy_rate_w=45.0
+                percentage=15.75, energy_wh=6.3, energy_rate_w=45.0
             )
             ctrl.fake_now = 1015
             out = ctrl.check_once()
@@ -267,24 +265,24 @@ class BatteryMonitorTests(unittest.TestCase):
     def test_gradual_approach_escalating_notifications_and_tone(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _base_config(Path(tmp))
+            # 10% of 40 Wh = 4.0 Wh; 36 W = 0.01 Wh/s -> 1.8 Wh = 180s.
             ctrl = FakeAutoSuspendController(
                 cfg,
-                reading=_reading(percentage=28, energy_wh=11.195, energy_rate_w=36.0),
+                reading=_reading(percentage=15.5, energy_wh=6.195, energy_rate_w=36.0),
                 now_ts=1000,
             )
-            # Seed sustained power draw over 20s (36 W = 0.01 Wh/s -> 1.8 Wh = 180s).
-            for dt, e in ((0, 11.195), (10, 11.095), (20, 10.995)):
+            for dt, e in ((0, 6.195), (10, 6.095), (20, 5.995)):
                 ctrl.fake_now = 1000 + dt
                 ctrl.fake_reading = _reading(
-                    percentage=28, energy_wh=e, energy_rate_w=36.0
+                    percentage=e / 40.0 * 100.0, energy_wh=e, energy_rate_w=36.0
                 )
                 ctrl.check_once()
             ctrl.notifications.clear()
 
-            # 10.795 Wh -> 179.5s to 9.00 Wh at 36 W -> Step 1 (low, 15000ms).
+            # 5.795 Wh -> 179.5s to 4.00 Wh (10%) at 36 W -> Step 1 (low, 15000ms).
             ctrl.fake_now = 1040
             ctrl.fake_reading = _reading(
-                percentage=27, energy_wh=10.795, energy_rate_w=36.0
+                percentage=14.4875, energy_wh=5.795, energy_rate_w=36.0
             )
             out = ctrl.check_once()
             self.assertFalse(out.acted)
@@ -297,10 +295,10 @@ class BatteryMonitorTests(unittest.TestCase):
             self.assertEqual(ctrl.notifications[-1]["timeout_ms"], 15000)
             first_id = ctrl.notifications[-1]["id"]
 
-            # 10.195 Wh -> 119.5s to 9.00 Wh -> Step 2 (low, 15000ms, replaces previous).
+            # 5.195 Wh -> 119.5s to 4.00 Wh -> Step 2 (low, 15000ms, replaces previous).
             ctrl.fake_now = 1100
             ctrl.fake_reading = _reading(
-                percentage=26, energy_wh=10.195, energy_rate_w=36.0
+                percentage=12.9875, energy_wh=5.195, energy_rate_w=36.0
             )
             out = ctrl.check_once()
             self.assertFalse(out.acted)
@@ -312,10 +310,10 @@ class BatteryMonitorTests(unittest.TestCase):
             self.assertEqual(ctrl.notifications[-1]["timeout_ms"], 15000)
             self.assertEqual(ctrl.notifications[-1]["replace_id"], first_id)
 
-            # 9.595 Wh -> 59.5s to 9.00 Wh -> Step 3 (normal, 15000ms).
+            # 4.595 Wh -> 59.5s to 4.00 Wh -> Step 3 (normal, 15000ms).
             ctrl.fake_now = 1160
             ctrl.fake_reading = _reading(
-                percentage=26, energy_wh=9.595, energy_rate_w=36.0
+                percentage=11.4875, energy_wh=4.595, energy_rate_w=36.0
             )
             out = ctrl.check_once()
             self.assertFalse(out.acted)
@@ -327,10 +325,10 @@ class BatteryMonitorTests(unittest.TestCase):
             self.assertEqual(ctrl.notifications[-1]["timeout_ms"], 15000)
             self.assertEqual(ctrl.notifications[-1]["replace_id"], first_id)
 
-            # 9.295 Wh -> 29.5s to 9.00 Wh -> Step 4 (normal, 15000ms).
+            # 4.295 Wh -> 29.5s to 4.00 Wh -> Step 4 (normal, 15000ms).
             ctrl.fake_now = 1190
             ctrl.fake_reading = _reading(
-                percentage=26, energy_wh=9.295, energy_rate_w=36.0
+                percentage=10.7375, energy_wh=4.295, energy_rate_w=36.0
             )
             out = ctrl.check_once()
             self.assertFalse(out.acted)
@@ -342,10 +340,10 @@ class BatteryMonitorTests(unittest.TestCase):
             self.assertEqual(ctrl.notifications[-1]["timeout_ms"], 15000)
             self.assertEqual(ctrl.notifications[-1]["replace_id"], first_id)
 
-            # 9.145 Wh -> 14.5s to 9.00 Wh -> Step 5 (normal, 12000ms).
+            # 4.145 Wh -> 14.5s to 4.00 Wh -> Step 5 (normal, 12000ms).
             ctrl.fake_now = 1205
             ctrl.fake_reading = _reading(
-                percentage=26, energy_wh=9.145, energy_rate_w=36.0
+                percentage=10.3625, energy_wh=4.145, energy_rate_w=36.0
             )
             out = ctrl.check_once()
             self.assertFalse(out.acted)
@@ -353,10 +351,10 @@ class BatteryMonitorTests(unittest.TestCase):
             self.assertEqual(ctrl.notifications[-1]["urgency"], "normal")
             self.assertEqual(ctrl.notifications[-1]["timeout_ms"], 12000)
 
-            # 9.045 Wh -> 4.5s to 9.00 Wh -> Step 6 (critical, persistent timeout 0).
+            # 4.045 Wh -> 4.5s to 4.00 Wh -> Step 6 (critical, persistent timeout 0).
             ctrl.fake_now = 1215
             ctrl.fake_reading = _reading(
-                percentage=26, energy_wh=9.045, energy_rate_w=36.0
+                percentage=10.1125, energy_wh=4.045, energy_rate_w=36.0
             )
             out = ctrl.check_once()
             self.assertFalse(out.acted)
@@ -365,10 +363,10 @@ class BatteryMonitorTests(unittest.TestCase):
             self.assertEqual(ctrl.notifications[-1]["timeout_ms"], 0)
             self.assertEqual(ctrl.tones, [])
 
-            # 5 seconds later at 8.995 Wh (< 9.0 Wh) -> plays tone and hibernates immediately!
+            # 5 seconds later at 3.995 Wh (9.99% <= 10%) -> plays tone and hibernates immediately!
             ctrl.fake_now = 1220
             ctrl.fake_reading = _reading(
-                percentage=26, energy_wh=8.995, energy_rate_w=36.0
+                percentage=9.9875, energy_wh=3.995, energy_rate_w=36.0
             )
             out = ctrl.check_once()
             self.assertTrue(out.acted)
@@ -380,23 +378,18 @@ class BatteryMonitorTests(unittest.TestCase):
             cfg = _base_config(Path(tmp))
             ctrl = FakeAutoSuspendController(
                 cfg,
-                reading=_reading(percentage=26, energy_wh=9.8, energy_rate_w=36.0),
+                reading=_reading(percentage=14.0, energy_wh=5.6, energy_rate_w=10.0),
                 now_ts=1500,
-            )
-            # Seed sustained 36 W draw so seconds_to_hibernate jumps straight to 60s (< 180s).
-            ctrl.fake_now = 1500
-            ctrl.fake_reading = _reading(
-                percentage=26, energy_wh=10.5, energy_rate_w=10.0
             )
             ctrl.check_once()
             ctrl.notifications.clear()
 
-            # Sudden 36 W spike at 9.60 Wh -> projected 60s to 9.00 Wh, yet warning
+            # Sudden 36 W spike at 4.60 Wh (11.5%) -> projected 60s to 4.00 Wh (10%), yet warning
             # starts at full 180s (3m) and does not compress below leadSeconds.
             for dt in (0, 10, 20):
                 ctrl.fake_now = 1520 + dt
                 ctrl.fake_reading = _reading(
-                    percentage=26, energy_wh=9.60, energy_rate_w=36.0
+                    percentage=11.5, energy_wh=4.60, energy_rate_w=36.0
                 )
                 ctrl.check_once()
 
@@ -406,11 +399,11 @@ class BatteryMonitorTests(unittest.TestCase):
             )
             self.assertEqual(ctrl.notifications[-1]["urgency"], "low")
 
-            # Crossing below 9.00 Wh only 60s later (while above 8.2 Wh emergency)
-            # continues the 3-minute countdown instead of hibernating early.
+            # Crossing below 10% (9.5%, above 4% emergency) only 60s later continues
+            # the 3-minute countdown instead of hibernating early.
             ctrl.fake_now = 1600
             ctrl.fake_reading = _reading(
-                percentage=22, energy_wh=8.90, energy_rate_w=12.0
+                percentage=9.5, energy_wh=3.80, energy_rate_w=12.0
             )
             out = ctrl.check_once()
             self.assertFalse(out.acted)
@@ -443,7 +436,7 @@ class BatteryMonitorTests(unittest.TestCase):
             cfg = _base_config(Path(tmp))
             ctrl = FakeAutoSuspendController(
                 cfg,
-                reading=_reading(percentage=22, energy_wh=8.8, energy_rate_w=20.0),
+                reading=_reading(percentage=9.0, energy_wh=3.6, energy_rate_w=20.0),
                 now_ts=2000,
             )
             out = ctrl.check_once()
@@ -505,7 +498,7 @@ class BatteryMonitorTests(unittest.TestCase):
             ctrl = FakeAutoSuspendController(
                 cfg,
                 reading=_reading(
-                    percentage=21, energy_wh=8.1, energy_rate_w=30.0, voltage_v=12.5
+                    percentage=3.5, energy_wh=1.4, energy_rate_w=30.0, voltage_v=12.1
                 ),
                 now_ts=3000,
             )
@@ -530,7 +523,7 @@ class BatteryMonitorTests(unittest.TestCase):
             ctrl = FakeAutoSuspendController(
                 cfg,
                 reading=_reading(
-                    percentage=22, energy_wh=8.8, energy_rate_w=20.0, voltage_v=13.5
+                    percentage=9.0, energy_wh=3.6, energy_rate_w=20.0, voltage_v=13.5
                 ),
                 now_ts=3500,
             )
@@ -553,7 +546,7 @@ class BatteryMonitorTests(unittest.TestCase):
             ctrl.failing_verbs.add("hibernate")
             ctrl.fake_now = 3530
             ctrl.fake_reading = _reading(
-                percentage=20, energy_wh=8.1, energy_rate_w=20.0, voltage_v=13.5
+                percentage=3.5, energy_wh=1.4, energy_rate_w=20.0, voltage_v=13.5
             )
             out = ctrl.check_once()
             self.assertTrue(out.acted)
@@ -575,7 +568,7 @@ class BatteryMonitorTests(unittest.TestCase):
             ctrl = FakeAutoSuspendController(
                 cfg,
                 reading=_reading(
-                    percentage=35, energy_wh=14.0, energy_rate_w=45.0, voltage_v=12.3
+                    percentage=9.0, energy_wh=3.6, energy_rate_w=45.0, voltage_v=12.3
                 ),
                 now_ts=4000,
             )
@@ -584,7 +577,7 @@ class BatteryMonitorTests(unittest.TestCase):
             self.assertTrue(ctrl.countdown_file.is_file())
 
             ctrl.fake_reading = _reading(
-                percentage=35, energy_wh=14.0, energy_rate_w=8.0, voltage_v=14.8
+                percentage=25.0, energy_wh=10.0, energy_rate_w=8.0, voltage_v=14.8
             )
             ctrl.fake_now = 4005
             ctrl.check_once()
@@ -660,12 +653,12 @@ class BatteryMonitorTests(unittest.TestCase):
             ]
             ctrl = FakeAutoSuspendController(
                 cfg,
-                reading=_reading(percentage=22, energy_wh=8.8, energy_rate_w=25.0),
+                reading=_reading(percentage=9.0, energy_wh=3.6, energy_rate_w=25.0),
                 now_ts=5000,
             )
             ctrl.check_once()
-            self.assertEqual(ctrl.notifications[-1]["title"], "Custom 3m / 180s (22%)")
-            self.assertEqual(ctrl.notifications[-1]["message"], "Power 25.0W, 8.8Wh")
+            self.assertEqual(ctrl.notifications[-1]["title"], "Custom 3m / 180s (9%)")
+            self.assertEqual(ctrl.notifications[-1]["message"], "Power 25.0W, 3.6Wh")
             self.assertEqual(ctrl.notifications[-1]["timeout_ms"], 9000)
             self.assertEqual(len(ctrl.tones), 1)
 
@@ -673,6 +666,43 @@ class BatteryMonitorTests(unittest.TestCase):
             ctrl.check_once()
             self.assertEqual(ctrl.notifications[-1]["title"], "Hibernating in 10s")
             self.assertEqual(ctrl.notifications[-1]["urgency"], "critical")
+
+    def test_reads_fresh_profiler_state_and_ignores_stale(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = _base_config(tmp_path)
+            state_path = Path(cfg["profileStateFile"])
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "updated_at": 1000.0,
+                        "device_name": "BAT1",
+                        "status": "Discharging",
+                        "capacity_level": "Normal",
+                        "effective_percent": 7.2,
+                        "raw_percent": 31.0,
+                        "usable_energy_wh": 2.1,
+                        "usable_full_wh": 29.0,
+                        "smoothed_power_w": 42.0,
+                        "smoothed_voltage_v": 12.2,
+                        "time_to_empty_s": 180.0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ctrl = battery_monitor.AutoSuspendController(cfg)
+            with mock.patch.object(ctrl, "now", return_value=1010.0):
+                reading = ctrl._read_profiler_state()
+            assert reading is not None
+            self.assertEqual(reading.source, "profiler")
+            self.assertAlmostEqual(reading.percent_exact, 7.2, places=2)
+            self.assertEqual(reading.percentage_int, 7)
+            self.assertAlmostEqual(reading.time_to_empty_s or 0.0, 180.0, places=1)
+
+            with mock.patch.object(ctrl, "now", return_value=1200.0):
+                self.assertIsNone(ctrl._read_profiler_state())
 
 
 if __name__ == "__main__":

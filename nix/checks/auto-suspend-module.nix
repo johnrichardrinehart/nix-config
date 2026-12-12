@@ -170,22 +170,10 @@ let
     countdown = noCountdown;
     inherit dismissNotificationsScript sendNotificationScript;
   };
-  checkBatteryWithFloorsScript = import ../../nixos-modules/auto-suspend-check-battery.nix {
-    pkgs = testPkgs;
-    hibernateLevel = 20;
-    hibernateEnergyWh = 9.0;
-    hibernateVoltage = 12.4;
-    notificationLevels = [ 30 ];
-    countdown = noCountdown;
-    inherit dismissNotificationsScript sendNotificationScript;
-  };
   checkBatteryCountdownScript = import ../../nixos-modules/auto-suspend-check-battery.nix {
     pkgs = testPkgs;
-    hibernateLevel = 20;
-    hibernateEnergyWh = 9.0;
-    hibernateVoltage = 12.4;
-    emergencyEnergyWh = 8.2;
-    emergencyVoltage = 12.0;
+    hibernateLevel = 10;
+    emergencyLevel = 4;
     notificationLevels = [ 30 ];
     hibernateTone = {
       enable = true;
@@ -316,7 +304,9 @@ assert defaultAutoSuspendCfg.hibernateTone.sinkName == null;
 assert defaultAutoSuspendCfg.hibernateTone.portName == null;
 assert defaultAutoSuspendCfg.polling.countdownIntervalSeconds == 1;
 assert defaultAutoSuspendCfg.polling.elevatedIntervalSeconds == 5;
-assert defaultAutoSuspendCfg.polling.energyMarginWh == 3.0;
+assert defaultAutoSuspendCfg.polling.percentMargin == 5;
+assert defaultAutoSuspendCfg.emergencyLevel == 4;
+assert evaluated.config.dev.johnrinehart.battery-profiler.enable;
 # Custom module options evaluate cleanly.
 assert builtins.length customAutoSuspendCfg.countdown.notifications == 3;
 assert customAutoSuspendCfg.hibernateTone.volume == 0.3;
@@ -493,24 +483,20 @@ pkgs.runCommand "auto-suspend-module" { } ''
     exec 8>&-
     test ! -s "$TEST_LOG"
 
-    # Collapsed energy-full (26.86 Wh) with 8.04 Wh (30%): hibernateEnergyWh (9 Wh) hibernates.
+    # Fresh battery-profiler state overrides raw UPower percentage (e.g. sagged battery).
     reset_test
-    export TEST_POWER_MODE=discharging TEST_PERCENT=30 TEST_ENERGY=8.04 TEST_ENERGY_FULL=26.86 TEST_VOLTAGE=15.0
-    ${checkBatteryWithFloorsScript}
+    export TEST_POWER_MODE=discharging TEST_PERCENT=35 TEST_ENERGY=14.0 TEST_ENERGY_FULL=40.0
+    export AUTO_SUSPEND_PROFILE_STATE_FILE="$TMPDIR/profile-state.json"
+    printf '{"schema_version":1,"updated_at":%s,"device_name":"BAT1","status":"Discharging","capacity_level":"Normal","effective_percent":9.0,"raw_percent":35.0,"usable_energy_wh":2.5,"usable_full_wh":28.0,"power_w":30.0,"voltage_v":12.2}\n' "$(date +%s)" > "$AUTO_SUSPEND_PROFILE_STATE_FILE"
+    ${checkBatteryScript}
     grep -Fx 'systemctl hibernate' "$TEST_LOG"
 
-    # Pack voltage at or below hibernateVoltage hibernates even at 45%.
+    # Healthy profiler percentage above hibernateLevel does not hibernate.
     reset_test
-    export TEST_POWER_MODE=discharging TEST_PERCENT=45 TEST_ENERGY=20.0 TEST_ENERGY_FULL=44.0 TEST_VOLTAGE=12.3
-    ${checkBatteryWithFloorsScript} | grep -F 'Battery voltage critical (12.3 V <= 12.4 V)'
-    grep -Fx 'systemctl hibernate' "$TEST_LOG"
-
-    # Healthy voltage and energy above floors do not trigger hibernate.
-    reset_test
-    export TEST_POWER_MODE=discharging TEST_PERCENT=45 TEST_ENERGY=20.0 TEST_ENERGY_FULL=44.0 TEST_VOLTAGE=14.5
-    ${checkBatteryWithFloorsScript}
+    printf '{"schema_version":1,"updated_at":%s,"device_name":"BAT1","status":"Discharging","capacity_level":"Normal","effective_percent":45.0,"raw_percent":55.0,"usable_energy_wh":12.6,"usable_full_wh":28.0,"power_w":10.0,"voltage_v":14.5}\n' "$(date +%s)" > "$AUTO_SUSPEND_PROFILE_STATE_FILE"
+    ${checkBatteryScript}
     refute grep -qx 'systemctl \(suspend\|suspend-then-hibernate\|hibernate\)' "$TEST_LOG"
-
+    unset AUTO_SUSPEND_PROFILE_STATE_FILE
     # confirm-ssh-activity-before-suspend ignores closing, local, and vanished PTYs.
     export CONFIRM_SSH_DEV_DIR="$TMPDIR/dev"
     mkdir -p "$CONFIRM_SSH_DEV_DIR/pts"
@@ -571,19 +557,20 @@ pkgs.runCommand "auto-suspend-module" { } ''
 
     # End-to-end adaptive polling, 180s..5s escalating countdown, and hibernate tone.
     reset_test
-    export TEST_POWER_MODE=discharging TEST_PERCENT=45 TEST_ENERGY=20.0 TEST_ENERGY_FULL=40.0 TEST_ENERGY_RATE=10.0 TEST_VOLTAGE=15.0 TEST_PRINT_NOTIFY_ID=1
+    export AUTO_SUSPEND_PROFILE_STATE_FILE="$TMPDIR/missing-profile.json"
+    export TEST_POWER_MODE=discharging TEST_PERCENT=50 TEST_ENERGY=20.0 TEST_ENERGY_FULL=40.0 TEST_ENERGY_RATE=10.0 TEST_VOLTAGE=15.0 TEST_PRINT_NOTIFY_ID=1
     export AUTO_SUSPEND_NOW=10000
     ${checkBatteryCountdownScript}
     test "$(cat "$AUTO_SUSPEND_RUNTIME_DIR/next-poll-seconds")" = 30
 
-    # Heavy draw projects hibernate within 300s (12.2 Wh at 45 W -> 256s to 9 Wh) -> polling accelerates to 5s.
-    export TEST_ENERGY=12.2 TEST_ENERGY_RATE=45.0 AUTO_SUSPEND_NOW=10005
+    # Heavy draw projects hibernate within 300s (18% = 7.2 Wh at 45 W -> 256s to 10% = 4.0 Wh) -> polling accelerates to 5s.
+    export TEST_PERCENT=18 TEST_ENERGY=7.2 TEST_ENERGY_RATE=45.0 AUTO_SUSPEND_NOW=10005
     ${checkBatteryCountdownScript}
     test "$(cat "$AUTO_SUSPEND_RUNTIME_DIR/next-poll-seconds")" = 5
 
-    # Crossing hibernateEnergyWh (8.8 Wh < 9.0 Wh, above 8.2 Wh emergency) starts a 180s countdown.
+    # Crossing hibernateLevel (9% <= 10%, above 4% emergency) starts a 180s countdown.
     : > "$TEST_LOG"
-    export TEST_PERCENT=22 TEST_ENERGY=8.8 TEST_ENERGY_RATE=30.0 AUTO_SUSPEND_NOW=10100
+    export TEST_PERCENT=9 TEST_ENERGY=3.6 TEST_ENERGY_RATE=30.0 AUTO_SUSPEND_NOW=10100
     ${checkBatteryCountdownScript}
     test "$(cat "$AUTO_SUSPEND_RUNTIME_DIR/next-poll-seconds")" = 1
     grep -F 'notify Preemptive Hibernate in 3m' "$TEST_LOG" | grep -F 'low 15000'
@@ -632,16 +619,16 @@ pkgs.runCommand "auto-suspend-module" { } ''
     grep -Fx 'tone /fake/goodbye-sweet-love.ogg 0.850' "$TEST_LOG"
     grep -Fx 'systemctl hibernate' "$TEST_LOG"
 
-    # Emergency floor (8.1 Wh <= 8.2 Wh) bypasses remaining countdown and active
+    # Emergency floor (3% <= 4%) bypasses remaining countdown and active
     # sleep inhibitors, plays clip, and hibernates immediately.
     reset_test
-    export TEST_POWER_MODE=discharging TEST_PERCENT=21 TEST_ENERGY=8.1 TEST_ENERGY_FULL=40.0 TEST_VOLTAGE=13.0 TEST_BLOCK_INHIBITOR=1 AUTO_SUSPEND_NOW=11000
+    export TEST_POWER_MODE=discharging TEST_PERCENT=3 TEST_ENERGY=1.2 TEST_ENERGY_FULL=40.0 TEST_VOLTAGE=12.1 TEST_BLOCK_INHIBITOR=1 AUTO_SUSPEND_NOW=11000
     ${checkBatteryCountdownScript}
     grep -F 'notify Emergency Hibernate Now' "$TEST_LOG"
     grep -Fx 'tone /fake/goodbye-sweet-love.ogg 0.850' "$TEST_LOG"
     grep -Fx 'systemctl --check-inhibitors=no hibernate' "$TEST_LOG"
     refute grep -Fx 'systemctl --check-inhibitors=no suspend-then-hibernate' "$TEST_LOG"
-
+    unset AUTO_SUSPEND_PROFILE_STATE_FILE
     # Adaptive handle-power-state tightens event spacing when next-poll-seconds is 1.
     reset_test
     mkdir -p "$AUTO_SUSPEND_RUNTIME_DIR"

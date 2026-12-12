@@ -185,18 +185,28 @@ let
     inherit pkgs;
     inherit (cfg)
       hibernateLevel
-      hibernateEnergyWh
-      hibernateVoltage
-      emergencyEnergyWh
-      emergencyVoltage
       emergencyLevel
       notificationLevels
-      predictive
+      profileStateFile
       repeatSeconds
       eventCheckIntervalSeconds
-      polling
       countdown
       ;
+    predictive = {
+      inherit (cfg.predictive) enable hibernateMinutes windowSeconds;
+    };
+    polling = {
+      inherit (cfg.polling)
+        normalIntervalSeconds
+        elevatedIntervalSeconds
+        countdownIntervalSeconds
+        elevatedThresholdSeconds
+        countdownThresholdSeconds
+        percentMargin
+        powerSmoothingWindowSeconds
+        minPowerSustainedSeconds
+        ;
+    };
     inherit
       dismissNotificationsScript
       sendNotificationScript
@@ -241,6 +251,38 @@ let
     if countdownBreakpoints == [ ] then 0 else lib.foldl' lib.max 0 countdownBreakpoints;
 in
 {
+  imports = [
+    (lib.mkRemovedOptionModule [ "dev" "johnrinehart" "auto-suspend" "hibernateEnergyWh" ]
+      "Configure percentages with hibernateLevel; battery-profiler derives the usable energy curve automatically."
+    )
+    (lib.mkRemovedOptionModule [ "dev" "johnrinehart" "auto-suspend" "hibernateVoltage" ]
+      "Configure percentages with hibernateLevel; battery-profiler derives voltage sag headroom automatically."
+    )
+    (lib.mkRemovedOptionModule [ "dev" "johnrinehart" "auto-suspend" "emergencyEnergyWh" ]
+      "Configure percentages with emergencyLevel; battery-profiler derives the cutoff floor automatically."
+    )
+    (lib.mkRemovedOptionModule [ "dev" "johnrinehart" "auto-suspend" "emergencyVoltage" ]
+      "Configure percentages with emergencyLevel; battery-profiler derives the cutoff voltage automatically."
+    )
+    (lib.mkRemovedOptionModule [ "dev" "johnrinehart" "auto-suspend" "predictive" "emptyPercent" ]
+      "Calibrated 0% represents expected hardware cutoff; predictive hibernation always projects time to 0%."
+    )
+    (lib.mkRemovedOptionModule [
+      "dev"
+      "johnrinehart"
+      "auto-suspend"
+      "polling"
+      "energyMarginWh"
+    ] "Use dev.johnrinehart.auto-suspend.polling.percentMargin instead.")
+    (lib.mkRemovedOptionModule [
+      "dev"
+      "johnrinehart"
+      "auto-suspend"
+      "polling"
+      "voltageMarginV"
+    ] "Use dev.johnrinehart.auto-suspend.polling.percentMargin instead.")
+  ];
+
   options.dev.johnrinehart.auto-suspend = {
     enable = lib.mkEnableOption "automatic battery-based preemptive hibernation";
 
@@ -248,60 +290,30 @@ in
       type = lib.types.ints.between 2 90;
       default = 10;
       description = ''
-        Battery percentage at which to preemptively hibernate (default: 10%).
-        Internally converted to energy (Wh) using `energy-full`. Also triggers
-        when UPower reports `critical` capacity-level.
-      '';
-    };
-
-    hibernateEnergyWh = lib.mkOption {
-      type = lib.types.nullOr lib.types.number;
-      default = null;
-      description = ''
-        Optional absolute energy floor (Wh) for preemptive hibernation.
-        The effective hibernate threshold is the larger of `hibernateLevel`% of
-        `energy-full` and this floor, preventing a collapsed `energy-full`
-        reading on a worn battery from dragging the cutoff down.
-      '';
-    };
-
-    hibernateVoltage = lib.mkOption {
-      type = lib.types.nullOr lib.types.number;
-      default = null;
-      description = ''
-        Optional pack voltage floor (V) while discharging. At or below this
-        voltage, the system triggers preemptive hibernation.
-      '';
-    };
-
-    emergencyEnergyWh = lib.mkOption {
-      type = lib.types.nullOr lib.types.number;
-      default = null;
-      description = ''
-        Optional hard energy floor (Wh) below `hibernateEnergyWh`. At or below
-        this floor, the system bypasses remaining countdown time and active
-        sleep inhibitors, sends an urgent warning, plays the hibernate tone,
-        and hibernates immediately.
-      '';
-    };
-
-    emergencyVoltage = lib.mkOption {
-      type = lib.types.nullOr lib.types.number;
-      default = null;
-      description = ''
-        Optional hard pack voltage floor (V) below `hibernateVoltage`. At or
-        below this voltage, the system bypasses remaining countdown time and
-        active sleep inhibitors and hibernates immediately.
+        Calibrated battery percentage at which to preemptively hibernate
+        (default: 10%). Also triggers when UPower reports `critical`
+        capacity-level.
       '';
     };
 
     emergencyLevel = lib.mkOption {
       type = lib.types.nullOr (lib.types.ints.between 0 100);
-      default = null;
+      default = 4;
       description = ''
-        Optional hard battery percentage floor below `hibernateLevel`. At or
-        below this level, the system bypasses remaining countdown time and
-        active sleep inhibitors and hibernates immediately.
+        Calibrated battery percentage floor below `hibernateLevel` (default: 4%).
+        At or below this level, the system bypasses remaining countdown time and
+        active sleep inhibitors, plays the hibernate tone, and hibernates
+        immediately.
+      '';
+    };
+
+    profileStateFile = lib.mkOption {
+      type = lib.types.str;
+      default = "/run/battery-profile/state.json";
+      description = ''
+        Runtime state JSON published by `battery-profiler`. When present and
+        fresh, all percentage and time-remaining checks use its calibrated
+        values instead of raw firmware capacity.
       '';
     };
 
@@ -320,25 +332,15 @@ in
         type = lib.types.bool;
         default = true;
         description = ''
-          Also act on the discharge rate and sustained power draw. Each check
-          records charge and power draw to project minutes left until
-          `emptyPercent`.
-        '';
-      };
-
-      emptyPercent = lib.mkOption {
-        type = lib.types.ints.between 0 100;
-        default = 5;
-        description = ''
-          Gauge reading at which the battery cuts out under load. Worn
-          batteries sag under high draw and can shut down well above 0%.
+          Also act on calibrated drain rate and sustained power draw. Projects
+          minutes remaining until 0% (expected hardware cutoff).
         '';
       };
 
       hibernateMinutes = lib.mkOption {
         type = lib.types.ints.positive;
         default = 3;
-        description = "Projected minutes left until `emptyPercent` that trigger preemptive hibernation.";
+        description = "Projected minutes left until 0% that trigger preemptive hibernation.";
       };
 
       windowSeconds = lib.mkOption {
@@ -366,8 +368,8 @@ in
         default = 5;
         description = ''
           Polling interval in seconds when preemptive hibernation is projected
-          soon (within `elevatedThresholdSeconds` or near energy or voltage
-          floors).
+          soon (within `elevatedThresholdSeconds` or `percentMargin` of
+          `hibernateLevel`).
         '';
       };
 
@@ -399,21 +401,12 @@ in
         '';
       };
 
-      energyMarginWh = lib.mkOption {
+      percentMargin = lib.mkOption {
         type = lib.types.number;
-        default = 3.0;
+        default = 5;
         description = ''
-          Energy margin in Wh above the effective hibernate threshold within
-          which polling switches to `elevatedIntervalSeconds`.
-        '';
-      };
-
-      voltageMarginV = lib.mkOption {
-        type = lib.types.number;
-        default = 0.4;
-        description = ''
-          Voltage margin in V above `hibernateVoltage` within which polling
-          switches to `elevatedIntervalSeconds`.
+          Calibrated percentage margin above `hibernateLevel` within which
+          polling switches to `elevatedIntervalSeconds`.
         '';
       };
 
@@ -759,36 +752,6 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        assertion = cfg.hibernateEnergyWh == null || cfg.hibernateEnergyWh > 0;
-        message = "dev.johnrinehart.auto-suspend: hibernateEnergyWh must be positive when set.";
-      }
-      {
-        assertion = cfg.hibernateVoltage == null || cfg.hibernateVoltage > 0;
-        message = "dev.johnrinehart.auto-suspend: hibernateVoltage must be positive when set.";
-      }
-      {
-        assertion = cfg.emergencyEnergyWh == null || cfg.emergencyEnergyWh > 0;
-        message = "dev.johnrinehart.auto-suspend: emergencyEnergyWh must be positive when set.";
-      }
-      {
-        assertion =
-          cfg.emergencyEnergyWh == null
-          || cfg.hibernateEnergyWh == null
-          || cfg.emergencyEnergyWh < cfg.hibernateEnergyWh;
-        message = "dev.johnrinehart.auto-suspend: emergencyEnergyWh must be lower than hibernateEnergyWh when both are set.";
-      }
-      {
-        assertion = cfg.emergencyVoltage == null || cfg.emergencyVoltage > 0;
-        message = "dev.johnrinehart.auto-suspend: emergencyVoltage must be positive when set.";
-      }
-      {
-        assertion =
-          cfg.emergencyVoltage == null
-          || cfg.hibernateVoltage == null
-          || cfg.emergencyVoltage < cfg.hibernateVoltage;
-        message = "dev.johnrinehart.auto-suspend: emergencyVoltage must be lower than hibernateVoltage when both are set.";
-      }
-      {
         assertion = cfg.emergencyLevel == null || cfg.emergencyLevel < cfg.hibernateLevel;
         message = "dev.johnrinehart.auto-suspend: emergencyLevel must be lower than hibernateLevel when set.";
       }
@@ -799,8 +762,8 @@ in
         message = "dev.johnrinehart.auto-suspend: polling intervals must satisfy countdownIntervalSeconds <= elevatedIntervalSeconds <= normalIntervalSeconds.";
       }
       {
-        assertion = cfg.polling.energyMarginWh >= 0 && cfg.polling.voltageMarginV >= 0;
-        message = "dev.johnrinehart.auto-suspend: polling margins must be non-negative.";
+        assertion = cfg.polling.percentMargin >= 0;
+        message = "dev.johnrinehart.auto-suspend: polling.percentMargin must be non-negative.";
       }
       {
         assertion =
@@ -835,6 +798,8 @@ in
       }
     ];
 
+    dev.johnrinehart.battery-profiler.enable = lib.mkDefault true;
+
     # UPower's own policy is the backstop if these checks fail to act. Keep
     # low > critical > action, as UPower expects.
     services.upower = {
@@ -862,8 +827,14 @@ in
     systemd.services.auto-suspend-power-monitor = {
       description = "Adaptively monitor battery state, warn before hibernation, and dismiss warnings on AC";
       wantedBy = [ "multi-user.target" ];
-      after = [ "upower.service" ];
-      wants = [ "upower.service" ];
+      after = [
+        "upower.service"
+        "battery-profiler.service"
+      ];
+      wants = [
+        "upower.service"
+        "battery-profiler.service"
+      ];
       serviceConfig = {
         Type = "simple";
         RuntimeDirectory = "auto-suspend";

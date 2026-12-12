@@ -1,12 +1,9 @@
 {
   pkgs,
   hibernateLevel,
-  hibernateEnergyWh ? null,
-  hibernateVoltage ? null,
-  emergencyEnergyWh ? null,
-  emergencyVoltage ? null,
-  emergencyLevel ? null,
+  emergencyLevel ? 4,
   notificationLevels,
+  profileStateFile ? "/run/battery-profile/state.json",
   # After a preemptive hibernate, how long a resumed system may run below
   # hibernate thresholds before hibernating again.
   repeatSeconds ? 180,
@@ -21,7 +18,6 @@
   # Discharge-rate model; see the `predictive` options in auto-suspend.nix.
   predictive ? {
     enable = true;
-    emptyPercent = 5;
     hibernateMinutes = 3;
     windowSeconds = 120;
   },
@@ -32,8 +28,7 @@
     countdownIntervalSeconds = 1;
     elevatedThresholdSeconds = 300;
     countdownThresholdSeconds = null;
-    energyMarginWh = 3.0;
-    voltageMarginV = 0.4;
+    percentMargin = 5;
     powerSmoothingWindowSeconds = 20;
     minPowerSustainedSeconds = 15;
   },
@@ -111,12 +106,9 @@ let
         runtimeDir
         powerStateFile
         hibernateLevel
-        hibernateEnergyWh
-        hibernateVoltage
-        emergencyEnergyWh
-        emergencyVoltage
         emergencyLevel
         notificationLevels
+        profileStateFile
         repeatSeconds
         eventCheckIntervalSeconds
         predictive
