@@ -1,4 +1,4 @@
-From 4c542603f31bf6293a9b94871eed818eeb6516c0 Mon Sep 17 00:00:00 2001
+From 26a3b034c361ca5e9af832f7f6d93cdc5e4bafcb Mon Sep 17 00:00:00 2001
 From: John Rinehart <johnrichardrinehart@gmail.com>
 Date: Sat, 12 Dec 2026 14:14:40 -0500
 Subject: [PATCH] ui: add runtime corner roundness control for shapes
@@ -62,10 +62,10 @@ index b464aa3..08ea313 100644
  
          // Toolbars
 diff --git a/src/sketch_board.rs b/src/sketch_board.rs
-index 2a131cd..2cbfed2 100644
+index ff171e3..2e11b8a 100644
 --- a/src/sketch_board.rs
 +++ b/src/sketch_board.rs
-@@ -63,6 +63,7 @@ pub enum SketchBoardOutput {
+@@ -76,6 +76,7 @@ pub enum SketchBoardOutput {
      DimensionsUpdate(Option<(i32, i32)>),
      ToolEditingChanged(bool),
      ColorPicked(Color),
@@ -73,9 +73,9 @@ index 2a131cd..2cbfed2 100644
  }
  
  #[derive(Debug, Clone)]
-@@ -813,6 +814,9 @@ impl SketchBoard {
-                 // change active tool
-                 self.active_tool = self.tools.get(&tool);
+@@ -835,6 +836,9 @@ impl SketchBoard {
+                     deactivate_result = ToolUpdateResult::Redraw;
+                 }
                  self.renderer.set_active_tool(self.active_tool.clone());
 +                sender
 +                    .output_sender()
@@ -83,7 +83,7 @@ index 2a131cd..2cbfed2 100644
                  self.renderer.set_cursor_from_name(match tool {
                      Tools::ColorPicker => Some("crosshair"),
                      _ => None,
-@@ -881,6 +885,12 @@ impl SketchBoard {
+@@ -903,6 +907,12 @@ impl SketchBoard {
                      .borrow_mut()
                      .handle_event(ToolEvent::StyleChanged(self.style))
              }
