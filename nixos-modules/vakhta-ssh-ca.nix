@@ -44,13 +44,50 @@ in
       mode = "0644";
     };
 
-    services.openssh.settings = {
-      TrustedUserCAKeys = "/etc/ssh/vakhta_user_ca.pub";
-      KexAlgorithms = [
-        "mlkem768x25519-sha256"
-        "sntrup761x25519-sha512@openssh.com"
-        "curve25519-sha256"
-      ];
+    services.openssh = {
+      settings = {
+        TrustedUserCAKeys = "/etc/ssh/vakhta_user_ca.pub";
+        KexAlgorithms = [
+          "mlkem768x25519-sha256"
+          "sntrup761x25519-sha512@openssh.com"
+          "curve25519-sha256"
+        ];
+      };
+      # Enforce certificate-only authentication on Vakhta service principals
+      # ahead of any broader Match Address blocks (such as mycelium's
+      # PermitEmptyPasswords rule) so first-match-wins blocks password/none auth.
+      extraConfig = lib.mkBefore (
+        lib.concatStringsSep "\n" (
+          lib.optionals cfg.enableBuilderPrincipal [
+            ''
+              Match User vakhta-builder
+                AuthenticationMethods publickey
+                PubkeyAuthentication yes
+                PasswordAuthentication no
+                KbdInteractiveAuthentication no
+                PermitEmptyPasswords no
+                AuthorizedKeysFile none
+                AllowTcpForwarding no
+                X11Forwarding no
+                AllowAgentForwarding no
+            ''
+          ]
+          ++ lib.optionals cfg.enableNeocacheAuditPrincipal [
+            ''
+              Match User neocache-audit
+                AuthenticationMethods publickey
+                PubkeyAuthentication yes
+                PasswordAuthentication no
+                KbdInteractiveAuthentication no
+                PermitEmptyPasswords no
+                AuthorizedKeysFile none
+                AllowTcpForwarding no
+                X11Forwarding no
+                AllowAgentForwarding no
+            ''
+          ]
+        )
+      );
     };
 
     users.groups = lib.mkMerge [
