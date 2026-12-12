@@ -261,10 +261,13 @@ EOF
         "127.0.0.1" "24h"
       mint_cert "$pki_root/clients" "uz801-0" "uz801-0.${trustDomain}" \
         "spiffe://${trustDomain}/host/uz801-0/session/uz801-0" \
-        "10.77.0.11" "72h"
+        "10.77.0.11" "720h"
       mint_cert "$pki_root/clients" "uz801-1" "uz801-1.${trustDomain}" \
         "spiffe://${trustDomain}/host/uz801-1/session/uz801-1" \
-        "10.77.0.13" "72h"
+        "10.77.0.13" "720h"
+      mint_cert "$pki_root/clients" "uz801-2" "uz801-2.${trustDomain}" \
+        "spiffe://${trustDomain}/host/uz801-2/session/uz801-2" \
+        "10.77.0.15" "720h"
     '';
   };
 
@@ -578,6 +581,7 @@ in
       pkgs.openssh
       pkgs.gnutar
       pkgs.gzip
+      pkgs.dev.johnrinehart.nebula
     ];
     serviceConfig = commonHardening // {
       Slice = "vakhta.slice";

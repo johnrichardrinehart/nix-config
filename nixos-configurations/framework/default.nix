@@ -1,4 +1,4 @@
-{ config, pkgs, ... }:
+{ config, inputs, pkgs, ... }:
 {
   imports = [
     ./framie.nix
@@ -78,11 +78,12 @@
   # Tier 0 Nix builds on framie without static keys or control-plane proxying.
   dev.johnrinehart.vakhtaSshCa = {
     enable = true;
-    caPublicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKuW//4/rgkaw+bbEKO5eKlsGVkUcsy/NlQgUoAcBsm2";
+    caPublicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP5KGg+lkuu0gUzr4N2wfBW55LRYAExkip89V9imak+U";
     enableBuilderPrincipal = true;
   };
 
   environment.systemPackages = [
+    inputs.vakhta.packages.${pkgs.stdenv.hostPlatform.system}.vakhta-cli
     pkgs.intel-gpu-tools
     pkgs.dev.johnrinehart.rmux-deck
     pkgs.dev.johnrinehart.rmux-deck.rmux

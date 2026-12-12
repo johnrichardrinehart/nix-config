@@ -18,6 +18,54 @@ let
   vakhtaRunnerPkg = pkgs.callPackage ../packages/vakhta-runner.nix {
     vakhtaSrc = inputs.vakhta;
   };
+  vakhtaRunnerRun = pkgs.writeScript "vakhta-runner-run" ''
+    #!/bin/sh
+    set -eu
+    export PATH="/bin:/sbin:/usr/bin:/usr/sbin"
+    export SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"
+    export CURL_CA_BUNDLE="/etc/ssl/certs/ca-certificates.crt"
+    export XDG_CACHE_HOME="/run/cache"
+    export HOME="/run/vakhta/home"
+    export TMPDIR="/tmp"
+
+    ENV_FILE="/state/vakhta/runner.env"
+    CA_FILE="/state/vakhta/ca.pem"
+    CERT_FILE="/state/vakhta/runner.pem"
+    KEY_FILE="/state/vakhta/runner.key"
+
+    while [ ! -r "$CA_FILE" ] || [ ! -r "$CERT_FILE" ] || [ ! -r "$KEY_FILE" ] \
+       || ! ip -4 addr show dev nebula.mycelium 2>/dev/null | grep -q "inet "; do
+      sleep 2
+    done
+
+    # Wait briefly for ntpd so mTLS certificate verification succeeds on RTC-less boot.
+    waited=0
+    while [ "$(date +%Y)" -lt 2025 ] && [ "$waited" -lt 20 ]; do
+      sleep 0.5
+      waited=$((waited + 1))
+    done
+
+    if [ -r "$ENV_FILE" ]; then
+      # shellcheck disable=SC1090
+      . "$ENV_FILE"
+    fi
+
+    HOST_ID="''${VAKHTA_HOST_ID:-$(hostname)}"
+    SERVER_URL="''${VAKHTA_SERVER_URL:-https://10.77.0.1:8443}"
+    SPIFFE_ID="''${VAKHTA_SPIFFE_ID:-spiffe://vakhta.internal/host/''${HOST_ID}/session/''${HOST_ID}}"
+    SESSION_DIR="''${VAKHTA_SESSION_DIR:-/run/vakhta/sessions}"
+
+    mkdir -p "$HOME" "$SESSION_DIR" "$XDG_CACHE_HOME"
+
+    exec /bin/vakhta-runner \
+      --server "$SERVER_URL" \
+      --tls-ca "$CA_FILE" \
+      --tls-cert "$CERT_FILE" \
+      --tls-key "$KEY_FILE" \
+      --spiffe-id "$SPIFFE_ID" \
+      --host-id "$HOST_ID" \
+      --session-dir "$SESSION_DIR"
+  '';
   rmuxDeckPkg = pkgs.callPackage ../packages/rmux-deck.nix {
     rmuxSrc = inputs.rmux;
     rmuxDeckSrc = inputs.rmux-deck;
@@ -123,6 +171,8 @@ in
     rmuxDeckPkg
     rmuxDeckPkg.rmux
   ];
+
+  services.vakhta-runner.run = vakhtaRunnerRun;
 
   etc."profile".source = pkgs.writeText "profile" ''
     export LANG="''${LANG:-C.UTF-8}"
