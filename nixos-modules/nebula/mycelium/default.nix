@@ -418,6 +418,7 @@ in
               (toLighthouse "udp" "53")
               (toLighthouse "tcp" "53")
               (toLighthouse "tcp" "443")
+              (toLighthouse "tcp" "8443")
             ]
             ++ toExtraLighthouses
             ++ peerRules (
