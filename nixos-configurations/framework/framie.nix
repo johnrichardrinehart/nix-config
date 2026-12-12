@@ -1,4 +1,4 @@
-{ pkgs, ... }:
+{ config, pkgs, ... }:
 {
   # iwd configures Wi-Fi. dhcpcd configures wired interfaces.
   networking.hostName = "framie";
@@ -37,16 +37,20 @@
     after = [ "sys-subsystem-net-devices-wlp170s0.device" ];
   };
 
-  # framie's worn 4S pack (1,208 cycles) can drop energy-full from ~44 Wh to
+  # framie's worn 4S pack (1,225 cycles) can drop energy-full from ~44 Wh to
   # ~26.9 Wh and cut out near 8 Wh or under voltage sag. Absolute Wh and voltage
   # floors keep preemptive hibernation independent of a collapsed fuel-gauge
-  # ceiling. A 1.8 Wh gap above the emergency floor sustains a 3-minute grace
-  # countdown up to 36 W. Emergency floors still bypass remaining countdown time
-  # near hardware cutoff.
+  # ceiling. The 12.25 V emergency floor leaves ~105 s before BMS cutoff under
+  # ~44 W draw, covering ~70 s worst-case hibernation.
   dev.johnrinehart.auto-suspend = {
     hibernateEnergyWh = 10.0;
-    hibernateVoltage = 12.4;
+    hibernateVoltage = 12.5;
     emergencyEnergyWh = 8.2;
-    emergencyVoltage = 12.0;
+    emergencyVoltage = 12.25;
+  };
+
+  dev.johnrinehart.desktop.greetd_niri.waybar.batteryCalibration = {
+    emptyEnergyWh = config.dev.johnrinehart.auto-suspend.hibernateEnergyWh;
+    criticalVoltage = config.dev.johnrinehart.auto-suspend.hibernateVoltage;
   };
 }
