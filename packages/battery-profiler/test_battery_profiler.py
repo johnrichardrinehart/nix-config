@@ -575,6 +575,89 @@ class BatteryProfilerModelTest(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_learned_charge_wh_scale_and_usbpd_ramp_damping(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = mod.BatteryHistoryStore(pathlib.Path(tmp) / "history.db")
+            try:
+                now = 1_797_086_000.0
+                # Simulate charging where real electrical input is 1.35x gauge dE
+                # (e.g., 40 W real input -> 29.6 W gauge dE/dt across 25%..75%,
+                # then CV taper 20 W -> 5 W across 75%..98%).
+                e = 6.7
+                for step in range(100):
+                    ts = now - (100 - step) * 30.0
+                    q = e / 26.92
+                    pw = (
+                        40.0 if q < 0.70 else max(4.5, 40.0 * (1.0 - (q - 0.70) / 0.32))
+                    )
+                    v = 17.0 if q < 0.70 else 17.38
+                    store.insert_sample(
+                        make_sample(
+                            ts=ts,
+                            status="Charging",
+                            energy_wh=e,
+                            full_wh=26.92,
+                            voltage_v=v,
+                            current_a=pw / v,
+                            power_w=pw,
+                        )
+                    )
+                    e = min(26.5, e + (pw / 1.35) * (30.0 / 3600.0))
+
+                probe = make_sample(
+                    ts=now,
+                    status="Charging",
+                    energy_wh=13.5,
+                    full_wh=26.92,
+                    voltage_v=17.0,
+                    current_a=40.0 / 17.0,
+                    power_w=40.0,
+                )
+                model = mod.fit_battery_model(store, probe, now=now)
+                self.assertEqual(len(model.charge_wh_scale_bins), 10)
+                self.assertGreater(model.charge_wh_scale_bins[4][1], 1.22)
+
+                eta_steady = mod.estimate_charging_eta_seconds(
+                    energy_wh=13.5,
+                    full_wh=26.92,
+                    power_w=40.0,
+                    current_a=40.0 / 17.0,
+                    voltage_v=17.0,
+                    model=model,
+                    v_nom=15.4,
+                    charge_elapsed_s=120.0,
+                )
+                assert eta_steady is not None
+                # Initial USB-PD negotiation (15 W at t=5 s) must not inflate ETA.
+                eta_ramp = mod.estimate_charging_eta_seconds(
+                    energy_wh=13.5,
+                    full_wh=26.92,
+                    power_w=15.0,
+                    current_a=15.0 / 16.5,
+                    voltage_v=16.5,
+                    model=model,
+                    v_nom=15.4,
+                    charge_elapsed_s=5.0,
+                )
+                assert eta_ramp is not None
+                self.assertAlmostEqual(eta_ramp, eta_steady, delta=60.0)
+
+                # Sustained 15 W weak charger at t=90 s MUST scale up ETA.
+                eta_weak = mod.estimate_charging_eta_seconds(
+                    energy_wh=13.5,
+                    full_wh=26.92,
+                    power_w=15.0,
+                    current_a=15.0 / 16.5,
+                    voltage_v=16.5,
+                    model=model,
+                    v_nom=15.4,
+                    charge_elapsed_s=90.0,
+                )
+                assert eta_weak is not None
+                self.assertGreater(eta_weak, eta_steady * 1.15)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

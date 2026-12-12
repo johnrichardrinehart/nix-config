@@ -94,6 +94,7 @@ class LearnedBatteryModel:
     ocv_curve: list[list[float]]
     charge_power_bins: list[list[float]]
     discharge_wh_scale_bins: list[list[float]]
+    charge_wh_scale_bins: list[list[float]]
     load_power_intercept_w: float | None
     load_power_cpu_slope_w: float | None
     sample_count: int
@@ -895,6 +896,9 @@ def fit_battery_model(
     charge_voltages: list[tuple[float, float]] = []
     high_soc_charge_currents: list[tuple[float, float]] = []
     charge_count = 0
+    charge_scale_de = [0.0] * 10
+    charge_scale_pdt = [0.0] * 10
+    prev_charge: tuple[float, float, float, float] | None = None
 
     for r in rows:
         st = r["status"]
@@ -910,6 +914,7 @@ def fit_battery_model(
         q = max(0.0, min(1.0, e_wh / f_wh))
 
         if st == "Discharging":
+            prev_charge = None
             discharge_count += 1
             if p_w is not None and p_w > MIN_RATE_WATTS:
                 discharge_powers.append((p_w, w))
@@ -947,8 +952,23 @@ def fit_battery_model(
                 charge_bins.setdefault(cb, []).append((p_w, w))
             if i_a is not None and i_a > 0.02 and q >= 0.90:
                 high_soc_charge_currents.append((i_a, w))
+            if p_w is not None and p_w >= 1.0:
+                if prev_charge is not None:
+                    prev_ts, prev_e, prev_f, prev_p = prev_charge
+                    dt_s = ts - prev_ts
+                    if 0.0 < dt_s <= 60.0 and abs(f_wh - prev_f) <= 0.5:
+                        de_wh = e_wh - prev_e
+                        if -0.05 <= de_wh <= 1.0:
+                            pdt_wh = 0.5 * (prev_p + p_w) * dt_s / 3600.0
+                            sb = min(9, int(max(0.0, min(0.999, prev_e / prev_f)) * 10))
+                            charge_scale_de[sb] += w * max(0.0, de_wh)
+                            charge_scale_pdt[sb] += w * pdt_wh
+                prev_charge = (ts, e_wh, f_wh, p_w)
+            else:
+                prev_charge = None
         else:
             prev_discharge = None
+            prev_charge = None
 
     # Weighted OLS per discharge bin to learn R_int.
     r_estimates: list[tuple[float, float]] = []
@@ -1051,6 +1071,20 @@ def fit_battery_model(
                 [round((sb + 0.5) / 10.0, 4), round(scale, 4)]
             )
 
+    nom_v_prior = sample.voltage_design_v or (3.85 * cell_count)
+    chg_prior_ratio = (
+        v_chg_max_v / nom_v_prior if v_chg_max_v > nom_v_prior > 0 else 1.12
+    )
+    charge_wh_scale_bins: list[list[float]] = []
+    if sum(charge_scale_de) >= 1.0:
+        prior_wh = 1.5
+        for sb in range(10):
+            scale = (charge_scale_pdt[sb] + prior_wh * chg_prior_ratio) / (
+                charge_scale_de[sb] + prior_wh
+            )
+            scale = max(0.7, min(2.2, scale))
+            charge_wh_scale_bins.append([round((sb + 0.5) / 10.0, 4), round(scale, 4)])
+
     # Typical discharging power and CPU-load -> power correlation.
     typical_power_w = _weighted_median(discharge_powers) if discharge_powers else 15.0
     load_intercept: float | None = None
@@ -1089,6 +1123,7 @@ def fit_battery_model(
         ocv_curve=curve,
         charge_power_bins=charge_power_bins,
         discharge_wh_scale_bins=discharge_wh_scale_bins,
+        charge_wh_scale_bins=charge_wh_scale_bins,
         load_power_intercept_w=load_intercept,
         load_power_cpu_slope_w=load_slope,
         sample_count=len(rows),
@@ -1130,6 +1165,7 @@ def estimate_charging_eta_seconds(
     model: LearnedBatteryModel,
     v_nom: float | None = None,
     cv_history: list[tuple[float, float]] | None = None,
+    charge_elapsed_s: float | None = None,
 ) -> float | None:
     """Estimate remaining seconds until charging current reaches 0 (100%).
 
@@ -1150,9 +1186,11 @@ def estimate_charging_eta_seconds(
         and voltage_v >= model.v_chg_max_v - 0.15 * model.cell_count
     )
     nom_v = v_nom if (v_nom is not None and v_nom > 0) else (3.85 * model.cell_count)
-    # energy_wh uses nominal voltage (V_nom) while power_w uses charging voltage
-    # (V_chg > V_nom); scale delivered power by V_nom / V_chg so dE/P matches Ah/I.
-    v_ratio = nom_v / model.v_chg_max_v if model.v_chg_max_v > nom_v > 0 else 1.0
+    # Fallback ratio when charging Wh-scale bins are not yet populated:
+    # energy_wh uses nominal voltage (V_nom) while power_w uses V_chg > V_nom.
+    default_chg_scale = (
+        model.v_chg_max_v / nom_v if model.v_chg_max_v > nom_v > 0 else 1.0
+    )
 
     # 1. Integrate learned charge_power_bins from q_now to 1.0, scaled to live charger.
     bins = list(model.charge_power_bins)
@@ -1177,15 +1215,28 @@ def estimate_charging_eta_seconds(
         max_bin_w = max(p for _, p in bins)
         # In CV taper, current is limited by cell resistance rather than charger wattage,
         # so do not rescale the learned CV curve on transient re-plug inrush.
-        cc_scale = (
-            1.0
-            if in_cv
-            else (
-                max(0.4, min(1.8, power_w / expected_now))
-                if expected_now > 0.5
-                else 1.0
-            )
-        )
+        # During the first 30-60 s after plug-in, damp downward CC scaling so USB-PD
+        # power negotiation does not spike ETA before full wattage settles.
+        if in_cv or expected_now <= 0.5:
+            cc_scale = 1.0
+        else:
+            raw_cc_scale = max(0.4, min(1.8, power_w / expected_now))
+            if (
+                raw_cc_scale < 1.0
+                and charge_elapsed_s is not None
+                and charge_elapsed_s < 60.0
+            ):
+                blend = max(0.0, min(1.0, (charge_elapsed_s - 30.0) / 30.0))
+                cc_scale = 1.0 + blend * (raw_cc_scale - 1.0)
+            else:
+                cc_scale = raw_cc_scale
+
+        def chg_wh_scale(q: float) -> float:
+            if len(model.charge_wh_scale_bins) == 10:
+                idx = min(9, int(max(0.0, min(0.999, q)) * 10))
+                return float(model.charge_wh_scale_bins[idx][1])
+            return default_chg_scale
+
         steps = 20
         dq = (1.0 - q_now) / steps
         if dq > 0:
@@ -1195,8 +1246,8 @@ def estimate_charging_eta_seconds(
                 base_w = interp_chg_w(q_mid)
                 # Apply charger scaling only in the CC plateau; keep CV taper unscaled.
                 bin_scale = cc_scale if base_w >= 0.85 * max_bin_w else 1.0
-                p_stored = max(p_term, base_w * bin_scale) * v_ratio
-                hours += (dq * full_wh) / p_stored
+                p_eff_bin = max(p_term, base_w * bin_scale)
+                hours += (dq * full_wh * chg_wh_scale(q_mid)) / p_eff_bin
             return max(0.0, hours * 3600.0)
     if in_cv and current_a is not None and current_a > model.i_term_a:
         tau_s: float | None = None
@@ -1232,6 +1283,7 @@ class BatteryStateEvaluator:
         self._last_pct: float | None = None
         self._last_status: str | None = None
         self._last_ts: float | None = None
+        self._charge_started_ts: float | None = None
         self._cv_history: collections.deque[tuple[float, float]] = collections.deque(
             maxlen=120
         )
@@ -1267,6 +1319,7 @@ class BatteryStateEvaluator:
                 self._p_eta = float(eta_p)
 
     def reset_filters(self) -> None:
+        self._charge_started_ts = None
         self._v_slow = None
         self._v_fast = None
         self._i_slow = None
@@ -1447,6 +1500,9 @@ class BatteryStateEvaluator:
                     effective_pct = min(99.4, effective_pct)
                 usable_wh = (effective_pct / 100.0) * usable_full_wh
                 if sample.status == "Charging":
+                    if self._charge_started_ts is None:
+                        self._charge_started_ts = sample.ts
+                    charge_elapsed_s = max(0.0, sample.ts - self._charge_started_ts)
                     if (
                         sample.current_a is not None
                         and sample.voltage_v is not None
@@ -1467,6 +1523,7 @@ class BatteryStateEvaluator:
                         model=model,
                         v_nom=v_nom,
                         cv_history=list(self._cv_history),
+                        charge_elapsed_s=charge_elapsed_s,
                     )
 
         effective_pct = max(0.0, min(100.0, effective_pct))
