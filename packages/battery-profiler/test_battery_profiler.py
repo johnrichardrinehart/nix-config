@@ -1,0 +1,330 @@
+"""Unit tests for the adaptive battery profiler daemon and physical model."""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import tempfile
+import unittest
+
+import battery_profiler as mod
+
+
+def make_sample(
+    *,
+    ts: float = 1_797_000_000.0,
+    boot_id: str = "boot-1",
+    battery_id: str = "NVT-Framewo-0196",
+    status: str = "Discharging",
+    energy_wh: float = 20.0,
+    full_wh: float = 38.0,
+    voltage_v: float = 14.5,
+    voltage_design_v: float = 15.4,
+    current_a: float | None = None,
+    power_w: float = 25.0,
+    raw_pct: float | None = None,
+    cpu_util: float | None = 30.0,
+    load_1m: float | None = 1.5,
+) -> mod.RawBatterySample:
+    if current_a is None:
+        current_a = power_w / voltage_v if voltage_v > 0 else 0.0
+    if raw_pct is None:
+        raw_pct = max(0.0, min(100.0, 100.0 * energy_wh / full_wh))
+    return mod.RawBatterySample(
+        ts=ts,
+        boot_id=boot_id,
+        battery_id=battery_id,
+        device_name="BAT1",
+        manufacturer="NVT",
+        model_name="Framewo",
+        serial_number="0196",
+        status=status,
+        capacity_level="Normal",
+        energy_wh=energy_wh,
+        full_wh=full_wh,
+        design_wh=55.0,
+        voltage_v=voltage_v,
+        voltage_design_v=voltage_design_v,
+        current_a=current_a,
+        power_w=power_w,
+        raw_pct=raw_pct,
+        cycle_count=1225,
+        cpu_util=cpu_util,
+        load_1m=load_1m,
+        temp_c=32.0,
+    )
+
+
+class BatteryProfilerModelTest(unittest.TestCase):
+    def test_cell_count_detection(self) -> None:
+        self.assertEqual(mod.infer_cell_count(15.4), 4)
+        self.assertEqual(mod.infer_cell_count(11.55), 3)
+        self.assertEqual(mod.infer_cell_count(7.7), 2)
+        self.assertEqual(mod.infer_cell_count(None, 17.3), 4)
+
+    def test_learns_r_int_and_ocv_and_maps_sag_to_zero_at_cutoff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = mod.BatteryHistoryStore(pathlib.Path(tmp) / "history.db")
+            try:
+                now = 1_797_086_000.0
+                true_r = 0.60
+                # Populate synthetic 4S worn pack discharge history across SoC and load.
+                ocv_table = {
+                    0.25: 14.90,
+                    0.45: 15.20,
+                    0.65: 15.70,
+                    0.85: 16.40,
+                }
+                idx = 0
+                for q, ocv in ocv_table.items():
+                    for cur_i in (0.6, 1.2, 2.0, 2.8, 3.5):
+                        for rep in range(3):
+                            v = ocv - true_r * cur_i
+                            p = v * cur_i
+                            store.insert_sample(
+                                make_sample(
+                                    ts=now - 3600 + idx * 10,
+                                    energy_wh=q * 38.0,
+                                    full_wh=38.0,
+                                    voltage_v=v,
+                                    current_a=cur_i,
+                                    power_w=p,
+                                    cpu_util=min(100.0, cur_i * 25.0),
+                                )
+                            )
+                            idx += 1
+
+                probe = make_sample(
+                    ts=now, energy_wh=11.4, full_wh=38.0, voltage_v=11.98, power_w=43.7
+                )
+                model = mod.fit_battery_model(store, probe, now=now)
+                self.assertEqual(model.cell_count, 4)
+                self.assertAlmostEqual(model.r_int_ohm, true_r, delta=0.05)
+                self.assertEqual(model.confidence, "high")
+                self.assertIsNotNone(model.load_power_cpu_slope_w)
+                assert model.load_power_cpu_slope_w is not None
+                self.assertGreater(model.load_power_cpu_slope_w, 20.0)
+
+                ev = mod.BatteryStateEvaluator()
+                # At 11.98 V under 43.7 W (below 12.0 V cutoff), effective % must be 0%.
+                state_cut = ev.evaluate(probe, model)
+                self.assertEqual(state_cut["effective_percent_int"], 0)
+                self.assertEqual(state_cut["time_to_empty_s"], 0.0)
+
+                # At 12.25 V under 42 W, effective % should be low (< 10%, well below hibernateLevel=10).
+                ev2 = mod.BatteryStateEvaluator()
+                state_low = ev2.evaluate(
+                    make_sample(
+                        ts=now,
+                        energy_wh=12.4,
+                        full_wh=38.0,
+                        voltage_v=12.25,
+                        power_w=42.0,
+                    ),
+                    model,
+                )
+                self.assertGreater(state_low["effective_percent"], 0.0)
+                self.assertLess(state_low["effective_percent"], 10.0)
+
+                # Under light idle load (8 W, 14.9 V), same 32% raw has ample headroom (> 20%).
+                ev3 = mod.BatteryStateEvaluator()
+                state_idle = ev3.evaluate(
+                    make_sample(
+                        ts=now,
+                        energy_wh=12.4,
+                        full_wh=38.0,
+                        voltage_v=14.9,
+                        power_w=8.0,
+                    ),
+                    model,
+                )
+                self.assertGreater(state_idle["effective_percent"], 20.0)
+            finally:
+                store.close()
+
+    def test_100_percent_when_charging_current_terminates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = mod.BatteryHistoryStore(pathlib.Path(tmp) / "history.db")
+            try:
+                now = 1_797_086_000.0
+                # Record a prior charge termination at 26.9 Wh (even if sysfs later says 35 Wh).
+                store.insert_event(
+                    ts=now - 1000,
+                    boot_id="boot-1",
+                    battery_id="NVT-Framewo-0196",
+                    kind="charge_complete",
+                    energy_wh=26.9,
+                    full_wh=26.9,
+                    voltage_v=17.38,
+                    current_a=0.12,
+                    power_w=2.1,
+                )
+                sample = make_sample(
+                    ts=now,
+                    status="Charging",
+                    energy_wh=26.9,
+                    full_wh=35.0,
+                    voltage_v=17.36,
+                    current_a=0.08,
+                    power_w=1.4,
+                )
+                model = mod.fit_battery_model(store, sample, now=now)
+                ev = mod.BatteryStateEvaluator()
+                state = ev.evaluate(sample, model)
+                self.assertEqual(state["effective_percent_int"], 100)
+                self.assertEqual(state["time_to_full_s"], 0.0)
+            finally:
+                store.close()
+
+    def test_unclean_cutoff_detection_lifts_v_cutoff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = mod.BatteryHistoryStore(pathlib.Path(tmp) / "history.db")
+            try:
+                now = 1_797_086_000.0
+                store.set_meta("last_boot_id:NVT-Framewo-0196", "boot-old")
+                store.insert_sample(
+                    make_sample(
+                        ts=now - 600,
+                        boot_id="boot-old",
+                        status="Discharging",
+                        energy_wh=10.5,
+                        full_wh=38.0,
+                        voltage_v=12.18,
+                        power_w=42.0,
+                    )
+                )
+                detected = store.detect_previous_boot_cutoff(
+                    "NVT-Framewo-0196", "boot-new"
+                )
+                self.assertTrue(detected)
+
+                model = mod.fit_battery_model(
+                    store, make_sample(ts=now, boot_id="boot-new"), now=now
+                )
+                self.assertEqual(model.cutoff_events, 1)
+                self.assertGreater(model.v_cutoff_v, 12.18)
+            finally:
+                store.close()
+
+    def test_cc_cv_charging_eta_counts_down_during_taper(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = mod.BatteryHistoryStore(pathlib.Path(tmp) / "history.db")
+            try:
+                now = 1_797_086_000.0
+                # Populate realistic exponential CV taper from 50% -> 98% over ~90 minutes.
+                full_wh = 26.9
+                for step in range(48):
+                    q = 0.50 + step * 0.01
+                    rem = max(0.02, 1.0 - q)
+                    # Exponentially tapering charging power proportional to remaining Wh
+                    p_w = max(2.5, rem * 48.0)
+                    v_v = 17.20 + 0.18 * (q - 0.50) / 0.50
+                    i_a = p_w / v_v
+                    for rep in range(2):
+                        store.insert_sample(
+                            make_sample(
+                                ts=now - 7200 + step * 90 + rep * 10,
+                                status="Charging",
+                                energy_wh=q * full_wh,
+                                full_wh=full_wh,
+                                voltage_v=v_v,
+                                current_a=i_a,
+                                power_w=p_w,
+                            )
+                        )
+
+                probe = make_sample(
+                    ts=now,
+                    status="Charging",
+                    energy_wh=0.55 * full_wh,
+                    full_wh=full_wh,
+                    voltage_v=17.25,
+                    power_w=21.6,
+                )
+                model = mod.fit_battery_model(store, probe, now=now)
+                eta_55 = mod.estimate_charging_eta_seconds(
+                    energy_wh=0.55 * full_wh,
+                    full_wh=full_wh,
+                    power_w=21.6,
+                    current_a=21.6 / 17.25,
+                    voltage_v=17.25,
+                    model=model,
+                )
+                eta_75 = mod.estimate_charging_eta_seconds(
+                    energy_wh=0.75 * full_wh,
+                    full_wh=full_wh,
+                    power_w=12.0,
+                    current_a=12.0 / 17.30,
+                    voltage_v=17.30,
+                    model=model,
+                )
+                assert eta_55 is not None and eta_75 is not None
+                # Naive linear would say ~33m at BOTH 55% and 75%; CC-CV must be much longer at 55% and decrease substantially by 75%.
+                self.assertGreater(eta_55 / 60.0, 45.0)
+                self.assertLess(eta_75, eta_55 - 900.0)
+            finally:
+                store.close()
+
+    def test_upower_bootstrap_and_daemon_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            ps_root = root / "power_supply"
+            bat = ps_root / "BAT1"
+            bat.mkdir(parents=True)
+            for k, v in {
+                "type": "Battery",
+                "present": "1",
+                "manufacturer": "NVT",
+                "model_name": "Framewo",
+                "serial_number": "0196",
+                "status": "Charging",
+                "voltage_min_design": "15400000",
+                "voltage_now": "17300000",
+                "charge_full": "1748000",
+                "charge_full_design": "3572000",
+                "charge_now": "1000000",
+                "current_now": "1200000",
+                "capacity": "57",
+            }.items():
+                (bat / k).write_text(f"{v}\n", encoding="utf-8")
+
+            upower = root / "upower"
+            upower.mkdir()
+            ts_base = int(1_797_080_000)
+            c_lines, r_lines, v_lines = [], [], []
+            for i in range(30):
+                t = ts_base + i * 30
+                c_lines.append(f"{t}\t{60 - i}\tdischarging\n")
+                r_lines.append(f"{t}\t{15.0 + (i % 5) * 6.0:.2f}\tdischarging\n")
+                v_lines.append(f"{t}\t{15.5 - (i % 5) * 0.25:.3f}\tdischarging\n")
+            (upower / "history-charge-Framewo-55-0196.dat").write_text("".join(c_lines))
+            (upower / "history-rate-Framewo-55-0196.dat").write_text("".join(r_lines))
+            (upower / "history-voltage-Framewo-55-0196.dat").write_text(
+                "".join(v_lines)
+            )
+
+            state_dir = root / "state"
+            runtime_dir = root / "runtime"
+            rc = mod.main(
+                [
+                    "daemon",
+                    "--once",
+                    "--state-dir",
+                    str(state_dir),
+                    "--runtime-dir",
+                    str(runtime_dir),
+                    "--power-supply-root",
+                    str(ps_root),
+                    "--upower-dir",
+                    str(upower),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            out = json.loads((runtime_dir / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(out["status"], "Charging")
+            self.assertGreaterEqual(out["model"]["sample_count"], 30)
+            self.assertGreater(out["effective_percent"], 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

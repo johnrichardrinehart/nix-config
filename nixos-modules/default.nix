@@ -65,6 +65,7 @@
 
     ./agent-tools.nix
     ./auto-suspend.nix
+    ./battery-profiler.nix
     ./bluetooth.nix
     ./bluez.nix
     ./bluetooth-capture

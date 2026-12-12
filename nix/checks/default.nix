@@ -42,6 +42,13 @@ in
     ! grep -q '@systemd' ${pkgs.dev.johnrinehart.agy-sleep-inhibit}/bin/agy-sleep-inhibit
     touch "$out"
   '';
+  battery-profiler = pkgs.runCommand "battery-profiler-check" { } ''
+    export PYTHONDONTWRITEBYTECODE=1
+    cd ${../../packages/battery-profiler}
+    ${pkgs.python3}/bin/python3 -m unittest -v test_battery_profiler
+    test -x ${pkgs.dev.johnrinehart.battery-profiler}/bin/battery-profiler
+    touch "$out"
+  '';
   initrd-pkcs11 = import ./initrd-pkcs11.nix { inherit lib pkgs; };
   greetd-niri-face-module = import ./greetd-niri-face-module.nix { inherit inputs lib pkgs; };
   neocache-module = import ./neocache-module.nix { inherit inputs lib pkgs; };

@@ -1,0 +1,1635 @@
+#!/usr/bin/env python3
+"""Adaptive battery profiling daemon and calibrated percentage estimator.
+
+Continuously samples battery electrical state and host load into SQLite, fits a
+recency-weighted per-battery electrochemical/thermal profile (OCV curve, internal
+resistance, cutoff voltage, deliverable full energy, load-to-power correlation,
+and CC-CV charging taper curve), and publishes calibrated effective percentage:
+  - 0%: battery expected to cut off under current load (1% -> 0% transition)
+  - 100%: no more energy can be delivered (charging current reaches 0)
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import datetime
+import json
+import math
+import os
+import pathlib
+import re
+import signal
+import sqlite3
+import sys
+import time
+from dataclasses import asdict, dataclass
+from typing import Any
+
+SCHEMA_VERSION = 1
+DEFAULT_STATE_DIR = pathlib.Path("/var/lib/battery-profile")
+DEFAULT_RUNTIME_DIR = pathlib.Path("/run/battery-profile")
+DEFAULT_POWER_SUPPLY_ROOT = pathlib.Path("/sys/class/power_supply")
+DEFAULT_UPOWER_DIR = pathlib.Path("/var/lib/upower")
+DEFAULT_RETENTION_DAYS = 90
+HALF_LIFE_DAYS = 14.0
+MIN_RATE_WATTS = 0.5
+
+# Standard Li-ion per-cell OCV(q) fallback curve (V per series cell).
+DEFAULT_CELL_OCV_CURVE: tuple[tuple[float, float], ...] = (
+    (0.00, 3.00),
+    (0.05, 3.45),
+    (0.10, 3.60),
+    (0.20, 3.70),
+    (0.40, 3.79),
+    (0.60, 3.89),
+    (0.80, 4.02),
+    (0.95, 4.15),
+    (1.00, 4.20),
+)
+
+
+@dataclass(frozen=True)
+class RawBatterySample:
+    """Instantaneous measurements from sysfs and /proc."""
+
+    ts: float
+    boot_id: str
+    battery_id: str
+    device_name: str
+    manufacturer: str
+    model_name: str
+    serial_number: str
+    status: str
+    capacity_level: str
+    energy_wh: float
+    full_wh: float
+    design_wh: float | None
+    voltage_v: float | None
+    voltage_design_v: float | None
+    current_a: float | None
+    power_w: float | None
+    raw_pct: float
+    cycle_count: int | None
+    cpu_util: float | None
+    load_1m: float | None
+    temp_c: float | None
+
+
+@dataclass(frozen=True)
+class LearnedBatteryModel:
+    """Recency-weighted parameters fitted for one physical battery."""
+
+    battery_id: str
+    cell_count: int
+    r_int_ohm: float
+    v_cutoff_v: float
+    v_ocv_full_v: float
+    v_chg_max_v: float
+    i_term_a: float
+    effective_full_wh: float | None
+    typical_power_w: float
+    hibernate_duration_s: float
+    hibernate_energy_wh: float
+    ocv_curve: list[list[float]]
+    charge_power_bins: list[list[float]]
+    load_power_intercept_w: float | None
+    load_power_cpu_slope_w: float | None
+    sample_count: int
+    discharge_sample_count: int
+    charge_sample_count: int
+    cutoff_events: int
+    charge_complete_events: int
+    confidence: str
+
+
+def _read_text(path: pathlib.Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+
+
+def _read_int(path: pathlib.Path) -> int | None:
+    raw = _read_text(path)
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def read_boot_id(
+    path: pathlib.Path = pathlib.Path("/proc/sys/kernel/random/boot_id"),
+) -> str:
+    return _read_text(path) or "unknown"
+
+
+def read_load_1m(path: pathlib.Path = pathlib.Path("/proc/loadavg")) -> float | None:
+    raw = _read_text(path)
+    if not raw:
+        return None
+    try:
+        return float(raw.split()[0])
+    except (IndexError, ValueError):
+        return None
+
+
+def read_cpu_ticks(
+    path: pathlib.Path = pathlib.Path("/proc/stat"),
+) -> tuple[int, int] | None:
+    raw = _read_text(path)
+    if not raw:
+        return None
+    for line in raw.splitlines():
+        if line.startswith("cpu "):
+            parts = line.split()[1:]
+            try:
+                nums = [int(x) for x in parts[:8]]
+            except ValueError:
+                return None
+            if len(nums) < 4:
+                return None
+            idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+            total = sum(nums)
+            return (idle, total)
+    return None
+
+
+def compute_cpu_util(
+    prev: tuple[int, int] | None, cur: tuple[int, int] | None
+) -> float | None:
+    if prev is None or cur is None:
+        return None
+    d_total = cur[1] - prev[1]
+    d_idle = cur[0] - prev[0]
+    if d_total <= 0:
+        return None
+    busy = max(0, d_total - max(0, d_idle))
+    return max(0.0, min(100.0, 100.0 * busy / d_total))
+
+
+def find_battery_dir(
+    power_supply_root: pathlib.Path = DEFAULT_POWER_SUPPLY_ROOT,
+    battery_name: str | None = None,
+) -> pathlib.Path | None:
+    """Return sysfs directory for the requested or auto-detected system battery."""
+    if battery_name:
+        candidate = power_supply_root / battery_name
+        return candidate if candidate.is_dir() else None
+
+    if not power_supply_root.is_dir():
+        return None
+
+    candidates: list[pathlib.Path] = []
+    for entry in power_supply_root.iterdir():
+        if not entry.is_dir():
+            continue
+        if _read_text(entry / "type") != "Battery":
+            continue
+        if _read_text(entry / "scope") == "Device":
+            continue
+        if _read_int(entry / "present") == 0:
+            continue
+        candidates.append(entry)
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda p: (0 if p.name.startswith("BAT") else 1, p.name))
+    return candidates[0]
+
+
+def make_battery_id(
+    manufacturer: str, model_name: str, serial_number: str, device_name: str
+) -> str:
+    parts = [p.strip() for p in (manufacturer, model_name, serial_number) if p.strip()]
+    base = "-".join(parts) if parts else device_name
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", base)
+
+
+def read_raw_sample(
+    bat_dir: pathlib.Path,
+    *,
+    now: float | None = None,
+    boot_id: str | None = None,
+    cpu_util: float | None = None,
+    load_1m: float | None = None,
+) -> RawBatterySample | None:
+    """Read raw battery telemetry from a sysfs battery directory."""
+    ts = time.time() if now is None else now
+    status = _read_text(bat_dir / "status") or "Unknown"
+    capacity_level = _read_text(bat_dir / "capacity_level") or "Normal"
+    manufacturer = _read_text(bat_dir / "manufacturer") or ""
+    model_name = _read_text(bat_dir / "model_name") or ""
+    serial_number = _read_text(bat_dir / "serial_number") or ""
+    battery_id = make_battery_id(manufacturer, model_name, serial_number, bat_dir.name)
+
+    voltage_uv = _read_int(bat_dir / "voltage_now")
+    voltage_v = (
+        voltage_uv / 1_000_000.0 if voltage_uv is not None and voltage_uv > 0 else None
+    )
+    voltage_design_uv = _read_int(bat_dir / "voltage_min_design")
+    voltage_design_v = (
+        voltage_design_uv / 1_000_000.0
+        if voltage_design_uv is not None and voltage_design_uv > 0
+        else None
+    )
+
+    energy_now = _read_int(bat_dir / "energy_now")
+    energy_full = _read_int(bat_dir / "energy_full")
+    energy_design = _read_int(bat_dir / "energy_full_design")
+    if energy_now is not None and energy_full is not None and energy_full > 0:
+        energy_wh = max(0.0, energy_now / 1_000_000.0)
+        full_wh = energy_full / 1_000_000.0
+        design_wh = (
+            energy_design / 1_000_000.0
+            if energy_design is not None and energy_design > 0
+            else None
+        )
+    else:
+        charge_now = _read_int(bat_dir / "charge_now")
+        charge_full = _read_int(bat_dir / "charge_full")
+        charge_design = _read_int(bat_dir / "charge_full_design")
+        if charge_now is None or charge_full is None or charge_full <= 0:
+            return None
+        v_nom = voltage_design_v or voltage_v
+        if v_nom is None or v_nom <= 0:
+            return None
+        energy_wh = max(0.0, (charge_now / 1_000_000.0) * v_nom)
+        full_wh = (charge_full / 1_000_000.0) * v_nom
+        design_wh = (
+            (charge_design / 1_000_000.0) * v_nom
+            if charge_design is not None and charge_design > 0
+            else None
+        )
+
+    current_ua = _read_int(bat_dir / "current_now")
+    current_a = abs(current_ua) / 1_000_000.0 if current_ua is not None else None
+    power_uw = _read_int(bat_dir / "power_now")
+    if power_uw is not None:
+        power_w: float | None = abs(power_uw) / 1_000_000.0
+        if current_a is None and voltage_v is not None and voltage_v > 0:
+            current_a = power_w / voltage_v
+    elif current_a is not None and voltage_v is not None:
+        power_w = current_a * voltage_v
+    else:
+        power_w = None
+
+    raw_cap = _read_int(bat_dir / "capacity")
+    if raw_cap is not None:
+        raw_pct = float(max(0, min(100, raw_cap)))
+    else:
+        raw_pct = max(0.0, min(100.0, 100.0 * energy_wh / full_wh))
+
+    temp_raw = _read_int(bat_dir / "temp")
+    temp_c = temp_raw / 10.0 if temp_raw is not None else None
+
+    return RawBatterySample(
+        ts=ts,
+        boot_id=boot_id if boot_id is not None else read_boot_id(),
+        battery_id=battery_id,
+        device_name=bat_dir.name,
+        manufacturer=manufacturer,
+        model_name=model_name,
+        serial_number=serial_number,
+        status=status,
+        capacity_level=capacity_level,
+        energy_wh=energy_wh,
+        full_wh=full_wh,
+        design_wh=design_wh,
+        voltage_v=voltage_v,
+        voltage_design_v=voltage_design_v,
+        current_a=current_a,
+        power_w=power_w,
+        raw_pct=raw_pct,
+        cycle_count=_read_int(bat_dir / "cycle_count"),
+        cpu_util=cpu_util,
+        load_1m=load_1m,
+        temp_c=temp_c,
+    )
+
+
+def infer_cell_count(
+    voltage_design_v: float | None, observed_max_v: float | None = None
+) -> int:
+    """Infer series cell count (e.g. 2S/3S/4S) from nominal design or peak voltage."""
+    if voltage_design_v is not None and voltage_design_v > 2.5:
+        return max(1, min(8, round(voltage_design_v / 3.85)))
+    if observed_max_v is not None and observed_max_v > 2.5:
+        return max(1, min(8, round(observed_max_v / 4.25)))
+    return 4
+
+
+def _decay_weight(
+    ts: float, now: float, half_life_days: float = HALF_LIFE_DAYS
+) -> float:
+    age_days = max(0.0, (now - ts) / 86400.0)
+    return 0.5 ** (age_days / half_life_days)
+
+
+def _weighted_median(items: list[tuple[float, float]]) -> float:
+    """Compute weighted median of (value, weight) pairs."""
+    if not items:
+        return 0.0
+    ordered = sorted(items, key=lambda x: x[0])
+    total_w = sum(w for _, w in ordered)
+    if total_w <= 0:
+        return ordered[len(ordered) // 2][0]
+    acc = 0.0
+    half = total_w / 2.0
+    for val, w in ordered:
+        acc += w
+        if acc >= half:
+            return val
+    return ordered[-1][0]
+
+
+def _weighted_quantile(items: list[tuple[float, float]], q: float) -> float:
+    if not items:
+        return 0.0
+    ordered = sorted(items, key=lambda x: x[0])
+    total_w = sum(w for _, w in ordered)
+    if total_w <= 0:
+        idx = max(0, min(len(ordered) - 1, int(q * (len(ordered) - 1))))
+        return ordered[idx][0]
+    target = max(0.0, min(1.0, q)) * total_w
+    acc = 0.0
+    for val, w in ordered:
+        acc += w
+        if acc >= target:
+            return val
+    return ordered[-1][0]
+
+
+def _invert_curve(curve: list[list[float]], y_target: float) -> float:
+    """Invert a monotonically increasing piecewise-linear curve [(x, y), ...]."""
+    if not curve:
+        return 0.0
+    if y_target <= curve[0][1]:
+        return curve[0][0]
+    if y_target >= curve[-1][1]:
+        return curve[-1][0]
+    for (x0, y0), (x1, y1) in zip(curve, curve[1:]):
+        if y0 <= y_target <= y1:
+            if y1 <= y0:
+                return x1
+            return x0 + (x1 - x0) * (y_target - y0) / (y1 - y0)
+    return curve[-1][0]
+
+
+def _atomic_write_json(path: pathlib.Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+class BatteryHistoryStore:
+    """SQLite persistence layer for rolling battery samples and lifecycle events."""
+
+    def __init__(self, db_path: pathlib.Path) -> None:
+        self.db_path = db_path
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(str(db_path), timeout=10.0)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA synchronous=NORMAL")
+        self._init_schema()
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def _init_schema(self) -> None:
+        self.conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS samples (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                boot_id TEXT NOT NULL,
+                battery_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                energy_wh REAL NOT NULL,
+                full_wh REAL NOT NULL,
+                design_wh REAL,
+                voltage_v REAL,
+                current_a REAL,
+                power_w REAL,
+                raw_pct REAL NOT NULL,
+                cpu_util REAL,
+                load_1m REAL,
+                temp_c REAL
+            );
+            CREATE INDEX IF NOT EXISTS idx_samples_bat_ts
+                ON samples(battery_id, ts);
+            CREATE INDEX IF NOT EXISTS idx_samples_boot_ts
+                ON samples(boot_id, ts);
+
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                boot_id TEXT NOT NULL,
+                battery_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                energy_wh REAL,
+                full_wh REAL,
+                voltage_v REAL,
+                current_a REAL,
+                power_w REAL,
+                duration_s REAL,
+                meta_json TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_events_bat_kind_ts
+                ON events(battery_id, kind, ts);
+
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            """
+        )
+        self.conn.commit()
+
+    def get_meta(self, key: str) -> str | None:
+        row = self.conn.execute(
+            "SELECT value FROM meta WHERE key = ?", (key,)
+        ).fetchone()
+        return str(row["value"]) if row is not None else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        self.conn.execute(
+            "INSERT INTO meta(key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+        self.conn.commit()
+
+    def insert_sample(self, sample: RawBatterySample) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO samples (
+                ts, boot_id, battery_id, status, energy_wh, full_wh, design_wh,
+                voltage_v, current_a, power_w, raw_pct, cpu_util, load_1m, temp_c
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                sample.ts,
+                sample.boot_id,
+                sample.battery_id,
+                sample.status,
+                sample.energy_wh,
+                sample.full_wh,
+                sample.design_wh,
+                sample.voltage_v,
+                sample.current_a,
+                sample.power_w,
+                sample.raw_pct,
+                sample.cpu_util,
+                sample.load_1m,
+                sample.temp_c,
+            ),
+        )
+        self.conn.commit()
+
+    def insert_event(
+        self,
+        *,
+        ts: float,
+        boot_id: str,
+        battery_id: str,
+        kind: str,
+        energy_wh: float | None = None,
+        full_wh: float | None = None,
+        voltage_v: float | None = None,
+        current_a: float | None = None,
+        power_w: float | None = None,
+        duration_s: float | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO events (
+                ts, boot_id, battery_id, kind, energy_wh, full_wh,
+                voltage_v, current_a, power_w, duration_s, meta_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                ts,
+                boot_id,
+                battery_id,
+                kind,
+                energy_wh,
+                full_wh,
+                voltage_v,
+                current_a,
+                power_w,
+                duration_s,
+                json.dumps(meta) if meta else None,
+            ),
+        )
+        self.conn.commit()
+
+    def count_samples(self, battery_id: str) -> int:
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS c FROM samples WHERE battery_id = ?", (battery_id,)
+        ).fetchone()
+        return int(row["c"]) if row else 0
+
+    def prune(self, now: float, retention_days: int = DEFAULT_RETENTION_DAYS) -> None:
+        cutoff_samples = now - retention_days * 86400.0
+        cutoff_events = now - max(retention_days, 365) * 86400.0
+        self.conn.execute("DELETE FROM samples WHERE ts < ?", (cutoff_samples,))
+        self.conn.execute("DELETE FROM events WHERE ts < ?", (cutoff_events,))
+        self.conn.commit()
+
+    def fetch_samples(self, battery_id: str, since_ts: float) -> list[sqlite3.Row]:
+        return list(
+            self.conn.execute(
+                """
+                SELECT ts, status, energy_wh, full_wh, design_wh, voltage_v,
+                       current_a, power_w, raw_pct, cpu_util, load_1m, temp_c
+                FROM samples
+                WHERE battery_id = ? AND ts >= ?
+                ORDER BY ts ASC
+                """,
+                (battery_id, since_ts),
+            ).fetchall()
+        )
+
+    def fetch_events(
+        self, battery_id: str, kind: str | None = None, since_ts: float = 0.0
+    ) -> list[sqlite3.Row]:
+        if kind is None:
+            return list(
+                self.conn.execute(
+                    """
+                    SELECT ts, boot_id, kind, energy_wh, full_wh, voltage_v,
+                           current_a, power_w, duration_s, meta_json
+                    FROM events
+                    WHERE battery_id = ? AND ts >= ?
+                    ORDER BY ts ASC
+                    """,
+                    (battery_id, since_ts),
+                ).fetchall()
+            )
+        return list(
+            self.conn.execute(
+                """
+                SELECT ts, boot_id, kind, energy_wh, full_wh, voltage_v,
+                       current_a, power_w, duration_s, meta_json
+                FROM events
+                WHERE battery_id = ? AND kind = ? AND ts >= ?
+                ORDER BY ts ASC
+                """,
+                (battery_id, kind, since_ts),
+            ).fetchall()
+        )
+
+    def detect_previous_boot_cutoff(
+        self, battery_id: str, current_boot_id: str
+    ) -> bool:
+        """Detect if the preceding boot ended uncleanly while discharging."""
+        prev_boot = self.get_meta(f"last_boot_id:{battery_id}")
+        self.set_meta(f"last_boot_id:{battery_id}", current_boot_id)
+        if not prev_boot or prev_boot == current_boot_id:
+            return False
+
+        last_sample = self.conn.execute(
+            """
+            SELECT ts, status, energy_wh, full_wh, voltage_v, current_a, power_w
+            FROM samples
+            WHERE battery_id = ? AND boot_id = ?
+            ORDER BY ts DESC
+            LIMIT 1
+            """,
+            (battery_id, prev_boot),
+        ).fetchone()
+        if last_sample is None or last_sample["status"] != "Discharging":
+            return False
+
+        clean_event = self.conn.execute(
+            """
+            SELECT 1 FROM events
+            WHERE battery_id = ? AND boot_id = ?
+              AND kind IN ('clean_shutdown', 'hibernate_complete')
+              AND ts >= ?
+            LIMIT 1
+            """,
+            (battery_id, prev_boot, float(last_sample["ts"]) - 120.0),
+        ).fetchone()
+        if clean_event is not None:
+            return False
+
+        self.insert_event(
+            ts=float(last_sample["ts"]),
+            boot_id=prev_boot,
+            battery_id=battery_id,
+            kind="unclean_cutoff",
+            energy_wh=float(last_sample["energy_wh"]),
+            full_wh=float(last_sample["full_wh"]),
+            voltage_v=(
+                float(last_sample["voltage_v"])
+                if last_sample["voltage_v"] is not None
+                else None
+            ),
+            current_a=(
+                float(last_sample["current_a"])
+                if last_sample["current_a"] is not None
+                else None
+            ),
+            power_w=(
+                float(last_sample["power_w"])
+                if last_sample["power_w"] is not None
+                else None
+            ),
+            meta={"detected_on_boot": current_boot_id},
+        )
+        return True
+
+    def bootstrap_from_upower(
+        self,
+        sample: RawBatterySample,
+        upower_dir: pathlib.Path = DEFAULT_UPOWER_DIR,
+    ) -> int:
+        """Import historical UPower charge/rate/voltage files once for a cold DB."""
+        meta_key = f"upower_bootstrapped:{sample.battery_id}"
+        if self.get_meta(meta_key) == "1":
+            return 0
+        if self.count_samples(sample.battery_id) >= 50:
+            self.set_meta(meta_key, "1")
+            return 0
+        if not upower_dir.is_dir():
+            return 0
+
+        def find_best_file(kind: str) -> pathlib.Path | None:
+            candidates = list(upower_dir.glob(f"history-{kind}-*.dat"))
+            if not candidates:
+                return None
+            model = sample.model_name.lower()
+            serial = sample.serial_number.lower()
+            scored: list[tuple[int, int, pathlib.Path]] = []
+            for p in candidates:
+                name = p.name.lower()
+                score = 0
+                if model and model in name:
+                    score += 2
+                if serial and serial in name:
+                    score += 2
+                if score > 0:
+                    try:
+                        size = p.stat().st_size
+                    except OSError:
+                        size = 0
+                    scored.append((score, size, p))
+            if not scored:
+                return None
+            scored.sort(reverse=True)
+            return scored[0][2]
+
+        charge_f = find_best_file("charge")
+        rate_f = find_best_file("rate")
+        volt_f = find_best_file("voltage")
+        if not (charge_f and rate_f and volt_f):
+            self.set_meta(meta_key, "1")
+            return 0
+
+        def parse_dat(path: pathlib.Path) -> dict[int, tuple[float, str]]:
+            out: dict[int, tuple[float, str]] = {}
+            try:
+                text = path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                return out
+            for line in text.splitlines():
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                try:
+                    ts = int(parts[0])
+                    val = float(parts[1])
+                except ValueError:
+                    continue
+                out[ts] = (val, parts[2].lower())
+            return out
+
+        c_map = parse_dat(charge_f)
+        r_map = parse_dat(rate_f)
+        v_map = parse_dat(volt_f)
+        common_ts = sorted(set(c_map) & set(r_map) & set(v_map))
+        if not common_ts:
+            self.set_meta(meta_key, "1")
+            return 0
+
+        status_map = {
+            "discharging": "Discharging",
+            "charging": "Charging",
+            "fully-charged": "Full",
+            "pending-charge": "Not charging",
+        }
+        rows_to_insert: list[tuple[Any, ...]] = []
+        full_wh = sample.full_wh
+        for ts in common_ts:
+            pct, st_raw = c_map[ts]
+            power_w, _ = r_map[ts]
+            volt_v, _ = v_map[ts]
+            status = status_map.get(st_raw)
+            if status is None or volt_v <= 1.0:
+                continue
+            pct_clamped = max(0.0, min(100.0, pct))
+            energy_wh = (pct_clamped / 100.0) * full_wh
+            current_a = abs(power_w) / volt_v
+            rows_to_insert.append(
+                (
+                    float(ts),
+                    "upower-bootstrap",
+                    sample.battery_id,
+                    status,
+                    energy_wh,
+                    full_wh,
+                    sample.design_wh,
+                    volt_v,
+                    current_a,
+                    abs(power_w),
+                    pct_clamped,
+                    None,
+                    None,
+                    None,
+                )
+            )
+
+        if rows_to_insert:
+            self.conn.executemany(
+                """
+                INSERT INTO samples (
+                    ts, boot_id, battery_id, status, energy_wh, full_wh, design_wh,
+                    voltage_v, current_a, power_w, raw_pct, cpu_util, load_1m, temp_c
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows_to_insert,
+            )
+        self.set_meta(meta_key, "1")
+        return len(rows_to_insert)
+
+
+def fit_battery_model(
+    store: BatteryHistoryStore,
+    sample: RawBatterySample,
+    *,
+    now: float | None = None,
+    lookback_days: int = DEFAULT_RETENTION_DAYS,
+) -> LearnedBatteryModel:
+    """Fit a recency-weighted physical & statistical profile for the battery."""
+    ts_now = sample.ts if now is None else now
+    since_ts = ts_now - lookback_days * 86400.0
+    rows = store.fetch_samples(sample.battery_id, since_ts)
+    events = store.fetch_events(sample.battery_id, since_ts=ts_now - 365 * 86400.0)
+
+    observed_voltages = [
+        float(r["voltage_v"])
+        for r in rows
+        if r["voltage_v"] is not None and float(r["voltage_v"]) > 1.0
+    ]
+    if sample.voltage_v is not None:
+        observed_voltages.append(sample.voltage_v)
+    max_obs_v = max(observed_voltages) if observed_voltages else None
+    cell_count = infer_cell_count(sample.voltage_design_v, max_obs_v)
+
+    # 1. Cutoff voltage V_cut: chemistry prior lifted by empirical unclean cutoffs.
+    v_cut_prior = 3.00 * cell_count
+    v_cut = v_cut_prior
+    cutoff_events = [e for e in events if e["kind"] == "unclean_cutoff"]
+    recent_cutoffs = [
+        float(e["voltage_v"])
+        for e in cutoff_events
+        if e["voltage_v"] is not None
+        and (ts_now - float(e["ts"])) <= 60 * 86400.0
+        and 2.70 * cell_count <= float(e["voltage_v"]) <= 3.45 * cell_count
+    ]
+    if recent_cutoffs:
+        v_cut = max(
+            v_cut_prior, min(3.35 * cell_count, max(recent_cutoffs) + 0.03 * cell_count)
+        )
+
+    # 2. Deliverable full energy E_full_eff ("100% = charging current reaches 0").
+    charge_complete_events = [e for e in events if e["kind"] == "charge_complete"]
+    eff_full_wh: float | None = None
+    full_items = [
+        (float(e["energy_wh"]), _decay_weight(float(e["ts"]), ts_now))
+        for e in charge_complete_events
+        if e["energy_wh"] is not None and float(e["energy_wh"]) > 1.0
+    ]
+    if full_items:
+        eff_full_wh = _weighted_median(full_items)
+
+    # 3. Learned hibernate cost.
+    hib_events = [e for e in events if e["kind"] == "hibernate_complete"]
+    hib_dur_items = [
+        (float(e["duration_s"]), _decay_weight(float(e["ts"]), ts_now))
+        for e in hib_events
+        if e["duration_s"] is not None and 5.0 <= float(e["duration_s"]) <= 600.0
+    ]
+    hibernate_duration_s = (
+        _weighted_quantile(hib_dur_items, 0.75) if hib_dur_items else 60.0
+    )
+    hib_wh_items = [
+        (float(e["energy_wh"]), _decay_weight(float(e["ts"]), ts_now))
+        for e in hib_events
+        if e["energy_wh"] is not None and 0.05 <= float(e["energy_wh"]) <= 15.0
+    ]
+    hibernate_energy_wh = (
+        _weighted_quantile(hib_wh_items, 0.75) if hib_wh_items else 0.8
+    )
+
+    # 4. Discharging samples: fit R_int, OCV(q), typical power, and load->power model.
+    discharge_bins: dict[int, list[tuple[float, float, float]]] = {}
+    discharge_powers: list[tuple[float, float]] = []
+    load_power_pts: list[tuple[float, float, float]] = []
+    discharge_count = 0
+
+    # Charging samples: fit P_chg(q), v_chg_max, and i_term_a.
+    charge_bins: dict[int, list[tuple[float, float]]] = {}
+    charge_voltages: list[tuple[float, float]] = []
+    high_soc_charge_currents: list[tuple[float, float]] = []
+    charge_count = 0
+
+    for r in rows:
+        st = r["status"]
+        ts = float(r["ts"])
+        w = _decay_weight(ts, ts_now)
+        e_wh = float(r["energy_wh"])
+        f_wh = float(r["full_wh"])
+        v = float(r["voltage_v"]) if r["voltage_v"] is not None else None
+        i_a = float(r["current_a"]) if r["current_a"] is not None else None
+        p_w = float(r["power_w"]) if r["power_w"] is not None else None
+        if f_wh <= 0:
+            continue
+        q = max(0.0, min(1.0, e_wh / f_wh))
+
+        if st == "Discharging":
+            discharge_count += 1
+            if p_w is not None and p_w > MIN_RATE_WATTS:
+                discharge_powers.append((p_w, w))
+                if r["cpu_util"] is not None:
+                    load_power_pts.append((float(r["cpu_util"]) / 100.0, p_w, w))
+            if (
+                v is not None
+                and v > 2.0 * cell_count
+                and i_a is not None
+                and i_a >= 0.05
+            ):
+                b = min(9, int(q * 10))
+                discharge_bins.setdefault(b, []).append((i_a, v, w))
+        elif st == "Charging":
+            charge_count += 1
+            if v is not None and v > 2.0 * cell_count:
+                charge_voltages.append((v, w))
+            if p_w is not None and p_w > 0.3:
+                cb = min(19, int(q * 20))
+                charge_bins.setdefault(cb, []).append((p_w, w))
+            if i_a is not None and i_a > 0.02 and q >= 0.90:
+                high_soc_charge_currents.append((i_a, w))
+
+    # Weighted OLS per discharge bin to learn R_int.
+    r_estimates: list[tuple[float, float]] = []
+    for pts in discharge_bins.values():
+        if len(pts) < 8:
+            continue
+        sum_w = sum(w for _, _, w in pts)
+        if sum_w <= 0:
+            continue
+        mi = sum(i * w for i, _, w in pts) / sum_w
+        mv = sum(v * w for _, v, w in pts) / sum_w
+        sii = sum(w * (i - mi) ** 2 for i, _, w in pts)
+        siv = sum(w * (i - mi) * (v - mv) for i, v, w in pts)
+        if sii > 0.05:
+            r_bin = -siv / sii
+            if 0.02 <= r_bin <= 2.5:
+                r_estimates.append((r_bin, sii))
+
+    if r_estimates:
+        r_int_ohm = sum(r * wt for r, wt in r_estimates) / sum(
+            wt for _, wt in r_estimates
+        )
+    else:
+        r_int_ohm = 0.04 * cell_count
+
+    # Fit OCV(q) curve using learned R_int across populated discharge bins.
+    raw_ocv_pts: list[tuple[float, float]] = []
+    for b in sorted(discharge_bins):
+        pts = discharge_bins[b]
+        if len(pts) < 5:
+            continue
+        sum_w = sum(w for _, _, w in pts)
+        if sum_w <= 0:
+            continue
+        ocv = sum(w * (v + i * r_int_ohm) for i, v, w in pts) / sum_w
+        if v_cut < ocv <= 4.35 * cell_count:
+            raw_ocv_pts.append(((b + 0.5) / 10.0, ocv))
+
+    if len(raw_ocv_pts) >= 3:
+        v_ocv_full = max(raw_ocv_pts[-1][1] + 0.05, 4.15 * cell_count)
+        curve: list[list[float]] = [[0.0, round(v_cut, 4)]]
+        for q_pt, v_pt in raw_ocv_pts:
+            if v_pt > curve[-1][1] + 0.015:
+                curve.append([round(q_pt, 4), round(v_pt, 4)])
+        if curve[-1][0] < 1.0:
+            top_v = max(curve[-1][1] + 0.05, v_ocv_full)
+            curve.append([1.0, round(top_v, 4)])
+        v_ocv_full_v = curve[-1][1]
+    else:
+        curve = [
+            [q_pt, round(max(v_cut if q_pt == 0.0 else 0.0, v_cell * cell_count), 4)]
+            for q_pt, v_cell in DEFAULT_CELL_OCV_CURVE
+        ]
+        # Ensure strict monotonicity if v_cut was raised above default cell floor.
+        for idx in range(1, len(curve)):
+            if curve[idx][1] <= curve[idx - 1][1]:
+                curve[idx][1] = round(curve[idx - 1][1] + 0.05, 4)
+        v_ocv_full_v = curve[-1][1]
+
+    # Charging voltage ceiling and termination current.
+    if charge_voltages:
+        v_chg_max_v = _weighted_quantile(charge_voltages, 0.95)
+    else:
+        v_chg_max_v = 4.30 * cell_count
+
+    term_currents = [
+        (float(e["current_a"]), _decay_weight(float(e["ts"]), ts_now))
+        for e in charge_complete_events
+        if e["current_a"] is not None and 0.02 <= float(e["current_a"]) <= 0.40
+    ]
+    if term_currents:
+        i_term_a = max(0.05, min(0.30, _weighted_median(term_currents)))
+    elif len(high_soc_charge_currents) >= 5:
+        i_term_a = max(
+            0.05, min(0.30, _weighted_quantile(high_soc_charge_currents, 0.10))
+        )
+    else:
+        i_term_a = 0.15
+
+    # Charging power bins P_chg(q) for CC-CV ETA integration.
+    charge_power_bins: list[list[float]] = []
+    for cb in sorted(charge_bins):
+        pts = charge_bins[cb]
+        if len(pts) >= 2:
+            charge_power_bins.append(
+                [round((cb + 0.5) / 20.0, 4), round(_weighted_median(pts), 3)]
+            )
+
+    # Typical discharging power and CPU-load -> power correlation.
+    typical_power_w = _weighted_median(discharge_powers) if discharge_powers else 15.0
+    load_intercept: float | None = None
+    load_slope: float | None = None
+    if len(load_power_pts) >= 20:
+        sw = sum(w for _, _, w in load_power_pts)
+        mx = sum(x * w for x, _, w in load_power_pts) / sw
+        my = sum(y * w for _, y, w in load_power_pts) / sw
+        sxx = sum(w * (x - mx) ** 2 for x, _, w in load_power_pts)
+        sxy = sum(w * (x - mx) * (y - my) for x, y, w in load_power_pts)
+        if sxx > 0.05:
+            slope = max(0.0, sxy / sxx)
+            intercept = max(1.0, my - slope * mx)
+            load_intercept = round(intercept, 2)
+            load_slope = round(slope, 2)
+
+    if len(r_estimates) >= 3 and len(raw_ocv_pts) >= 4:
+        confidence = "high"
+    elif r_estimates or len(raw_ocv_pts) >= 2:
+        confidence = "medium"
+    else:
+        confidence = "prior"
+
+    return LearnedBatteryModel(
+        battery_id=sample.battery_id,
+        cell_count=cell_count,
+        r_int_ohm=round(r_int_ohm, 4),
+        v_cutoff_v=round(v_cut, 3),
+        v_ocv_full_v=round(v_ocv_full_v, 3),
+        v_chg_max_v=round(v_chg_max_v, 3),
+        i_term_a=round(i_term_a, 3),
+        effective_full_wh=round(eff_full_wh, 3) if eff_full_wh is not None else None,
+        typical_power_w=round(typical_power_w, 2),
+        hibernate_duration_s=round(hibernate_duration_s, 1),
+        hibernate_energy_wh=round(hibernate_energy_wh, 2),
+        ocv_curve=curve,
+        charge_power_bins=charge_power_bins,
+        load_power_intercept_w=load_intercept,
+        load_power_cpu_slope_w=load_slope,
+        sample_count=len(rows),
+        discharge_sample_count=discharge_count,
+        charge_sample_count=charge_count,
+        cutoff_events=len(cutoff_events),
+        charge_complete_events=len(charge_complete_events),
+        confidence=confidence,
+    )
+
+
+def estimate_charging_eta_seconds(
+    *,
+    energy_wh: float,
+    full_wh: float,
+    power_w: float | None,
+    current_a: float | None,
+    voltage_v: float | None,
+    model: LearnedBatteryModel,
+    cv_history: list[tuple[float, float]] | None = None,
+) -> float | None:
+    """Estimate remaining seconds until charging current reaches 0 (100%).
+
+    Combines learned per-SoC charging power bins (handling both CC and CV taper
+    for the specific battery) with live CV exponential current decay when active.
+    """
+    remaining_wh = max(0.0, full_wh - energy_wh)
+    if remaining_wh <= 0.05 or full_wh <= 0:
+        return 0.0
+    if power_w is None or power_w <= MIN_RATE_WATTS:
+        return None
+
+    q_now = max(0.0, min(1.0, energy_wh / full_wh))
+    in_cv = (
+        voltage_v is not None
+        and model.v_chg_max_v > 0
+        and voltage_v >= model.v_chg_max_v - 0.15 * model.cell_count
+    )
+
+    # 1. Integrate learned charge_power_bins from q_now to 1.0, scaled to live charger.
+    bins = model.charge_power_bins
+    if len(bins) >= 4:
+        # Interpolate expected charging power at q_now to adapt for different chargers.
+        def interp_chg_w(q: float) -> float:
+            if q <= bins[0][0]:
+                return bins[0][1]
+            if q >= bins[-1][0]:
+                return bins[-1][1]
+            for (q0, p0), (q1, p1) in zip(bins, bins[1:]):
+                if q0 <= q <= q1:
+                    if q1 <= q0:
+                        return p1
+                    return p0 + (p1 - p0) * (q - q0) / (q1 - q0)
+            return bins[-1][1]
+
+        expected_now = interp_chg_w(q_now)
+        scale = (
+            max(0.4, min(2.5, power_w / expected_now)) if expected_now > 0.5 else 1.0
+        )
+        steps = 20
+        dq = (1.0 - q_now) / steps
+        if dq > 0:
+            hours = 0.0
+            for k in range(steps):
+                q_mid = q_now + (k + 0.5) * dq
+                p_est = max(
+                    model.i_term_a * model.v_chg_max_v, interp_chg_w(q_mid) * scale
+                )
+                hours += (dq * full_wh) / p_est
+            return max(0.0, hours * 3600.0)
+
+    # 2. Live CV exponential decay fit: I(t) = I0 * exp(-t / tau) => t_rem = tau * ln(I / I_term).
+    if in_cv and current_a is not None and current_a > model.i_term_a:
+        tau_s: float | None = None
+        if cv_history and len(cv_history) >= 4:
+            t0, i0 = cv_history[0]
+            t1, i1 = cv_history[-1]
+            dt = t1 - t0
+            if dt >= 180.0 and i0 > i1 * 1.03 and i1 > 0.05:
+                tau_s = max(300.0, min(10800.0, dt / math.log(i0 / i1)))
+        if tau_s is None:
+            # Analytic CV time constant from instantaneous remaining_wh / power_w.
+            tau_s = max(300.0, min(7200.0, (remaining_wh / power_w) * 3600.0))
+        return max(0.0, tau_s * math.log(current_a / model.i_term_a))
+
+    # 3. Cold-start CC + CV heuristic fallback (top 25% tapers ~1.8x slower than CC).
+    cc_end = 0.75
+    if q_now < cc_end:
+        cc_wh = (cc_end - q_now) * full_wh
+        cv_wh = (1.0 - cc_end) * full_wh
+        return ((cc_wh / power_w) + (cv_wh / power_w) * 1.8) * 3600.0
+    return (remaining_wh / power_w) * 1.8 * 3600.0
+
+
+class BatteryStateEvaluator:
+    """Maintains short-horizon smoothing and evaluates calibrated state from a model."""
+
+    def __init__(self) -> None:
+        self._smooth_v: float | None = None
+        self._smooth_i: float | None = None
+        self._smooth_p: float | None = None
+        self._last_status: str | None = None
+        self._cv_history: collections.deque[tuple[float, float]] = collections.deque(
+            maxlen=120
+        )
+
+    def reset_smoothing(self) -> None:
+        self._smooth_v = None
+        self._smooth_i = None
+        self._smooth_p = None
+        self._cv_history.clear()
+
+    def evaluate(
+        self, sample: RawBatterySample, model: LearnedBatteryModel
+    ) -> dict[str, Any]:
+        if self._last_status is not None and self._last_status != sample.status:
+            self.reset_smoothing()
+        self._last_status = sample.status
+
+        # Asymmetric voltage smoothing: track downward sag quickly, recover smoothly.
+        if sample.voltage_v is not None:
+            if self._smooth_v is None:
+                self._smooth_v = sample.voltage_v
+            else:
+                alpha_v = 0.55 if sample.voltage_v < self._smooth_v else 0.25
+                self._smooth_v = (
+                    alpha_v * sample.voltage_v + (1.0 - alpha_v) * self._smooth_v
+                )
+        if sample.current_a is not None:
+            if self._smooth_i is None:
+                self._smooth_i = sample.current_a
+            else:
+                self._smooth_i = 0.35 * sample.current_a + 0.65 * self._smooth_i
+        if sample.power_w is not None:
+            if self._smooth_p is None:
+                self._smooth_p = sample.power_w
+            else:
+                self._smooth_p = 0.35 * sample.power_w + 0.65 * self._smooth_p
+
+        v_eff = self._smooth_v if self._smooth_v is not None else sample.voltage_v
+        i_eff = self._smooth_i if self._smooth_i is not None else sample.current_a
+        p_eff = self._smooth_p if self._smooth_p is not None else sample.power_w
+
+        # Determine effective full energy ("100% = charging current reaches 0").
+        eff_full_wh = sample.full_wh
+        if model.effective_full_wh is not None and model.effective_full_wh > 1.0:
+            # Never let learned full sit below current live charge (e.g. charge limit raised).
+            eff_full_wh = max(model.effective_full_wh, sample.energy_wh)
+            # Also track if sysfs full_wh dropped below historical full (battery degraded further).
+            if sample.full_wh > 1.0 and sample.full_wh < eff_full_wh:
+                eff_full_wh = sample.full_wh
+
+        v_nom = sample.voltage_design_v or (3.85 * model.cell_count)
+        q_e = (
+            max(0.0, min(1.0, sample.energy_wh / eff_full_wh))
+            if eff_full_wh > 0
+            else 0.0
+        )
+
+        time_to_empty_s: float | None = None
+        time_to_full_s: float | None = None
+        voltage_based_pct: float | None = None
+        energy_based_pct: float = 0.0
+
+        if sample.status == "Discharging":
+            i_load = (
+                i_eff
+                if (i_eff is not None and i_eff > 0.05)
+                else (model.typical_power_w / v_nom)
+            )
+            ocv_cut = model.v_cutoff_v + i_load * model.r_int_ohm
+            q_cut = min(0.95, _invert_curve(model.ocv_curve, ocv_cut))
+            f_e = (
+                0.0
+                if q_cut >= 0.99
+                else max(0.0, min(1.0, (q_e - q_cut) / (1.0 - q_cut)))
+            )
+            energy_based_pct = 100.0 * f_e
+
+            if v_eff is not None and v_eff > 0:
+                if v_eff <= model.v_cutoff_v:
+                    f_v = 0.0
+                else:
+                    ocv_now = v_eff + i_load * model.r_int_ohm
+                    q_v = _invert_curve(model.ocv_curve, ocv_now)
+                    f_v = (
+                        0.0
+                        if q_cut >= 0.99
+                        else max(0.0, min(1.0, (q_v - q_cut) / (1.0 - q_cut)))
+                    )
+                voltage_based_pct = 100.0 * f_v
+                effective_pct = min(energy_based_pct, voltage_based_pct)
+            else:
+                effective_pct = energy_based_pct
+
+            cutoff_wh = q_cut * eff_full_wh
+            usable_full_wh = max(0.0, eff_full_wh - cutoff_wh)
+            usable_wh = (effective_pct / 100.0) * usable_full_wh
+            if p_eff is not None and p_eff > MIN_RATE_WATTS:
+                time_to_empty_s = max(0.0, (usable_wh / p_eff) * 3600.0)
+        else:
+            # Charging, Full, Not charging, or Unknown.
+            i_ref = model.typical_power_w / v_nom if v_nom > 0 else 1.0
+            ocv_cut = model.v_cutoff_v + i_ref * model.r_int_ohm
+            q_cut = min(0.95, _invert_curve(model.ocv_curve, ocv_cut))
+            cutoff_wh = q_cut * eff_full_wh
+            usable_full_wh = max(0.0, eff_full_wh - cutoff_wh)
+
+            charge_complete_now = (
+                sample.status == "Full"
+                or (
+                    sample.status == "Not charging"
+                    and eff_full_wh > 0
+                    and sample.energy_wh >= 0.96 * eff_full_wh
+                )
+                or (
+                    sample.status == "Charging"
+                    and sample.current_a is not None
+                    and sample.current_a <= model.i_term_a
+                    and sample.voltage_v is not None
+                    and sample.voltage_v >= 0.98 * model.v_chg_max_v
+                )
+            )
+            if charge_complete_now:
+                energy_based_pct = 100.0
+                effective_pct = 100.0
+                usable_wh = usable_full_wh
+                time_to_full_s = 0.0
+            else:
+                f_e = (
+                    0.0
+                    if q_cut >= 0.99
+                    else max(0.0, min(1.0, (q_e - q_cut) / (1.0 - q_cut)))
+                )
+                energy_based_pct = 100.0 * f_e
+                effective_pct = energy_based_pct
+                usable_wh = (effective_pct / 100.0) * usable_full_wh
+                if sample.status == "Charging":
+                    if (
+                        sample.current_a is not None
+                        and sample.voltage_v is not None
+                        and sample.voltage_v
+                        >= model.v_chg_max_v - 0.15 * model.cell_count
+                    ):
+                        if (
+                            not self._cv_history
+                            or sample.ts - self._cv_history[-1][0] >= 15.0
+                        ):
+                            self._cv_history.append((sample.ts, sample.current_a))
+                    time_to_full_s = estimate_charging_eta_seconds(
+                        energy_wh=sample.energy_wh,
+                        full_wh=eff_full_wh,
+                        power_w=p_eff,
+                        current_a=i_eff,
+                        voltage_v=v_eff,
+                        model=model,
+                        cv_history=list(self._cv_history),
+                    )
+
+        effective_pct = max(0.0, min(100.0, effective_pct))
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "updated_at": round(sample.ts, 3),
+            "updated_at_iso": datetime.datetime.fromtimestamp(
+                sample.ts, datetime.timezone.utc
+            ).isoformat(),
+            "boot_id": sample.boot_id,
+            "battery_id": sample.battery_id,
+            "device_name": sample.device_name,
+            "status": sample.status,
+            "capacity_level": sample.capacity_level,
+            "effective_percent": round(effective_pct, 2),
+            "effective_percent_int": int(round(effective_pct)),
+            "energy_based_percent": round(energy_based_pct, 2),
+            "voltage_based_percent": (
+                round(voltage_based_pct, 2) if voltage_based_pct is not None else None
+            ),
+            "raw_percent": round(sample.raw_pct, 1),
+            "energy_wh": round(sample.energy_wh, 3),
+            "full_energy_wh": round(sample.full_wh, 3),
+            "effective_full_wh": round(eff_full_wh, 3),
+            "cutoff_energy_wh": round(cutoff_wh, 3),
+            "usable_energy_wh": round(usable_wh, 3),
+            "usable_full_wh": round(usable_full_wh, 3),
+            "voltage_v": round(sample.voltage_v, 4)
+            if sample.voltage_v is not None
+            else None,
+            "smoothed_voltage_v": round(v_eff, 4) if v_eff is not None else None,
+            "current_a": round(sample.current_a, 4)
+            if sample.current_a is not None
+            else None,
+            "power_w": round(sample.power_w, 3) if sample.power_w is not None else None,
+            "smoothed_power_w": round(p_eff, 3) if p_eff is not None else None,
+            "cpu_util": round(sample.cpu_util, 1)
+            if sample.cpu_util is not None
+            else None,
+            "load_1m": round(sample.load_1m, 2) if sample.load_1m is not None else None,
+            "temp_c": round(sample.temp_c, 1) if sample.temp_c is not None else None,
+            "time_to_empty_s": (
+                round(time_to_empty_s, 1) if time_to_empty_s is not None else None
+            ),
+            "time_to_full_s": (
+                round(time_to_full_s, 1) if time_to_full_s is not None else None
+            ),
+            "model": asdict(model),
+        }
+
+
+def run_daemon(args: argparse.Namespace) -> int:
+    state_dir = pathlib.Path(args.state_dir)
+    runtime_dir = pathlib.Path(args.runtime_dir)
+    power_root = pathlib.Path(args.power_supply_root)
+    upower_dir = pathlib.Path(args.upower_dir)
+    state_file = runtime_dir / "state.json"
+
+    store = BatteryHistoryStore(state_dir / "history.db")
+    evaluator = BatteryStateEvaluator()
+    stop_requested = False
+
+    def handle_signal(_signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+
+    prev_cpu = read_cpu_ticks()
+    last_db_write = 0.0
+    last_fit = 0.0
+    last_prune = 0.0
+    model: LearnedBatteryModel | None = None
+    boot_checked_ids: set[str] = set()
+    recorded_charge_complete = False
+    boot_id = read_boot_id()
+
+    try:
+        while not stop_requested:
+            now = time.time()
+            cur_cpu = read_cpu_ticks()
+            cpu_util = compute_cpu_util(prev_cpu, cur_cpu)
+            prev_cpu = cur_cpu
+
+            bat_dir = find_battery_dir(power_root, args.battery)
+            if bat_dir is None:
+                time.sleep(15.0)
+                continue
+
+            sample = read_raw_sample(
+                bat_dir,
+                now=now,
+                boot_id=boot_id,
+                cpu_util=cpu_util,
+                load_1m=read_load_1m(),
+            )
+            if sample is None:
+                time.sleep(10.0)
+                continue
+
+            if sample.battery_id not in boot_checked_ids:
+                boot_checked_ids.add(sample.battery_id)
+                if store.detect_previous_boot_cutoff(sample.battery_id, boot_id):
+                    print(
+                        f"Detected unclean discharging cutoff from previous boot for {sample.battery_id}",
+                        flush=True,
+                    )
+                imported = store.bootstrap_from_upower(sample, upower_dir)
+                if imported > 0:
+                    print(
+                        f"Bootstrapped {imported} historical UPower samples for {sample.battery_id}",
+                        flush=True,
+                    )
+
+            # Record charge termination once per charge cycle.
+            if sample.status == "Discharging":
+                recorded_charge_complete = False
+            elif not recorded_charge_complete and model is not None:
+                at_full = (
+                    sample.status == "Full"
+                    or (
+                        sample.status == "Not charging"
+                        and (
+                            sample.raw_pct >= 75.0
+                            or (
+                                sample.voltage_v is not None
+                                and sample.voltage_v >= 4.05 * model.cell_count
+                            )
+                        )
+                    )
+                    or (
+                        sample.status == "Charging"
+                        and sample.current_a is not None
+                        and sample.current_a <= 0.08
+                        and sample.voltage_v is not None
+                        and sample.voltage_v >= 4.10 * model.cell_count
+                    )
+                )
+                if at_full:
+                    store.insert_event(
+                        ts=now,
+                        boot_id=boot_id,
+                        battery_id=sample.battery_id,
+                        kind="charge_complete",
+                        energy_wh=sample.energy_wh,
+                        full_wh=sample.full_wh,
+                        voltage_v=sample.voltage_v,
+                        current_a=sample.current_a,
+                        power_w=sample.power_w,
+                    )
+                    recorded_charge_complete = True
+                    last_fit = 0.0
+
+            # Persist rolling sample periodically (faster while discharging/charging).
+            db_interval = (
+                args.db_sample_interval
+                if sample.status in ("Discharging", "Charging")
+                else max(60.0, args.db_sample_interval * 4.0)
+            )
+            if now - last_db_write >= db_interval:
+                store.insert_sample(sample)
+                last_db_write = now
+
+            if now - last_prune >= 3600.0:
+                store.prune(now, args.retention_days)
+                last_prune = now
+
+            if (
+                model is None
+                or model.battery_id != sample.battery_id
+                or now - last_fit >= args.refit_interval
+            ):
+                model = fit_battery_model(
+                    store, sample, now=now, lookback_days=args.retention_days
+                )
+                last_fit = now
+
+            state = evaluator.evaluate(sample, model)
+            _atomic_write_json(state_file, state)
+
+            if args.once:
+                break
+
+            if sample.status == "Discharging" and state["effective_percent"] <= 15.0:
+                sleep_s = 1.0
+            elif sample.status in ("Discharging", "Charging"):
+                sleep_s = float(args.poll_interval)
+            else:
+                sleep_s = max(10.0, float(args.poll_interval) * 3.0)
+
+            deadline = time.time() + sleep_s
+            while not stop_requested and time.time() < deadline:
+                time.sleep(min(0.5, max(0.05, deadline - time.time())))
+    finally:
+        store.close()
+    return 0
+
+
+def cmd_record_event(args: argparse.Namespace) -> int:
+    state_dir = pathlib.Path(args.state_dir)
+    power_root = pathlib.Path(args.power_supply_root)
+    bat_dir = find_battery_dir(power_root, args.battery)
+    if bat_dir is None:
+        return 0
+    now = time.time()
+    boot_id = read_boot_id()
+    sample = read_raw_sample(bat_dir, now=now, boot_id=boot_id)
+    if sample is None:
+        return 0
+
+    store = BatteryHistoryStore(state_dir / "history.db")
+    try:
+        kind = args.kind
+        if kind == "hibernate-start":
+            store.insert_event(
+                ts=now,
+                boot_id=boot_id,
+                battery_id=sample.battery_id,
+                kind="hibernate_start",
+                energy_wh=sample.energy_wh,
+                full_wh=sample.full_wh,
+                voltage_v=sample.voltage_v,
+                current_a=sample.current_a,
+                power_w=sample.power_w,
+                meta={"monotonic_s": time.monotonic()},
+            )
+        elif kind == "hibernate-resume":
+            starts = store.fetch_events(
+                sample.battery_id, kind="hibernate_start", since_ts=now - 7 * 86400.0
+            )
+            duration_s: float | None = None
+            energy_delta_wh: float | None = None
+            if starts:
+                last = starts[-1]
+                if last["boot_id"] == boot_id:
+                    meta = json.loads(last["meta_json"]) if last["meta_json"] else {}
+                    start_mono = meta.get("monotonic_s")
+                    if isinstance(start_mono, (int, float)):
+                        elapsed = time.monotonic() - float(start_mono)
+                        if 2.0 <= elapsed <= 600.0:
+                            duration_s = elapsed
+                    if last["energy_wh"] is not None:
+                        delta = float(last["energy_wh"]) - sample.energy_wh
+                        if delta > 0:
+                            energy_delta_wh = delta
+            store.insert_event(
+                ts=now,
+                boot_id=boot_id,
+                battery_id=sample.battery_id,
+                kind="hibernate_complete",
+                energy_wh=energy_delta_wh,
+                full_wh=sample.full_wh,
+                voltage_v=sample.voltage_v,
+                duration_s=duration_s,
+            )
+        elif kind == "clean-shutdown":
+            store.insert_event(
+                ts=now,
+                boot_id=boot_id,
+                battery_id=sample.battery_id,
+                kind="clean_shutdown",
+                energy_wh=sample.energy_wh,
+                full_wh=sample.full_wh,
+                voltage_v=sample.voltage_v,
+            )
+    finally:
+        store.close()
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    state_file = pathlib.Path(args.runtime_dir) / "state.json"
+    if not state_file.is_file():
+        print(f"No battery profile state at {state_file}", file=sys.stderr)
+        return 1
+    data = json.loads(state_file.read_text(encoding="utf-8"))
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+
+    m = data.get("model") or {}
+    print(f"Battery:        {data.get('battery_id')} ({data.get('device_name')})")
+    print(f"Status:         {data.get('status')}")
+    print(
+        f"Effective:      {data.get('effective_percent')}% "
+        f"(energy={data.get('energy_based_percent')}%, "
+        f"voltage={data.get('voltage_based_percent')}%, "
+        f"raw={data.get('raw_percent')}%)"
+    )
+    print(
+        f"Energy:         {data.get('usable_energy_wh'):.2f} / "
+        f"{data.get('usable_full_wh'):.2f} Wh usable "
+        f"(raw {data.get('energy_wh'):.2f} / {data.get('effective_full_wh'):.2f} Wh, "
+        f"cutoff {data.get('cutoff_energy_wh'):.2f} Wh)"
+    )
+    print(
+        f"Electrical:     {data.get('voltage_v')} V | "
+        f"{data.get('power_w')} W | {data.get('current_a')} A"
+    )
+    if data.get("time_to_empty_s") is not None:
+        print(f"Time to 0%:     {data['time_to_empty_s'] / 60.0:.1f} min")
+    if data.get("time_to_full_s") is not None:
+        print(f"Time to 100%:   {data['time_to_full_s'] / 60.0:.1f} min")
+    print(
+        f"Learned model:  {m.get('cell_count')}S, R_int={m.get('r_int_ohm')} ohm, "
+        f"V_cut={m.get('v_cutoff_v')} V, V_ocv_full={m.get('v_ocv_full_v')} V, "
+        f"I_term={m.get('i_term_a')} A, samples={m.get('sample_count')} "
+        f"({m.get('confidence')})"
+    )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="battery-profiler",
+        description="Adaptive battery profiling daemon and calibrated percentage estimator.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_daemon = sub.add_parser(
+        "daemon", help="Run the continuous battery profiler daemon."
+    )
+    p_daemon.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR))
+    p_daemon.add_argument("--runtime-dir", default=str(DEFAULT_RUNTIME_DIR))
+    p_daemon.add_argument("--power-supply-root", default=str(DEFAULT_POWER_SUPPLY_ROOT))
+    p_daemon.add_argument("--upower-dir", default=str(DEFAULT_UPOWER_DIR))
+    p_daemon.add_argument("--battery", default=None)
+    p_daemon.add_argument("--poll-interval", type=float, default=5.0)
+    p_daemon.add_argument("--db-sample-interval", type=float, default=15.0)
+    p_daemon.add_argument("--refit-interval", type=float, default=120.0)
+    p_daemon.add_argument("--retention-days", type=int, default=DEFAULT_RETENTION_DAYS)
+    p_daemon.add_argument("--once", action="store_true")
+    p_daemon.set_defaults(func=run_daemon)
+
+    p_event = sub.add_parser(
+        "record-event", help="Record a sleep or shutdown lifecycle event."
+    )
+    p_event.add_argument(
+        "kind", choices=["hibernate-start", "hibernate-resume", "clean-shutdown"]
+    )
+    p_event.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR))
+    p_event.add_argument("--power-supply-root", default=str(DEFAULT_POWER_SUPPLY_ROOT))
+    p_event.add_argument("--battery", default=None)
+    p_event.set_defaults(func=cmd_record_event)
+
+    p_status = sub.add_parser(
+        "status", help="Inspect current calibrated battery state."
+    )
+    p_status.add_argument("--runtime-dir", default=str(DEFAULT_RUNTIME_DIR))
+    p_status.add_argument("--json", action="store_true")
+    p_status.set_defaults(func=cmd_status)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
