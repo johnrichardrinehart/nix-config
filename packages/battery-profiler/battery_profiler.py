@@ -301,21 +301,30 @@ def read_raw_sample(
 
     temp_raw = _read_int(bat_dir / "temp")
     temp_c = temp_raw / 10.0 if temp_raw is not None else None
-    # Some EC firmware (e.g. Framework 13 hx20) flips BAT1/status to "Discharging"
-    # once capacity hits 100% even while AC is online and CV trickle current is
-    # still flowing at the charging rail (>= 4.25 V/cell, above 4.20 V/cell OCV).
+    # Some ACPI EC firmwares report "Discharging" once firmware capacity hits
+    # 99-100% even while mains power is online and low-rate CV trickle current
+    # is still entering the battery at charging voltage. Distinguish that from
+    # real hybrid-power discharge on an undersized charger using voltage above
+    # nominal (1.08 * V_design, valid for both 3.7 V and 3.85 V Li-ion cells)
+    # and low trickle power.
+    charging_rail_v = (
+        1.08 * voltage_design_v
+        if voltage_design_v is not None and voltage_design_v > 0
+        else 4.15 * infer_cell_count(voltage_design_v, voltage_v)
+    )
     if (
         status == "Discharging"
+        and raw_pct >= 98.0
         and voltage_v is not None
+        and voltage_v >= charging_rail_v
+        and (power_w is None or power_w <= max(5.0, 0.25 * full_wh))
         and is_mains_online(bat_dir.parent)
-        and voltage_v >= 4.25 * infer_cell_count(voltage_design_v, voltage_v)
     ):
         status = (
             "Full"
             if (current_a is not None and current_a <= CHARGE_ZERO_CURRENT_A)
             else "Charging"
         )
-
     return RawBatterySample(
         ts=ts,
         boot_id=boot_id if boot_id is not None else read_boot_id(),
