@@ -262,6 +262,17 @@ class BatteryProfilerModelTest(unittest.TestCase):
                 # Naive linear would say ~33m at BOTH 55% and 75%; CC-CV must be much longer at 55% and decrease substantially by 75%.
                 self.assertGreater(eta_55 / 60.0, 45.0)
                 self.assertLess(eta_75, eta_55 - 900.0)
+                # Transient re-plug power inrush during CV taper must not slash ETA.
+                eta_75_inrush = mod.estimate_charging_eta_seconds(
+                    energy_wh=0.75 * full_wh,
+                    full_wh=full_wh,
+                    power_w=19.0,
+                    current_a=19.0 / 17.30,
+                    voltage_v=17.30,
+                    model=model,
+                )
+                assert eta_75_inrush is not None
+                self.assertAlmostEqual(eta_75_inrush, eta_75, delta=30.0)
             finally:
                 store.close()
 

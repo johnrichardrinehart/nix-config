@@ -1069,8 +1069,17 @@ def estimate_charging_eta_seconds(
             return bins[-1][1]
 
         expected_now = interp_chg_w(q_now)
-        scale = (
-            max(0.4, min(2.5, power_w / expected_now)) if expected_now > 0.5 else 1.0
+        max_bin_w = max(p for _, p in bins)
+        # In CV taper, current is limited by cell resistance rather than charger wattage,
+        # so do not rescale the learned CV curve on transient re-plug inrush.
+        cc_scale = (
+            1.0
+            if in_cv
+            else (
+                max(0.4, min(1.8, power_w / expected_now))
+                if expected_now > 0.5
+                else 1.0
+            )
         )
         steps = 20
         dq = (1.0 - q_now) / steps
@@ -1078,12 +1087,12 @@ def estimate_charging_eta_seconds(
             hours = 0.0
             for k in range(steps):
                 q_mid = q_now + (k + 0.5) * dq
-                p_est = max(
-                    model.i_term_a * model.v_chg_max_v, interp_chg_w(q_mid) * scale
-                )
+                base_w = interp_chg_w(q_mid)
+                # Apply charger scaling only in the CC plateau; keep CV taper unscaled.
+                bin_scale = cc_scale if base_w >= 0.85 * max_bin_w else 1.0
+                p_est = max(model.i_term_a * model.v_chg_max_v, base_w * bin_scale)
                 hours += (dq * full_wh) / p_est
             return max(0.0, hours * 3600.0)
-
     # 2. Live CV exponential decay fit: I(t) = I0 * exp(-t / tau) => t_rem = tau * ln(I / I_term).
     if in_cv and current_a is not None and current_a > model.i_term_a:
         tau_s: float | None = None
