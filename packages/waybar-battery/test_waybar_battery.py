@@ -76,7 +76,7 @@ class WaybarBatteryTest(unittest.TestCase):
             self.assertEqual(payload["text"], f"5% {mod.LEVEL_ICONS[0]}")
             self.assertEqual(payload["class"], ["critical"])
             self.assertIn(
-                "Usable: 5% (1.4 / 28.0 Wh; floor 10.0 Wh)", payload["tooltip"]
+                "Usable: 5% (1.4 / 28.0 Wh above 10.0 Wh floor)", payload["tooltip"]
             )
             self.assertIn("Raw: 30% (11.4 / 38.0 Wh)", payload["tooltip"])
             self.assertIn("critical <= 12.5 V", payload["tooltip"])

@@ -195,7 +195,7 @@ def format_waybar_payload(
             classes.append("warning")
 
     tooltip_lines = [
-        f"Usable: {percent}% ({usable_wh:.1f} / {usable_full_wh:.1f} Wh; floor {floor_wh:.1f} Wh)",
+        f"Usable: {percent}% ({usable_wh:.1f} / {usable_full_wh:.1f} Wh above {floor_wh:.1f} Wh floor)",
         f"Raw: {reading.raw_percent}% ({reading.energy_wh:.1f} / {reading.full_wh:.1f} Wh)",
     ]
 
