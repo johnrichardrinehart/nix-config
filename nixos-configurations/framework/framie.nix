@@ -50,7 +50,7 @@
   };
 
   dev.johnrinehart.desktop.greetd_niri.waybar.batteryCalibration = {
-    emptyEnergyWh = config.dev.johnrinehart.auto-suspend.hibernateEnergyWh;
+    emptyEnergyWh = config.dev.johnrinehart.auto-suspend.emergencyEnergyWh;
     criticalVoltage = config.dev.johnrinehart.auto-suspend.hibernateVoltage;
   };
 }
