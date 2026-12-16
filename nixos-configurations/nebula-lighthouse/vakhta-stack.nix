@@ -310,6 +310,7 @@ EOF
         pkgs.less
         pkgs.gnused
         pkgs.gawk
+        pkgs.iproute2
       ]
     }"
     exec ${vakhtaPkgs.vakhta-relay}/bin/vakhta-relay \
@@ -701,6 +702,7 @@ in
       MemoryDenyWriteExecute = true;
       RestrictAddressFamilies = [
         "AF_INET"
+        "AF_NETLINK"
         "AF_UNIX"
       ];
       SocketBindDeny = "any";
