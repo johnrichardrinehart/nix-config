@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Rinehart <johnrichardrinehart@gmail.com>
+Date: Tue, 15 Dec 2026 13:10:01 -0500
+Subject: [PATCH] wifi: mt76: mt7925: sync channel domain after regd update and
+ preserve on reset
+
+Two bugs leave MT7925 firmware unable to actively probe 5 GHz channels
+after a regulatory domain change or hibernation restore:
+
+1. mt7925_regd_update() called mt7925_mcu_regd_update() before
+   regulatory_set_wiphy_regd(). Because regulatory_set_wiphy_regd()
+   applies the new regdomain to wiphy->bands asynchronously,
+   mt7925_mcu_set_channel_domain() sent the previous domain's channel
+   flags (e.g. world "00" with IEEE80211_CHAN_NO_IR on all 5 GHz
+   channels and 6 GHz disabled) to the firmware, and the subsequent
+   cfg80211 update overwrote mt7925_regd_channel_update().
+
+   Set WIPHY_FLAG_NOTIFY_REGDOM_BY_DRIVER and run
+   mt7925_mcu_regd_update() from mt7925_regd_notifier() on
+   NL80211_REGDOM_SET_BY_DRIVER, after cfg80211 has updated
+   wiphy->bands.
+
+2. On a full chip reset (including hibernation restore),
+   mt7925_load_clc() cleared dev->regd_user, mt7925_mac_init() zeroed
+   dev->mt76.alpha2, and mt7925_mac_reset_work() called
+   mt7925_regd_change(&dev->phy, "00"), permanently dropping a
+   configured country (such as cfg80211.ieee80211_regdom) back to world
+   "00".
+
+   Keep dev->regd_user across hw_full_reset and save/restore the
+   previous alpha2 in __mt7925_mac_reset_work() via
+   mt7925_regd_restore().
+---
+ .../net/wireless/mediatek/mt76/mt7925/mac.c   |  5 ++-
+ .../net/wireless/mediatek/mt76/mt7925/mcu.c   |  3 +-
+ .../net/wireless/mediatek/mt76/mt7925/regd.c  | 38 +++++++++++++++++--
+ .../net/wireless/mediatek/mt76/mt7925/regd.h  |  1 +
+ 4 files changed, 42 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7925/mac.c b/drivers/net/wireless/mediatek/mt76/mt7925/mac.c
+index d1539ae..9443888 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7925/mac.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7925/mac.c
+@@ -1513,11 +1513,14 @@ static void __mt7925_mac_reset_work(struct mt792x_dev *dev)
+ {
+ 	struct ieee80211_hw *hw = mt76_hw(dev);
+ 	struct mt76_connac_pm *pm = &dev->pm;
++	char alpha2[2];
+ 	int i, ret;
+ 
+ 	if (atomic_read(&dev->mt76.bus_hung))
+ 		return;
+ 
++	memcpy(alpha2, dev->mt76.alpha2, sizeof(alpha2));
++
+ 	dev_dbg(dev->mt76.dev, "chip reset\n");
+ 	dev->hw_full_reset = true;
+ 	ieee80211_stop_queues(hw);
+@@ -1565,7 +1568,7 @@ out:
+ 					    mt7925_vif_connect_iter, NULL);
+ 	mt76_connac_power_save_sched(&dev->mt76.phy, pm);
+ 
+-	mt7925_regd_change(&dev->phy, "00");
++	mt7925_regd_restore(&dev->phy, alpha2);
+ }
+ 
+ void mt7925_mac_reset_work(struct work_struct *work)
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7925/mcu.c b/drivers/net/wireless/mediatek/mt76/mt7925/mcu.c
+index 8db5f13..d974086 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7925/mcu.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7925/mcu.c
+@@ -883,7 +883,8 @@ static int mt7925_load_clc(struct mt792x_dev *dev, const char *fw_name)
+ 	int ret, i, len, offset = 0;
+ 
+ 	dev->phy.clc_chan_conf = 0xff;
+-	dev->regd_user = false;
++	if (!dev->hw_full_reset)
++		dev->regd_user = false;
+ 	if (!mt7925_regd_clc_supported(dev))
+ 		return 0;
+ 
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7925/regd.c b/drivers/net/wireless/mediatek/mt76/mt7925/regd.c
+index 57f1736..2abbf6e 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7925/regd.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7925/regd.c
+@@ -184,6 +184,15 @@ void mt7925_regd_notifier(struct wiphy *wiphy, struct regulatory_request *req)
+ 	struct mt76_connac_pm *pm = &dev->pm;
+ 	struct mt76_dev *mdev = &dev->mt76;
+ 
++	if (req->initiator == NL80211_REGDOM_SET_BY_DRIVER &&
++	    MT7925_REGD_SUPPORTED(&dev->phy)) {
++		memcpy(mdev->alpha2, req->alpha2, 2);
++		dev->regd_change = true;
++		if (!pm->suspended)
++			mt7925_mcu_regd_update(dev, req->alpha2, ENVIRON_ANY);
++		return;
++	}
++
+ 	if (req->initiator == NL80211_REGDOM_SET_BY_USER &&
+ 	    !dev->regd_user)
+ 		dev->regd_user = true;
+@@ -364,9 +373,6 @@ int mt7925_regd_update(struct mt792x_phy *phy, char *alpha2)
+ 	memcpy(regd->alpha2, alpha2, 2);
+ 	memcpy(mdev->alpha2, alpha2, 2);
+ 
+-	dev->regd_change = true;
+-	mt7925_mcu_regd_update(dev, alpha2, ENVIRON_ANY);
+-
+ 	ret = regulatory_set_wiphy_regd(wiphy, regd);
+ 
+ 	kfree(regd);
+@@ -458,6 +464,31 @@ int mt7925_regd_change(struct mt792x_phy *phy, char *alpha2)
+ }
+ EXPORT_SYMBOL_GPL(mt7925_regd_change);
+ 
++int mt7925_regd_restore(struct mt792x_phy *phy, char *alpha2)
++{
++	struct wiphy *wiphy = phy->mt76->hw->wiphy;
++	struct ieee80211_hw *hw = wiphy_to_ieee80211_hw(wiphy);
++	struct mt792x_dev *dev = mt792x_hw_dev(hw);
++	struct mt76_dev *mdev = &dev->mt76;
++
++	if (dev->hw_full_reset)
++		return 0;
++
++	if (!mt7925_regd_is_valid_alpha2(alpha2))
++		alpha2 = "00";
++
++	if (!mt7925_regd_clc_supported(dev))
++		return 0;
++
++	if (MT7925_REGD_SUPPORTED(phy))
++		return mt7925_regd_update(phy, alpha2);
++
++	memcpy(mdev->alpha2, alpha2, 2);
++	dev->regd_change = true;
++	return mt7925_mcu_regd_update(dev, alpha2, dev->country_ie_env);
++}
++EXPORT_SYMBOL_GPL(mt7925_regd_restore);
++
+ int mt7925_regd_init(struct mt792x_phy *phy)
+ {
+ 	struct wiphy *wiphy = phy->mt76->hw->wiphy;
+@@ -468,6 +499,7 @@ int mt7925_regd_init(struct mt792x_phy *phy)
+ 	if (MT7925_REGD_SUPPORTED(phy)) {
+ 		wiphy->regulatory_flags |= REGULATORY_WIPHY_SELF_MANAGED |
+ 					   REGULATORY_DISABLE_BEACON_HINTS;
++		wiphy->flags |= WIPHY_FLAG_NOTIFY_REGDOM_BY_DRIVER;
+ 		return mt7925_regd_update(phy, "00");
+ 	} else if (phy->chip_cap & MT792x_CHIP_CAP_11D_EN) {
+ 		wiphy->regulatory_flags |= REGULATORY_COUNTRY_IE_IGNORE |
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7925/regd.h b/drivers/net/wireless/mediatek/mt76/mt7925/regd.h
+index 65ef2b1..ac10d4f 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7925/regd.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7925/regd.h
+@@ -67,6 +67,7 @@ void mt7925_regd_notifier(struct wiphy *wiphy, struct regulatory_request *req);
+ bool mt7925_regd_clc_supported(struct mt792x_dev *dev);
+ int mt7925_regd_update(struct mt792x_phy *phy, char *alpha2);
+ int mt7925_regd_change(struct mt792x_phy *phy, char *alpha2);
++int mt7925_regd_restore(struct mt792x_phy *phy, char *alpha2);
+ bool mt7925_regd_is_valid_channel(struct mt792x_dev *dev,
+ 				  enum nl80211_band band,
+ 				  struct ieee80211_channel *chan);
+-- 
+2.56.1
+

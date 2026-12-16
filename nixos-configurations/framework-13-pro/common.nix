@@ -41,7 +41,11 @@
   # While disconnected, scan every 5 s instead of backing off from 10 s to
   # 300 s, so a known network (hidden ones included) is joined within
   # seconds of coming into range. Periodic scans stop once connected.
+  # MT7925 firmware's default active dwell is ~40 ms/channel; with mt76
+  # honouring NL80211_ATTR_MEASUREMENT_DURATION, iwd's 15 TU default would
+  # shorten it, so dwell 60 TU (~61 ms) per channel when probing hidden SSIDs.
   networking.wireless.iwd.settings.Scan = {
+    HiddenNetworkDwellTime = 60;
     InitialPeriodicScanInterval = 5;
     MaximumPeriodicScanInterval = 5;
   };

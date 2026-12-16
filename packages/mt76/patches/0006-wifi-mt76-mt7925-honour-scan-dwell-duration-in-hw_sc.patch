@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Rinehart <johnrichardrinehart@gmail.com>
+Date: Tue, 15 Dec 2026 13:10:10 -0500
+Subject: [PATCH] wifi: mt76: mt7925: honour scan dwell duration in hw_scan
+
+mt792x_init_wiphy() advertises NL80211_EXT_FEATURE_SET_SCAN_DWELL, so
+cfg80211 accepts NL80211_ATTR_MEASUREMENT_DURATION and passes
+sreq->duration and sreq->duration_mandatory to mt7925_mcu_hw_scan(),
+which ignored both and left channel_min_dwell_time and
+channel_dwell_time at zero.
+
+Populate channel_dwell_time (and channel_min_dwell_time when
+duration_mandatory is set) in UNI_SCAN_REQ from sreq->duration,
+converting TUs (1024 us) to milliseconds.
+---
+ drivers/net/wireless/mediatek/mt76/mt7925/mcu.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7925/mcu.c b/drivers/net/wireless/mediatek/mt76/mt7925/mcu.c
+index d974086..767e9a5 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7925/mcu.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7925/mcu.c
+@@ -3256,6 +3256,15 @@ int mt7925_mcu_hw_scan(struct mt76_phy *phy, struct ieee80211_vif *vif,
+ 	req = (struct scan_req_tlv *)tlv;
+ 	req->scan_type = sreq->n_ssids ? 1 : 0;
+ 	req->probe_req_num = sreq->n_ssids ? 2 : 0;
++	if (sreq->duration) {
++		u16 duration = min_t(u32,
++				     DIV_ROUND_UP((u32)sreq->duration * 1024, 1000),
++				     U16_MAX);
++
++		req->channel_dwell_time = cpu_to_le16(duration);
++		if (sreq->duration_mandatory)
++			req->channel_min_dwell_time = cpu_to_le16(duration);
++	}
+ 
+ 	tlv = mt76_connac_mcu_add_tlv(skb, UNI_SCAN_SSID, sizeof(*ssid));
+ 	ssid = (struct scan_ssid_tlv *)tlv;
+-- 
+2.56.1
+
