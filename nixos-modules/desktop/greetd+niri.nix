@@ -852,7 +852,8 @@ in
                 "restart-interval": 5,
                 "format": "{text}",
                 "hide-empty-text": true,
-                "escape": true,
+                // waybar-battery escapes dynamic text and emits Pango markup for the struck-through icon.
+                "escape": false,
                 "tooltip": true,
               },''
           else

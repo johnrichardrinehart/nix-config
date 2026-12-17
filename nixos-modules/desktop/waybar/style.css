@@ -211,6 +211,17 @@ tooltip label {
   border-left: 4px solid @yellow;
 }
 
+#battery.plugged,
+#custom-battery.plugged {
+  color: @sky;
+  border-left: 4px solid @sky;
+}
+
+#custom-battery.plugged-discharging {
+  color: @peach;
+  border-left: 4px solid @peach;
+}
+
 #battery.warning,
 #custom-battery.warning {
   background: @warning;

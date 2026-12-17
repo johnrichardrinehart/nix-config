@@ -74,6 +74,7 @@ class RawBatterySample:
     cpu_util: float | None
     load_1m: float | None
     temp_c: float | None
+    mains_online: bool = False
 
 
 @dataclass(frozen=True)
@@ -303,6 +304,7 @@ def read_raw_sample(
 
     temp_raw = _read_int(bat_dir / "temp")
     temp_c = temp_raw / 10.0 if temp_raw is not None else None
+    mains_online = is_mains_online(bat_dir.parent)
     # Some ACPI EC firmwares report "Discharging" once firmware capacity hits
     # 99-100% even while mains power is online and low-rate CV trickle current
     # is still entering the battery at charging voltage. Distinguish that from
@@ -320,7 +322,7 @@ def read_raw_sample(
         and voltage_v is not None
         and voltage_v >= charging_rail_v
         and (power_w is None or power_w <= max(5.0, 0.25 * full_wh))
-        and is_mains_online(bat_dir.parent)
+        and mains_online
     ):
         status = (
             "Full"
@@ -349,6 +351,7 @@ def read_raw_sample(
         cpu_util=cpu_util,
         load_1m=load_1m,
         temp_c=temp_c,
+        mains_online=mains_online,
     )
 
 
@@ -1334,7 +1337,9 @@ class BatteryStateEvaluator:
                 self._last_energy_wh = float(energy_wh)
             anchor_e = data.get("charge_anchor_energy_wh")
             anchor_p = data.get("charge_anchor_pct")
-            if isinstance(anchor_e, (int, float)) and isinstance(anchor_p, (int, float)):
+            if isinstance(anchor_e, (int, float)) and isinstance(
+                anchor_p, (int, float)
+            ):
                 self._charge_anchor_energy_wh = float(anchor_e)
                 self._charge_anchor_pct = max(0.0, min(100.0, float(anchor_p)))
             eta_p = data.get("eta_power_w")
@@ -1624,6 +1629,7 @@ class BatteryStateEvaluator:
             "battery_id": sample.battery_id,
             "device_name": sample.device_name,
             "status": sample.status,
+            "mains_online": sample.mains_online,
             "capacity_level": sample.capacity_level,
             "effective_percent": round(effective_pct, 2),
             "effective_percent_int": int(round(effective_pct)),

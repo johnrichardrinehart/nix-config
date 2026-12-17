@@ -221,6 +221,51 @@ class BatteryProfilerModelTest(unittest.TestCase):
             s_done = mod.read_raw_sample(bat, now=1060.0, boot_id="b1")
             assert s_done is not None
             self.assertEqual(s_done.status, "Full")
+            self.assertTrue(s_done.mains_online)
+
+    def test_mains_online_published_during_hybrid_discharge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ps = pathlib.Path(tmp) / "ps"
+            ps.mkdir()
+            ac = ps / "ACAD"
+            ac.mkdir()
+            (ac / "type").write_text("Mains\n", encoding="utf-8")
+            (ac / "online").write_text("1\n", encoding="utf-8")
+            bat = ps / "BAT1"
+            bat.mkdir()
+            for k, v in {
+                "type": "Battery",
+                "present": "1",
+                "status": "Discharging",
+                "voltage_min_design": "15400000",
+                "voltage_now": "15180000",
+                "charge_full": "2371000",
+                "charge_now": "1048000",
+                "current_now": "253000",
+                "capacity": "44",
+            }.items():
+                (bat / k).write_text(f"{v}\n", encoding="utf-8")
+
+            sample = mod.read_raw_sample(bat, now=1000.0, boot_id="b1")
+            assert sample is not None
+            self.assertEqual(sample.status, "Discharging")
+            self.assertTrue(sample.mains_online)
+
+            store = mod.BatteryHistoryStore(pathlib.Path(tmp) / "history.db")
+            try:
+                model = mod.fit_battery_model(store, sample, now=1000.0)
+                ev = mod.BatteryStateEvaluator()
+                state = ev.evaluate(sample, model)
+                self.assertEqual(state["status"], "Discharging")
+                self.assertTrue(state["mains_online"])
+                self.assertIsNotNone(state["time_to_empty_s"])
+            finally:
+                store.close()
+
+            (ac / "online").write_text("0\n", encoding="utf-8")
+            unplugged = mod.read_raw_sample(bat, now=1010.0, boot_id="b1")
+            assert unplugged is not None
+            self.assertFalse(unplugged.mains_online)
 
     def test_unclean_cutoff_detection_lifts_v_cutoff(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -748,7 +793,9 @@ class BatteryProfilerModelTest(unittest.TestCase):
                 )
                 st_plug = ev.evaluate(s_plug, model)
                 self.assertAlmostEqual(
-                    st_plug["effective_percent"], st_heavy["effective_percent"], delta=0.05
+                    st_plug["effective_percent"],
+                    st_heavy["effective_percent"],
+                    delta=0.05,
                 )
                 self.assertIsNotNone(st_plug["charge_anchor_energy_wh"])
 
@@ -766,7 +813,9 @@ class BatteryProfilerModelTest(unittest.TestCase):
                     power_w=41.6,
                 )
                 st_wake = ev_hib.evaluate(s_wake, model)
-                self.assertGreater(st_wake["effective_percent"], st_pre["effective_percent"])
+                self.assertGreater(
+                    st_wake["effective_percent"], st_pre["effective_percent"]
+                )
                 self.assertLess(st_wake["effective_percent"], 13.5)
 
                 # 3) Converges cleanly to 100% on charge completion and clears anchor.

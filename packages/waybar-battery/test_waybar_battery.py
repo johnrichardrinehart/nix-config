@@ -115,6 +115,114 @@ class WaybarBatteryTest(unittest.TestCase):
             self.assertIn("Charging: 16.9 W (0.98 A)", payload["tooltip"])
             self.assertIn("Time to 100%: 1h 05m", payload["tooltip"])
 
+    def test_plugged_in_discharging_uses_struck_charging_symbol_and_classes(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = pathlib.Path(tmp) / "state.json"
+            now = time.time()
+            state_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "updated_at": now,
+                        "status": "Discharging",
+                        "mains_online": True,
+                        "effective_percent": 41.0,
+                        "raw_percent": 44.0,
+                        "energy_wh": 16.1,
+                        "effective_full_wh": 36.5,
+                        "cutoff_energy_wh": 1.8,
+                        "usable_energy_wh": 14.3,
+                        "usable_full_wh": 34.7,
+                        "voltage_v": 15.18,
+                        "power_w": 3.8,
+                        "current_a": 0.25,
+                        "time_to_empty_s": 14160.0,
+                        "time_to_full_s": None,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            state = mod.read_profiler_state(state_path, now=now + 1.0)
+            assert state is not None
+            self.assertTrue(state.mains_online)
+            payload = mod.format_waybar_payload(state)
+            self.assertEqual(payload["text"], f"41% {mod.CHARGING_STRUCK_ICON}")
+            self.assertEqual(payload["class"], ["plugged-discharging"])
+            self.assertIn("Plugged in, discharging: 3.8 W (0.25 A)", payload["tooltip"])
+            self.assertIn("Time to 0%: 3h 56m", payload["tooltip"])
+
+            # Low-battery thresholds still apply when draining on AC.
+            low_state = mod.DisplayBatteryState(
+                status="Discharging",
+                effective_percent=12,
+                raw_percent=15,
+                usable_wh=4.0,
+                usable_full_wh=34.0,
+                cutoff_wh=2.0,
+                energy_wh=6.0,
+                full_wh=36.0,
+                voltage_v=14.2,
+                power_w=10.0,
+                current_a=0.70,
+                time_to_empty_s=1440.0,
+                time_to_full_s=None,
+                mains_online=True,
+            )
+            low_payload = mod.format_waybar_payload(low_state)
+            self.assertEqual(low_payload["text"], f"12% {mod.CHARGING_STRUCK_ICON}")
+            self.assertEqual(low_payload["class"], ["plugged-discharging", "critical"])
+
+    def test_plugged_in_not_charging_uses_struck_charging_symbol_and_plugged_class(
+        self,
+    ) -> None:
+        state = mod.DisplayBatteryState(
+            status="Not charging",
+            effective_percent=80,
+            raw_percent=80,
+            usable_wh=28.0,
+            usable_full_wh=35.0,
+            cutoff_wh=1.5,
+            energy_wh=29.5,
+            full_wh=36.5,
+            voltage_v=16.4,
+            power_w=0.0,
+            current_a=0.0,
+            time_to_empty_s=None,
+            time_to_full_s=None,
+            mains_online=True,
+        )
+        payload = mod.format_waybar_payload(state)
+        self.assertEqual(payload["text"], f"80% {mod.CHARGING_STRUCK_ICON}")
+        self.assertEqual(payload["class"], ["plugged"])
+        self.assertIn("Plugged in, not charging: 0.0 W (0.00 A)", payload["tooltip"])
+
+    def test_sysfs_fallback_detects_mains_online_while_discharging(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ps_root = pathlib.Path(tmp) / "ps"
+            write_sysfs_device(ps_root, "ACAD", {"type": "Mains", "online": "1"})
+            bat_dir = write_sysfs_device(
+                ps_root,
+                "BAT1",
+                {
+                    "type": "Battery",
+                    "present": "1",
+                    "status": "Discharging",
+                    "energy_full": "50000000",
+                    "energy_now": "25000000",
+                    "power_now": "5000000",
+                    "voltage_now": "15200000",
+                    "capacity": "50",
+                },
+            )
+            state = mod.read_sysfs_fallback(bat_dir)
+            assert state is not None
+            self.assertTrue(state.mains_online)
+            payload = mod.format_waybar_payload(state)
+            self.assertEqual(payload["text"], f"50% {mod.CHARGING_STRUCK_ICON}")
+            self.assertEqual(payload["class"], ["plugged-discharging"])
+
     def test_stale_profiler_state_falls_back_to_sysfs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)

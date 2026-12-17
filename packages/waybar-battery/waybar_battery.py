@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import html
 import os
 import signal
 import json
@@ -15,7 +16,7 @@ from typing import Any
 
 LEVEL_ICONS = ("\uf244", "\uf243", "\uf242", "\uf241", "\uf240")
 CHARGING_ICON = "\uf5e7"
-PLUGGED_ICON = "\uf1e6"
+CHARGING_STRUCK_ICON = f"<s>{CHARGING_ICON}</s>"
 MIN_RATE_WATTS = 0.5
 DEFAULT_STATE_FILE = "/run/battery-profile/state.json"
 MAX_STATE_AGE_SECONDS = 60.0
@@ -40,6 +41,7 @@ class DisplayBatteryState:
     time_to_empty_s: float | None
     time_to_full_s: float | None
     model_summary: str | None = None
+    mains_online: bool = False
 
 
 def _read_text(path: pathlib.Path) -> str | None:
@@ -88,6 +90,20 @@ def find_battery_dir(
 
     candidates.sort(key=lambda p: (0 if p.name.startswith("BAT") else 1, p.name))
     return candidates[0]
+
+
+def is_mains_online(
+    power_supply_root: pathlib.Path = pathlib.Path("/sys/class/power_supply"),
+) -> bool:
+    """Return True if any Mains power supply under power_supply_root is online."""
+    if not power_supply_root.is_dir():
+        return False
+    for entry in power_supply_root.iterdir():
+        if not entry.is_dir():
+            continue
+        if _read_text(entry / "type") == "Mains" and _read_int(entry / "online") == 1:
+            return True
+    return False
 
 
 def read_profiler_state(
@@ -146,6 +162,9 @@ def read_profiler_state(
             suffix = f" ({conf})" if conf else ""
             model_summary = f"Profile: {' | '.join(parts)}{suffix}"
 
+    raw_mains = data.get("mains_online")
+    mains_online = raw_mains if isinstance(raw_mains, bool) else False
+
     return DisplayBatteryState(
         status=str(data.get("status") or "Unknown"),
         effective_percent=max(0, min(100, int(round(float(eff_pct))))),
@@ -169,6 +188,7 @@ def read_profiler_state(
         time_to_empty_s=float(tte) if isinstance(tte, (int, float)) else None,
         time_to_full_s=float(ttf) if isinstance(ttf, (int, float)) else None,
         model_summary=model_summary,
+        mains_online=mains_online,
     )
 
 
@@ -239,6 +259,7 @@ def read_sysfs_fallback(bat_dir: pathlib.Path) -> DisplayBatteryState | None:
         time_to_empty_s=tte,
         time_to_full_s=ttf,
         model_summary=None,
+        mains_online=is_mains_online(bat_dir.parent),
     )
 
 
@@ -334,18 +355,29 @@ def format_waybar_payload(
 
     percent = max(0, min(100, state.effective_percent))
     status = state.status
+    mains_online = state.mains_online
+    plugged_discharging = status == "Discharging" and mains_online
+    plugged_idle = status == "Not charging" or (
+        status not in ("Charging", "Discharging", "Full") and mains_online
+    )
 
     if status == "Charging":
         icon = CHARGING_ICON
-    elif status == "Not charging":
-        icon = PLUGGED_ICON
+    elif plugged_discharging or plugged_idle:
+        icon = CHARGING_STRUCK_ICON
     else:
         icon = select_level_icon(percent)
 
     classes: list[str] = []
     if status == "Charging":
         classes.append("charging")
-    elif status == "Not charging":
+    elif plugged_discharging:
+        classes.append("plugged-discharging")
+        if percent <= critical_percent:
+            classes.append("critical")
+        elif percent <= warning_percent:
+            classes.append("warning")
+    elif plugged_idle:
         classes.append("plugged")
     elif status == "Full":
         classes.append("full")
@@ -385,6 +417,10 @@ def format_waybar_payload(
     rate_label = (
         "Charging"
         if status == "Charging"
+        else "Plugged in, discharging"
+        if plugged_discharging
+        else "Plugged in, not charging"
+        if plugged_idle
         else "Discharging"
         if status == "Discharging"
         else "Power"
@@ -404,6 +440,8 @@ def format_waybar_payload(
             metrics.append(f"{rate_label}: {state.power_w:.1f} W")
     elif current_a is not None:
         metrics.append(f"{rate_label}: {current_a:.2f} A")
+    elif plugged_discharging or plugged_idle:
+        metrics.append(rate_label)
     if metrics:
         tooltip_lines.append(" | ".join(metrics))
 
@@ -432,22 +470,24 @@ def format_waybar_payload(
 
     if mode == "time":
         if eta_pill is not None:
-            pill_text = f"{eta_pill} {icon}"
+            label = eta_pill
         elif status == "Full":
-            pill_text = f"Full {icon}"
+            label = "Full"
         else:
-            pill_text = f"{percent}% {icon}"
+            label = f"{percent}%"
     elif mode == "energy_voltage":
         if state.voltage_v is not None:
-            pill_text = f"{usable_d:.1f} Wh / {state.voltage_v:.1f} V {icon}"
+            label = f"{usable_d:.1f} Wh / {state.voltage_v:.1f} V"
         else:
-            pill_text = f"{usable_d:.1f} Wh {icon}"
+            label = f"{usable_d:.1f} Wh"
     else:
-        pill_text = f"{percent}% {icon}"
+        label = f"{percent}%"
+
+    pill_text = f"{html.escape(label, quote=False)} {icon}"
 
     return {
         "text": pill_text,
-        "tooltip": "\n".join(tooltip_lines),
+        "tooltip": html.escape("\n".join(tooltip_lines), quote=False),
         "class": classes,
         "percentage": percent,
     }
