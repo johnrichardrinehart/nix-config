@@ -395,7 +395,7 @@ in
           default = true;
         };
         sessionSnapshot.enable =
-          lib.mkEnableOption "periodic Niri session snapshots for cold-boot recovery"
+          lib.mkEnableOption "event-driven Niri session snapshots for recovery"
           // {
             default = true;
           };
@@ -640,25 +640,17 @@ in
     };
 
     systemd.user.services.niri-session-snapshot = lib.mkIf cfg.niri.sessionSnapshot.enable {
-      description = "Snapshot open Niri windows and agent sessions for cold-boot recovery";
+      description = "Watch Niri window events and snapshot agent sessions for recovery";
+      wantedBy = [ "graphical-session.target" ];
       partOf = [ "graphical-session.target" ];
       after = [
         "niri.service"
         "graphical-session.target"
       ];
       serviceConfig = {
-        Type = "oneshot";
-        ExecStart = "${lib.getExe niri-session-resurrect} snapshot";
-      };
-    };
-
-    systemd.user.timers.niri-session-snapshot = lib.mkIf cfg.niri.sessionSnapshot.enable {
-      description = "Periodically snapshot open Niri windows and agent sessions";
-      wantedBy = [ "graphical-session.target" ];
-      partOf = [ "graphical-session.target" ];
-      timerConfig = {
-        OnActiveSec = "2min";
-        OnUnitActiveSec = "2min";
+        ExecStart = "${lib.getExe niri-session-resurrect} watch";
+        Restart = "always";
+        RestartSec = "2s";
       };
     };
 
