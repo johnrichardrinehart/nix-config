@@ -847,11 +847,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797537343,
-        "narHash": "sha256-YcY0uepTWDo8X4Ubr8m4xPf7uVPNSnA60QVp2kYw83E=",
+        "lastModified": 1797543310,
+        "narHash": "sha256-fNyr5aM2Tcjn3poNB4MehURgyXWrkxD5Mf4cfiF8pE0=",
         "ref": "refs/heads/main",
-        "rev": "3601816575235d6c5354d3d1c08c7f3de7d027a9",
-        "revCount": 154,
+        "rev": "4dfe352e868235461b23bf35b22bc4c04ec8fc0c",
+        "revCount": 157,
         "type": "git",
         "url": "ssh://git@github.com/johnrichardrinehart/vakhta"
       },
