@@ -355,13 +355,16 @@ in
           });
     };
 
-    # OMP must lock and rewrite its global config file, so install a writable
-    # copy. PI_CONFIG_FILES loads the runtime file afterward as a higher-priority
+    # OMP must lock and rewrite its global config file, so seed a writable copy
+    # once and never overwrite user-mutated settings (such as modelRoles).
+    # PI_CONFIG_FILES loads the runtime file afterward as a higher-priority
     # overlay. Home Manager never replaces that runtime file.
     home.activation.ompConfig = lib.mkIf osConfig.dev.johnrinehart.agentTools.omp.enable (
       lib.hm.dag.entryAfter [ "writeBoundary" ] ''
         run mkdir -p "$HOME/.omp/agent"
-        run install -m 600 ${./omp-config.yml} "$HOME/.omp/agent/config.yml"
+        if [[ ! -e "$HOME/.omp/agent/config.yml" ]]; then
+          run install -m 600 ${./omp-config.yml} "$HOME/.omp/agent/config.yml"
+        fi
         run install -m 600 ${./omp-keybindings.yml} "$HOME/.omp/agent/keybindings.yml"
         if [[ ! -e "${ompRuntimeConfigPath}" ]]; then
           run install -m 600 ${emptyOmpRuntimeConfig} "${ompRuntimeConfigPath}"

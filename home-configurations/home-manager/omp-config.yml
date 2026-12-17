@@ -1,8 +1,5 @@
 ---
 setupVersion: 2
-modelRoles:
-  smol: openai-codex/gpt-5.6-sol
-  default: anthropic/claude-opus-5-5
 defaultThinkingLevel: auto
 colorBlindMode: true
 statusLine:
