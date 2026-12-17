@@ -130,9 +130,31 @@ in
       settings = {
         extra-experimental-features = "nix-command flakes ca-derivations";
         download-buffer-size = 256 * 1024 * 1024;
-        keep-outputs = true;
-        min-free = 5 * 1024 * 1024 * 1024;
-        max-free = 10 * 1024 * 1024 * 1024;
+        # nix-direnv pins realized output roots directly. Keeping build-only
+        # outputs pins hundreds of GiB of compilers and build trees.
+        keep-outputs = lib.mkDefault false;
+        keep-derivations = lib.mkDefault true;
+        # Emergency floor only; weekly nix.gc handles routine cleanup.
+        # The 80 GiB band absorbs a heavy build week in one pass if triggered.
+        min-free = lib.mkDefault (20 * 1024 * 1024 * 1024);
+        max-free = lib.mkDefault (100 * 1024 * 1024 * 1024);
+        min-free-check-interval = lib.mkDefault 60;
+      };
+
+      gc = {
+        automatic = lib.mkDefault true;
+        dates = lib.mkDefault "weekly";
+        persistent = lib.mkDefault true;
+        options = lib.mkDefault "--delete-older-than 14d";
+      };
+    };
+
+    systemd.services.nix-gc = {
+      unitConfig.ConditionACPower = lib.mkDefault true;
+      serviceConfig = {
+        Nice = lib.mkDefault 19;
+        IOSchedulingClass = lib.mkDefault "idle";
+        CPUSchedulingPolicy = lib.mkDefault "idle";
       };
     };
 
