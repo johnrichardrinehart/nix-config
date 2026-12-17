@@ -277,7 +277,8 @@ tooltip label {
 * Network
 * -------------------------------------------------------------------------- */
 
-#network {
+#network,
+#custom-network {
   background: @background-primary;
   color: @green;
   border-left: 4px solid @green;
@@ -286,12 +287,19 @@ tooltip label {
   border-radius: 12px;
 }
 
-#network.disconnected {
+#custom-network.warning {
+  color: @yellow;
+  border-left: 4px solid @yellow;
+}
+
+#network.disconnected,
+#custom-network.disconnected {
   color: @error;
   border-left: 4px solid @error;
 }
 
-#network.disabled {
+#network.disabled,
+#custom-network.disabled {
   color: @subtext0;
   border-left: 4px solid @subtext0;
 }
@@ -453,6 +461,7 @@ tooltip label {
 #temperature:hover,
 #backlight:hover,
 #network:hover,
+#custom-network:hover,
 #pulseaudio:hover,
 #custom-launcher:hover,
 #custom-notification:hover,

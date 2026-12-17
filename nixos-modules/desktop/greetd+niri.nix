@@ -117,6 +117,7 @@ let
     keyboard-brightness-notify
     volume-notify
     waybar-battery
+    waybar-network
     waybar-slicemk-battery
     ;
   input-toggle-notify = pkgs.dev.johnrinehart.input-toggle-notify.override {
@@ -436,6 +437,16 @@ in
             description = "Polling interval in seconds.";
           };
         };
+        networkDetails = {
+          enable = lib.mkEnableOption "clickable Wi-Fi radio and network details module in Waybar" // {
+            default = true;
+          };
+          intervalSeconds = lib.mkOption {
+            type = lib.types.ints.positive;
+            default = 2;
+            description = "Polling interval in seconds.";
+          };
+        };
         connectivityInterfacePattern = lib.mkOption {
           type = lib.types.nullOr lib.types.str;
           default = null;
@@ -707,6 +718,7 @@ in
       ]
       ++ lib.optional cfg.waybar.slicemkBattery.enable waybar-slicemk-battery
       ++ lib.optional cfg.waybar.batteryProfiler.enable waybar-battery
+      ++ lib.optional cfg.waybar.networkDetails.enable waybar-network
       ++ [
         myMako
       ];
@@ -768,6 +780,8 @@ in
         defaultSlicemkModuleConfig = ''// "custom/slicemk-battery": {},'';
         defaultBatteryModuleEntry = ''"battery",'';
         defaultBatteryModuleConfig = ''// "custom/battery": {},'';
+        defaultNetworkModuleEntry = ''"network",'';
+        defaultNetworkModuleConfig = ''// "custom/network": {},'';
         configuredHwmonLine =
           let
             sensor = cfg.waybar.temperatureSensor;
@@ -843,6 +857,40 @@ in
               },''
           else
             defaultBatteryModuleConfig;
+        configuredNetworkModuleEntry =
+          if cfg.waybar.networkDetails.enable then ''"custom/network",'' else defaultNetworkModuleEntry;
+        configuredNetworkModuleConfig =
+          let
+            nd = cfg.waybar.networkDetails;
+          in
+          if nd.enable then
+            let
+              execCmd = lib.escapeShellArgs (
+                [
+                  (lib.getExe waybar-network)
+                  "--watch"
+                  "--interval"
+                  (toString nd.intervalSeconds)
+                ]
+                ++ lib.optionals (cfg.waybar.connectivityInterfacePattern != null) [
+                  "--interface-pattern"
+                  cfg.waybar.connectivityInterfacePattern
+                ]
+              );
+              cycleCmd = ''read -r pid < "''${XDG_RUNTIME_DIR:-/tmp}/waybar-network.pid" && kill -USR1 "$pid"'';
+            in
+            ''
+              "custom/network": {
+                "exec": ${builtins.toJSON execCmd},
+                "on-click": ${builtins.toJSON cycleCmd},
+                "return-type": "json",
+                "restart-interval": 5,
+                "format": "{text}",
+                "escape": true,
+                "tooltip": true,
+              },''
+          else
+            defaultNetworkModuleConfig;
         waybarConfig = pkgs.substitute {
           src = ./waybar/config.jsonc;
           substitutions = [
@@ -864,6 +912,12 @@ in
             "--replace-fail"
             defaultBatteryModuleConfig
             configuredBatteryModuleConfig
+            "--replace-fail"
+            defaultNetworkModuleEntry
+            configuredNetworkModuleEntry
+            "--replace-fail"
+            defaultNetworkModuleConfig
+            configuredNetworkModuleConfig
             # Waybar's user unit runs with a minimal PATH, so bare names from
             # the system profile do not resolve.
             "--subst-var-by"

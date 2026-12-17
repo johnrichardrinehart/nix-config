@@ -73,6 +73,13 @@ in
     test -x ${pkgs.dev.johnrinehart.waybar-battery}/bin/waybar-battery
     touch "$out"
   '';
+  waybar-network = pkgs.runCommand "waybar-network-check" { } ''
+    export PYTHONDONTWRITEBYTECODE=1
+    cd ${../../packages/waybar-network}
+    ${pkgs.python3}/bin/python3 -m unittest -v test_waybar_network
+    test -x ${pkgs.dev.johnrinehart.waybar-network}/bin/waybar-network
+    touch "$out"
+  '';
   waybar-slicemk-battery =
     let
       python = pkgs.python3.withPackages (ps: [ ps.dbus-fast ]);
