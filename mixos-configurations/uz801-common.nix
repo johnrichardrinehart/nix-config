@@ -18,6 +18,58 @@ let
   vakhtaRunnerPkg = pkgs.callPackage ../packages/vakhta-runner.nix {
     vakhtaSrc = inputs.vakhta;
   };
+  nebulaVakhtaConfig = pkgs.writeText "nebula-vakhta-uz801.yml" ''
+    pki:
+      ca: /state/vakhta-nebula/ca.crt
+      cert: /state/vakhta-nebula/host.crt
+      key: /state/vakhta-nebula/host.key
+    static_host_map:
+      "10.78.0.1": ["159.89.35.215:4243"]
+    lighthouse:
+      am_lighthouse: false
+      interval: 60
+      hosts:
+        - "10.78.0.1"
+    relay:
+      use_relays: true
+      relays:
+        - "10.78.0.1"
+    listen:
+      host: 0.0.0.0
+      port: 0
+    tun:
+      disabled: false
+      dev: nebula.vakhta
+      mtu: 1300
+    firewall:
+      outbound:
+        - port: 8443
+          proto: tcp
+          groups:
+            - control-plane
+        - port: 22
+          proto: tcp
+          groups:
+            - runners
+        - proto: icmp
+          groups:
+            - control-plane
+            - runners
+      inbound:
+        - proto: icmp
+          groups:
+            - control-plane
+  '';
+  nebulaVakhtaRun = pkgs.writeScript "nebula-vakhta-run" ''
+    #!/bin/sh
+    set -eu
+    export PATH="/bin:/sbin:/usr/bin:/usr/sbin"
+    while [ ! -r /state/vakhta-nebula/ca.crt ] || [ ! -r /state/vakhta-nebula/host.crt ] || [ ! -r /state/vakhta-nebula/host.key ] \
+       || ! ip -4 addr show dev wlan0 2>/dev/null | grep -q "inet "; do
+      sleep 2
+    done
+    exec /bin/nebula -config ${nebulaVakhtaConfig}
+  '';
   vakhtaRunnerRun = pkgs.writeScript "vakhta-runner-run" ''
     #!/bin/sh
     set -eu
@@ -33,8 +85,16 @@ let
     CERT_FILE="/state/vakhta/runner.pem"
     KEY_FILE="/state/vakhta/runner.key"
 
+    if [ -r /state/vakhta-nebula/host.crt ]; then
+      VAKHTA_IFACE="nebula.vakhta"
+      DEFAULT_SERVER_URL="https://10.78.0.1:8443"
+    else
+      VAKHTA_IFACE="nebula.mycelium"
+      DEFAULT_SERVER_URL="https://10.77.0.1:8443"
+    fi
+
     while [ ! -r "$CA_FILE" ] || [ ! -r "$CERT_FILE" ] || [ ! -r "$KEY_FILE" ] \
-       || ! ip -4 addr show dev nebula.mycelium 2>/dev/null | grep -q "inet "; do
+       || ! ip -4 addr show dev "$VAKHTA_IFACE" 2>/dev/null | grep -q "inet "; do
       sleep 2
     done
 
@@ -51,7 +111,7 @@ let
     fi
 
     HOST_ID="''${VAKHTA_HOST_ID:-$(hostname)}"
-    SERVER_URL="''${VAKHTA_SERVER_URL:-https://10.77.0.1:8443}"
+    SERVER_URL="''${VAKHTA_SERVER_URL:-$DEFAULT_SERVER_URL}"
     SPIFFE_ID="''${VAKHTA_SPIFFE_ID:-spiffe://vakhta.internal/host/''${HOST_ID}/session/''${HOST_ID}}"
     SESSION_DIR="''${VAKHTA_SESSION_DIR:-/run/vakhta/sessions}"
 
@@ -174,6 +234,7 @@ in
     rmuxDeckPkg.rmux
   ];
 
+  services.nebula-vakhta.run = nebulaVakhtaRun;
   services.vakhta-runner.run = vakhtaRunnerRun;
 
   etc."profile".source = pkgs.writeText "profile" ''

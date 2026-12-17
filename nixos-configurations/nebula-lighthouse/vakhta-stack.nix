@@ -8,6 +8,9 @@
 let
   publicAddress = "159.89.35.215";
   overlayAddress = "10.77.0.1";
+  vakhtaOverlayAddress = "10.78.0.1";
+  vakhtaOverlayCidr = "10.78.0.0/16";
+  vakhtaNebulaPort = 4243;
   trustDomain = "vakhta.internal";
 
   system = pkgs.stdenv.hostPlatform.system;
@@ -17,6 +20,8 @@ let
   nebulaMyceliumGid = 990;
   nebulaRegistryUid = 992;
   nebulaRegistryGid = 989;
+  nebulaVakhtaUid = 991;
+  nebulaVakhtaGid = 988;
   caddyUid = config.ids.uids.caddy;
   postgresUid = config.ids.uids.postgres;
   vakhtaPkgs = inputs.vakhta.packages.${system};
@@ -91,183 +96,226 @@ let
       pkgs.jq
       pkgs.openbao
       pkgs.openssl
+      pkgs.dev.johnrinehart.nebula
     ];
     text = ''
-      set -euo pipefail
-      export HOME="/run/vakhta-pki"
-      export BAO_ADDR="http://127.0.0.1:8200"
+            set -euo pipefail
+            export HOME="/run/vakhta-pki"
+            export BAO_ADDR="http://127.0.0.1:8200"
 
-      init_dir="/var/lib/vakhta-pki"
-      init_file="$init_dir/init.json"
-      pki_root="/run/vakhta-pki"
-      mkdir -p "$init_dir" "$pki_root/vakhtad" "$pki_root/relay" "$pki_root/clients"
-      chmod 0700 "$init_dir" "$pki_root" "$pki_root/vakhtad" "$pki_root/relay" "$pki_root/clients"
+            init_dir="/var/lib/vakhta-pki"
+            init_file="$init_dir/init.json"
+            pki_root="/run/vakhta-pki"
+            mkdir -p "$init_dir" "$pki_root/vakhtad" "$pki_root/relay" "$pki_root/nebula-vakhta" "$pki_root/clients" "$pki_root/clients/nebula"
+            chmod 0700 "$init_dir" "$pki_root" "$pki_root/vakhtad" "$pki_root/relay" "$pki_root/nebula-vakhta" "$pki_root/clients" "$pki_root/clients/nebula"
 
-      for _ in $(seq 1 80); do
-        code="$(curl -sS -o /dev/null -w '%{http_code}' "$BAO_ADDR/v1/sys/health" 2>/dev/null || true)"
-        case "$code" in
-          200|429|472|473|501|503) break ;;
-        esac
-        sleep 0.25
-      done
+            for _ in $(seq 1 80); do
+              code="$(curl -sS -o /dev/null -w '%{http_code}' "$BAO_ADDR/v1/sys/health" 2>/dev/null || true)"
+              case "$code" in
+                200|429|472|473|501|503) break ;;
+              esac
+              sleep 0.25
+            done
 
-      health_json="$(curl -sS "$BAO_ADDR/v1/sys/health" || true)"
-      if [ "$(printf '%s' "$health_json" | jq -r '.initialized // false')" != "true" ]; then
-        umask 0177
-        bao operator init -key-shares=1 -key-threshold=1 -format=json > "$init_file"
-        chmod 0600 "$init_file"
-      fi
+            health_json="$(curl -sS "$BAO_ADDR/v1/sys/health" || true)"
+            if [ "$(printf '%s' "$health_json" | jq -r '.initialized // false')" != "true" ]; then
+              umask 0177
+              bao operator init -key-shares=1 -key-threshold=1 -format=json > "$init_file"
+              chmod 0600 "$init_file"
+            fi
 
-      if [ ! -r "$init_file" ]; then
-        echo "vakhta-bootstrap-pki: missing OpenBao init state at $init_file" >&2
-        exit 1
-      fi
+            if [ ! -r "$init_file" ]; then
+              echo "vakhta-bootstrap-pki: missing OpenBao init state at $init_file" >&2
+              exit 1
+            fi
 
-      unseal_key="$(jq -r '.unseal_keys_b64[0]' "$init_file")"
-      root_token="$(jq -r '.root_token' "$init_file")"
+            unseal_key="$(jq -r '.unseal_keys_b64[0]' "$init_file")"
+            root_token="$(jq -r '.root_token' "$init_file")"
 
-      health_json="$(curl -sS "$BAO_ADDR/v1/sys/health" || true)"
-      if [ "$(printf '%s' "$health_json" | jq -r '.sealed // true')" = "true" ]; then
-        bao operator unseal "$unseal_key" >/dev/null
-      fi
+            health_json="$(curl -sS "$BAO_ADDR/v1/sys/health" || true)"
+            if [ "$(printf '%s' "$health_json" | jq -r '.sealed // true')" = "true" ]; then
+              bao operator unseal "$unseal_key" >/dev/null
+            fi
 
-      export BAO_TOKEN="$root_token"
+            export BAO_TOKEN="$root_token"
 
-      if ! bao secrets list -format=json | jq -e 'has("secret/")' >/dev/null; then
-        bao secrets enable -path=secret kv-v2
-      fi
+            if ! bao secrets list -format=json | jq -e 'has("secret/")' >/dev/null; then
+              bao secrets enable -path=secret kv-v2
+            fi
 
-      tmp_dir="$(mktemp -d)"
-      trap 'rm -rf "$tmp_dir"' EXIT
-      chmod 0700 "$tmp_dir"
+            tmp_dir="$(mktemp -d)"
+            trap 'rm -rf "$tmp_dir"' EXIT
+            chmod 0700 "$tmp_dir"
 
-      if ! bao secrets list -format=json | jq -e 'has("pki/")' >/dev/null; then
-        bao secrets enable pki
-        bao secrets tune -max-lease-ttl=8760h pki
-        bao write -field=certificate pki/root/generate/internal \
-          common_name="Vakhta Internal Root CA" \
-          key_type=rsa \
-          key_bits=4096 \
-          ttl=8760h > "$tmp_dir/ca.pem"
-      else
-        curl -fsS "$BAO_ADDR/v1/pki/ca/pem" > "$tmp_dir/ca.pem"
-      fi
+            if ! bao secrets list -format=json | jq -e 'has("pki/")' >/dev/null; then
+              bao secrets enable pki
+              bao secrets tune -max-lease-ttl=8760h pki
+              bao write -field=certificate pki/root/generate/internal \
+                common_name="Vakhta Internal Root CA" \
+                key_type=rsa \
+                key_bits=4096 \
+                ttl=8760h > "$tmp_dir/ca.pem"
+            else
+              curl -fsS "$BAO_ADDR/v1/pki/ca/pem" > "$tmp_dir/ca.pem"
+            fi
 
-      bao write pki/roles/vakhta-workload \
-        allow_any_name=true \
-        enforce_hostnames=false \
-        allow_ip_sans=true \
-        allowed_uri_sans="spiffe://${trustDomain}/*" \
-        max_ttl=720h \
-        key_type=ec \
-        key_bits=384 \
-        signature_bits=384 \
-        use_csr_sans=false \
-        use_csr_common_name=false
+            bao write pki/roles/vakhta-workload \
+              allow_any_name=true \
+              enforce_hostnames=false \
+              allow_ip_sans=true \
+              allowed_uri_sans="spiffe://${trustDomain}/*" \
+              max_ttl=720h \
+              key_type=ec \
+              key_bits=384 \
+              signature_bits=384 \
+              use_csr_sans=false \
+              use_csr_common_name=false
 
-      if ! bao secrets list -format=json | jq -e 'has("pki-pq/")' >/dev/null; then
-        bao secrets enable -path=pki-pq pki
-        bao secrets tune -max-lease-ttl=8760h pki-pq
-        bao write -field=certificate pki-pq/root/generate/internal \
-          common_name="Vakhta Post-Quantum Root CA (ML-DSA-87)" \
-          key_type=mldsa \
-          key_bits=87 \
-          ttl=8760h > "$tmp_dir/ca-pq.pem"
-        bao write pki-pq/roles/vakhta-pq \
-          allow_any_name=true \
-          enforce_hostnames=false \
-          allow_ip_sans=true \
-          allowed_uri_sans="spiffe://${trustDomain}/*" \
-          max_ttl=720h \
-          key_type=mldsa \
-          key_bits=87
-      else
-        curl -fsS "$BAO_ADDR/v1/pki-pq/ca/pem" > "$tmp_dir/ca-pq.pem"
-      fi
+            if ! bao secrets list -format=json | jq -e 'has("pki-pq/")' >/dev/null; then
+              bao secrets enable -path=pki-pq pki
+              bao secrets tune -max-lease-ttl=8760h pki-pq
+              bao write -field=certificate pki-pq/root/generate/internal \
+                common_name="Vakhta Post-Quantum Root CA (ML-DSA-87)" \
+                key_type=mldsa \
+                key_bits=87 \
+                ttl=8760h > "$tmp_dir/ca-pq.pem"
+              bao write pki-pq/roles/vakhta-pq \
+                allow_any_name=true \
+                enforce_hostnames=false \
+                allow_ip_sans=true \
+                allowed_uri_sans="spiffe://${trustDomain}/*" \
+                max_ttl=720h \
+                key_type=mldsa \
+                key_bits=87
+            else
+              curl -fsS "$BAO_ADDR/v1/pki-pq/ca/pem" > "$tmp_dir/ca-pq.pem"
+            fi
 
-      if ! bao secrets list -format=json | jq -e 'has("ssh/")' >/dev/null; then
-        bao secrets enable ssh
-        bao write ssh/config/ca \
-          generate_signing_key=true \
-          key_type=ed25519
-        bao write ssh/roles/vakhta-ssh - <<'EOF'
-{
-  "key_type": "ca",
-  "algorithm_signer": "default",
-  "allow_user_certificates": true,
-  "allowed_users": "*",
-  "default_user": "vakhta-builder",
-  "allowed_extensions": "permit-pty",
-  "default_extensions": { "permit-pty": "" },
-  "ttl": "30m",
-  "max_ttl": "4h"
-}
-EOF
-      fi
-
-      mint_cert() {
-        local dest_dir="$1"
-        local name="$2"
-        local cn="$3"
-        local uri_san="$4"
-        local ip_sans="$5"
-        local ttl="$6"
-        local resp
-        resp="$(bao write -format=json pki/issue/vakhta-workload \
-          common_name="$cn" \
-          alt_names="localhost,vakhta.internal,vakhta.mycelium.internal,lighthouse.mycelium.internal,nebula-lighthouse.mycelium.internal,framework.mycelium.internal,vakhta-vm.mycelium.internal" \
-          ip_sans="$ip_sans" \
-          uri_sans="$uri_san" \
-          ttl="$ttl")"
-        umask 0177
-        printf '%s\n%s\n' \
-          "$(printf '%s' "$resp" | jq -r '.data.certificate')" \
-          "$(printf '%s' "$resp" | jq -r '.data.issuing_ca')" \
-          > "$dest_dir/$name.pem"
-        printf '%s\n' "$(printf '%s' "$resp" | jq -r '.data.private_key')" \
-          > "$dest_dir/$name.key"
-        chmod 0400 "$dest_dir/$name.pem" "$dest_dir/$name.key"
+            if ! bao secrets list -format=json | jq -e 'has("ssh/")' >/dev/null; then
+              bao secrets enable ssh
+              bao write ssh/config/ca \
+                generate_signing_key=true \
+                key_type=ed25519
+              bao write ssh/roles/vakhta-ssh - <<'EOF'
+      {
+        "key_type": "ca",
+        "algorithm_signer": "default",
+        "allow_user_certificates": true,
+        "allowed_users": "*",
+        "default_user": "vakhta-builder",
+        "allowed_extensions": "permit-pty",
+        "default_extensions": { "permit-pty": "" },
+        "ttl": "30m",
+        "max_ttl": "4h"
       }
+      EOF
+            fi
 
-      # Distribute strictly minimal per-service credentials; systemd LoadCredential
-      # copies each unit's bundle into a private ramfs owned by its DynamicUser.
-      install -m 0400 "$tmp_dir/ca.pem" "$pki_root/vakhtad/ca.pem"
-      mint_cert "$pki_root/vakhtad" "vakhtad" "vakhtad.${trustDomain}" \
-        "spiffe://${trustDomain}/host/nebula-lighthouse/session/control-plane" \
-        "127.0.0.1,${overlayAddress}" "72h"
-      umask 0177
-      printf '%s\n' "$root_token" > "$pki_root/vakhtad/openbao.token"
-      chmod 0400 "$pki_root/vakhtad/openbao.token"
+            mint_cert() {
+              local dest_dir="$1"
+              local name="$2"
+              local cn="$3"
+              local uri_san="$4"
+              local ip_sans="$5"
+              local ttl="$6"
+              local resp
+              resp="$(bao write -format=json pki/issue/vakhta-workload \
+                common_name="$cn" \
+                alt_names="localhost,vakhta.internal,vakhta.mycelium.internal,lighthouse.mycelium.internal,nebula-lighthouse.mycelium.internal,framework.mycelium.internal,vakhta-vm.mycelium.internal" \
+                ip_sans="$ip_sans" \
+                uri_sans="$uri_san" \
+                ttl="$ttl")"
+              umask 0177
+              printf '%s\n%s\n' \
+                "$(printf '%s' "$resp" | jq -r '.data.certificate')" \
+                "$(printf '%s' "$resp" | jq -r '.data.issuing_ca')" \
+                > "$dest_dir/$name.pem"
+              printf '%s\n' "$(printf '%s' "$resp" | jq -r '.data.private_key')" \
+                > "$dest_dir/$name.key"
+              chmod 0400 "$dest_dir/$name.pem" "$dest_dir/$name.key"
+            }
 
-      install -m 0400 "$tmp_dir/ca.pem" "$pki_root/relay/ca.pem"
-      mint_cert "$pki_root/relay" "tabnet-relay" "tabnet-relay@${trustDomain}" \
-        "spiffe://${trustDomain}/guest/tabnet-relay" \
-        "127.0.0.1" "72h"
-      if [ ! -r "$init_dir/relay-invite.secret" ]; then
-        umask 0177
-        openssl rand -hex 24 > "$init_dir/relay-invite.secret"
-        chmod 0400 "$init_dir/relay-invite.secret"
-      fi
-      install -m 0400 "$init_dir/relay-invite.secret" "$pki_root/relay/relay-invite.secret"
+            # Distribute strictly minimal per-service credentials; systemd LoadCredential
+            # copies each unit's bundle into a private ramfs owned by its DynamicUser.
+            install -m 0400 "$tmp_dir/ca.pem" "$pki_root/vakhtad/ca.pem"
+            mint_cert "$pki_root/vakhtad" "vakhtad" "vakhtad.${trustDomain}" \
+              "spiffe://${trustDomain}/host/nebula-lighthouse/session/control-plane" \
+              "127.0.0.1,${overlayAddress},${vakhtaOverlayAddress}" "72h"
+            umask 0177
+            printf '%s\n' "$root_token" > "$pki_root/vakhtad/openbao.token"
+            chmod 0400 "$pki_root/vakhtad/openbao.token"
 
-      # Ephemeral operator/runner client certs for out-of-band retrieval by root.
-      install -m 0400 "$tmp_dir/ca.pem" "$pki_root/clients/ca.pem"
-      install -m 0400 "$tmp_dir/ca-pq.pem" "$pki_root/clients/ca-pq.pem"
-      mint_cert "$pki_root/clients" "human-john" "john@${trustDomain}" \
-        "spiffe://${trustDomain}/human/john" \
-        "127.0.0.1" "72h"
-      mint_cert "$pki_root/clients" "guest-cli" "guest-cli@${trustDomain}" \
-        "spiffe://${trustDomain}/guest/cli-ephemeral" \
-        "127.0.0.1" "24h"
-      mint_cert "$pki_root/clients" "uz801-0" "uz801-0.${trustDomain}" \
-        "spiffe://${trustDomain}/host/uz801-0/session/uz801-0" \
-        "10.77.0.11" "720h"
-      mint_cert "$pki_root/clients" "uz801-1" "uz801-1.${trustDomain}" \
-        "spiffe://${trustDomain}/host/uz801-1/session/uz801-1" \
-        "10.77.0.13" "720h"
-      mint_cert "$pki_root/clients" "uz801-2" "uz801-2.${trustDomain}" \
-        "spiffe://${trustDomain}/host/uz801-2/session/uz801-2" \
-        "10.77.0.15" "720h"
+            # Dedicated vakhta Nebula VPN CA (10.78.0.0/16, completely separate from Mycelium).
+            if [ ! -r "$init_dir/nebula-ca.crt" ] || [ ! -r "$init_dir/nebula-ca.key" ]; then
+              umask 0177
+              nebula-cert ca \
+                -name "vakhta-vpn" \
+                -duration 87600h \
+                -out-crt "$init_dir/nebula-ca.crt" \
+                -out-key "$init_dir/nebula-ca.key"
+              chmod 0400 "$init_dir/nebula-ca.crt" "$init_dir/nebula-ca.key"
+            fi
+            install -m 0400 "$init_dir/nebula-ca.crt" "$pki_root/vakhtad/nebula-ca.crt"
+            install -m 0400 "$init_dir/nebula-ca.key" "$pki_root/vakhtad/nebula-ca.key"
+
+            mint_nebula_host() {
+              local dest_dir="$1"
+              local name="$2"
+              local cidr="$3"
+              local groups="$4"
+              local duration="$5"
+              rm -f "$dest_dir/$name.crt" "$dest_dir/$name.key"
+              umask 0177
+              nebula-cert sign \
+                -ca-crt "$init_dir/nebula-ca.crt" \
+                -ca-key "$init_dir/nebula-ca.key" \
+                -name "$name" \
+                -ip "$cidr" \
+                -groups "$groups" \
+                -duration "$duration" \
+                -out-crt "$dest_dir/$name.crt" \
+                -out-key "$dest_dir/$name.key"
+              chmod 0400 "$dest_dir/$name.crt" "$dest_dir/$name.key"
+            }
+
+            install -m 0400 "$init_dir/nebula-ca.crt" "$pki_root/nebula-vakhta/ca.crt"
+            mint_nebula_host "$pki_root/nebula-vakhta" "lighthouse" "${vakhtaOverlayAddress}/16" "control-plane,lighthouse" "720h"
+
+            install -m 0400 "$init_dir/nebula-ca.crt" "$pki_root/clients/nebula/ca.crt"
+            mint_nebula_host "$pki_root/clients/nebula" "framie" "10.78.0.2/16" "operators,runners" "720h"
+            mint_nebula_host "$pki_root/clients/nebula" "uz801-0" "10.78.0.11/16" "runners" "720h"
+            mint_nebula_host "$pki_root/clients/nebula" "uz801-1" "10.78.0.13/16" "runners" "720h"
+            mint_nebula_host "$pki_root/clients/nebula" "uz801-2" "10.78.0.15/16" "runners" "720h"
+
+            install -m 0400 "$tmp_dir/ca.pem" "$pki_root/relay/ca.pem"
+            mint_cert "$pki_root/relay" "tabnet-relay" "tabnet-relay@${trustDomain}" \
+              "spiffe://${trustDomain}/guest/tabnet-relay" \
+              "127.0.0.1" "72h"
+            if [ ! -r "$init_dir/relay-invite.secret" ]; then
+              umask 0177
+              openssl rand -hex 24 > "$init_dir/relay-invite.secret"
+              chmod 0400 "$init_dir/relay-invite.secret"
+            fi
+            install -m 0400 "$init_dir/relay-invite.secret" "$pki_root/relay/relay-invite.secret"
+
+            # Ephemeral operator/runner client certs for out-of-band retrieval by root.
+            install -m 0400 "$tmp_dir/ca.pem" "$pki_root/clients/ca.pem"
+            install -m 0400 "$tmp_dir/ca-pq.pem" "$pki_root/clients/ca-pq.pem"
+            mint_cert "$pki_root/clients" "human-john" "john@${trustDomain}" \
+              "spiffe://${trustDomain}/human/john" \
+              "127.0.0.1" "72h"
+            mint_cert "$pki_root/clients" "guest-cli" "guest-cli@${trustDomain}" \
+              "spiffe://${trustDomain}/guest/cli-ephemeral" \
+              "127.0.0.1" "24h"
+            mint_cert "$pki_root/clients" "uz801-0" "uz801-0.${trustDomain}" \
+              "spiffe://${trustDomain}/host/uz801-0/session/uz801-0" \
+              "10.77.0.11,10.78.0.11" "720h"
+            mint_cert "$pki_root/clients" "uz801-1" "uz801-1.${trustDomain}" \
+              "spiffe://${trustDomain}/host/uz801-1/session/uz801-1" \
+              "10.77.0.13,10.78.0.13" "720h"
+            mint_cert "$pki_root/clients" "uz801-2" "uz801-2.${trustDomain}" \
+              "spiffe://${trustDomain}/host/uz801-2/session/uz801-2" \
+              "10.77.0.15,10.78.0.15" "720h"
     '';
   };
 
@@ -286,6 +334,12 @@ EOF
     export VAKHTA_TLS_CERT_FILE="$CREDENTIALS_DIRECTORY/vakhtad.pem"
     export VAKHTA_TLS_KEY_FILE="$CREDENTIALS_DIRECTORY/vakhtad.key"
     export VAKHTA_MTLS_CLIENT_CA_FILE="$CREDENTIALS_DIRECTORY/ca.pem"
+    export VAKHTA_NEBULA_CA_CERT_FILE="$CREDENTIALS_DIRECTORY/vakhta-nebula-ca.crt"
+    export VAKHTA_NEBULA_CA_KEY_FILE="$CREDENTIALS_DIRECTORY/vakhta-nebula-ca.key"
+    export VAKHTA_NEBULA_CIDR="${vakhtaOverlayCidr}"
+    export VAKHTA_NEBULA_LIGHTHOUSE_IP="${vakhtaOverlayAddress}"
+    export VAKHTA_NEBULA_LIGHTHOUSE_ENDPOINT="${publicAddress}:${toString vakhtaNebulaPort}"
+    export VAKHTA_NEBULA_CONTROL_URL="https://${vakhtaOverlayAddress}:8443"
     export VAKHTA_AUTO_RENEW_HOSTS="uz801-*"
     export VAKHTA_RUNNER_CERT_TTL_SECS="2592000"
     mkdir -p "$VAKHTA_DATA_DIR"
@@ -297,35 +351,56 @@ EOF
     set -euo pipefail
     : "''${CREDENTIALS_DIRECTORY:?missing systemd CREDENTIALS_DIRECTORY}"
     invite="$(tr -d '\r\n' < "$CREDENTIALS_DIRECTORY/relay-invite.secret")"
-    mkdir -p /run/vakhta-relay/tab-shells
-    chmod 0700 /run/vakhta-relay/tab-shells
-    sandbox_path="${
-      lib.makeBinPath [
-        vakhtaPkgs.vakhta-cli
-        pkgs.bashInteractive
-        pkgs.coreutils
-        pkgs.ncurses
-        pkgs.jq
-        pkgs.gnugrep
-        pkgs.less
-        pkgs.gnused
-        pkgs.gawk
-        pkgs.iproute2
-      ]
-    }"
     exec ${vakhtaPkgs.vakhta-relay}/bin/vakhta-relay \
       serve \
       --listen "127.0.0.1:8444" \
       --invite-secret "$invite" \
       --control-plane-url "https://127.0.0.1:8443" \
-      --shell-bin "${pkgs.bashInteractive}/bin/bash" \
-      --shell-path "$sandbox_path" \
-      --shell-work-root /run/vakhta-relay/tab-shells \
       --tabnet-dir ${lib.escapeShellArg (toString vakhtaPkgs.vakhta-tabnet-wasm)} \
       --tls-ca "$CREDENTIALS_DIRECTORY/ca.pem" \
       --tls-cert "$CREDENTIALS_DIRECTORY/tabnet-relay.pem" \
       --tls-key "$CREDENTIALS_DIRECTORY/tabnet-relay.key" \
-      --allow-peer "${publicAddress}:4242"
+      --allow-peer "${publicAddress}:${toString vakhtaNebulaPort}"
+  '';
+
+  nebulaVakhtaConfig = pkgs.writeText "nebula-vakhta-lighthouse.yml" ''
+    pki:
+      ca: /run/credentials/nebula-vakhta.service/ca.crt
+      cert: /run/credentials/nebula-vakhta.service/lighthouse.crt
+      key: /run/credentials/nebula-vakhta.service/lighthouse.key
+    static_host_map: {}
+    lighthouse:
+      am_lighthouse: true
+    relay:
+      am_relay: true
+      use_relays: false
+    listen:
+      host: 0.0.0.0
+      port: ${toString vakhtaNebulaPort}
+    tun:
+      disabled: false
+      dev: nebula.vakhta
+      mtu: 1300
+    firewall:
+      outbound:
+        - port: any
+          proto: any
+          host: any
+      inbound:
+        - port: 8443
+          proto: tcp
+          group: operators
+        - port: 8443
+          proto: tcp
+          group: runners
+        - port: 8443
+          proto: tcp
+          group: tabnet-client
+        - port: 8443
+          proto: tcp
+          group: android-client
+        - proto: icmp
+          host: any
   '';
 
   openbaoWrapper = pkgs.writeShellScript "vakhta-openbao-run" ''
@@ -547,7 +622,7 @@ in
       Type = "oneshot";
       ExecStart = pkgs.writeShellScript "vakhta-pki-renew-run" ''
         set -euo pipefail
-        ${config.systemd.package}/bin/systemctl restart vakhta-bootstrap-pki.service vakhtad.service vakhta-relay.service
+        ${config.systemd.package}/bin/systemctl restart vakhta-bootstrap-pki.service nebula-vakhta.service vakhtad.service vakhta-relay.service
       '';
     };
   };
@@ -602,6 +677,8 @@ in
         "vakhtad.pem:/run/vakhta-pki/vakhtad/vakhtad.pem"
         "vakhtad.key:/run/vakhta-pki/vakhtad/vakhtad.key"
         "openbao.token:/run/vakhta-pki/vakhtad/openbao.token"
+        "vakhta-nebula-ca.crt:/run/vakhta-pki/vakhtad/nebula-ca.crt"
+        "vakhta-nebula-ca.key:/run/vakhta-pki/vakhtad/nebula-ca.key"
       ];
       CapabilityBoundingSet = [ "" ];
       MemoryDenyWriteExecute = true;
@@ -612,8 +689,11 @@ in
       ];
       SocketBindDeny = "any";
       SocketBindAllow = [ "tcp:8443" ];
-      # Block all direct access to the Mycelium overlay subnet.
-      IPAddressDeny = [ "10.77.0.0/24" ];
+      # Block all direct access to the Mycelium and vakhta overlay subnets.
+      IPAddressDeny = [
+        "10.77.0.0/24"
+        "${vakhtaOverlayCidr}"
+      ];
       InaccessiblePaths = lighthousePaths ++ [
         "-/var/lib/caddy"
         "-/var/lib/ntfy-sh"
@@ -672,6 +752,114 @@ in
     };
   };
 
+  # Dedicated vakhta Nebula VPN lighthouse (10.78.0.0/16, UDP 4243, nebula.vakhta),
+  # isolated from Mycelium (10.77.0.0/24, UDP 4242).
+  systemd.services.nebula-vakhta = {
+    description = "Dedicated Vakhta Nebula VPN lighthouse (nebula.vakhta)";
+    wantedBy = [ "multi-user.target" ];
+    after = [
+      "network-online.target"
+      "vakhta-bootstrap-pki.service"
+    ];
+    wants = [ "network-online.target" ];
+    requires = [ "vakhta-bootstrap-pki.service" ];
+    serviceConfig = {
+      Slice = "vakhta.slice";
+      Type = "simple";
+      User = "nebula-vakhta";
+      Group = "nebula-vakhta";
+      LoadCredential = [
+        "ca.crt:/run/vakhta-pki/nebula-vakhta/ca.crt"
+        "lighthouse.crt:/run/vakhta-pki/nebula-vakhta/lighthouse.crt"
+        "lighthouse.key:/run/vakhta-pki/nebula-vakhta/lighthouse.key"
+      ];
+      PrivateIPC = true;
+      PrivateTmp = true;
+      ProtectSystem = "strict";
+      ProtectHome = true;
+      ProtectControlGroups = true;
+      ProtectKernelLogs = true;
+      ProtectKernelModules = true;
+      ProtectKernelTunables = true;
+      DevicePolicy = "closed";
+      DeviceAllow = [ "/dev/net/tun rw" ];
+      CapabilityBoundingSet = [ "CAP_NET_ADMIN" ];
+      AmbientCapabilities = [ "CAP_NET_ADMIN" ];
+      LockPersonality = true;
+      RestrictRealtime = true;
+      RestrictNamespaces = true;
+      KeyringMode = "private";
+      SystemCallArchitectures = "native";
+      SystemCallFilter = [
+        "@system-service"
+        "~@resources"
+      ];
+      SystemCallErrorNumber = "EPERM";
+      RestrictAddressFamilies = [
+        "AF_INET"
+        "AF_NETLINK"
+        "AF_UNIX"
+      ];
+      SocketBindDeny = "any";
+      SocketBindAllow = [ "udp:${toString vakhtaNebulaPort}" ];
+      InaccessiblePaths = lighthousePaths ++ [
+        "-/var/lib/caddy"
+        "-/var/lib/ntfy-sh"
+        "-/var/lib/private"
+        "-/var/lib/vakhta-openbao"
+        "-/var/lib/vakhta-pki"
+        "-/run/vakhta-pki"
+        "-/var/lib/vakhtad"
+        "-/var/lib/postgresql"
+        "-/run/postgresql"
+      ];
+      ExecStart = "${pkgs.dev.johnrinehart.nebula}/bin/nebula -config ${nebulaVakhtaConfig}";
+      Restart = "on-failure";
+      RestartSec = "2s";
+    };
+  };
+
+  # Pure L4 TCP pass-through from dedicated vakhta Nebula overlay 10.78.0.1:8443
+  # to local vakhtad (127.0.0.1:8443). End-to-end TLS 1.3 SPIFFE mTLS terminates in vakhtad.
+  systemd.sockets.vakhtad-vakhta-proxy = {
+    description = "Vakhta Nebula L4 pass-through socket (${vakhtaOverlayAddress}:8443 -> 127.0.0.1:8443)";
+    wantedBy = [ "sockets.target" ];
+    socketConfig = {
+      ListenStream = "${vakhtaOverlayAddress}:8443";
+      FreeBind = true;
+      NoDelay = true;
+      ReusePort = false;
+    };
+  };
+
+  systemd.services.vakhtad-vakhta-proxy = {
+    description = "Vakhta Nebula L4 pass-through proxy";
+    requires = [
+      "vakhtad-vakhta-proxy.socket"
+      "vakhtad.service"
+    ];
+    after = [
+      "vakhtad-vakhta-proxy.socket"
+      "vakhtad.service"
+    ];
+    serviceConfig = commonHardening // {
+      Slice = "vakhta.slice";
+      DynamicUser = true;
+      PrivateUsers = true;
+      CapabilityBoundingSet = [ "" ];
+      MemoryDenyWriteExecute = true;
+      RestrictAddressFamilies = [ "AF_INET" ];
+      SocketBindDeny = "any";
+      IPAddressDeny = "any";
+      IPAddressAllow = [
+        "127.0.0.1/32"
+        "${vakhtaOverlayCidr}"
+      ];
+      InaccessiblePaths = lighthousePaths ++ vakhtaAndEdgePaths;
+      ExecStart = "${config.systemd.package}/lib/systemd/systemd-socket-proxyd 127.0.0.1:8443";
+    };
+  };
+
   # Public tabnet portal & blind WS-to-UDP relay in a separate DynamicUser
   # namespace with zero access to OpenBao tokens, vakhtad keys, PG, or Nebula.
   systemd.services.vakhta-relay = {
@@ -702,12 +890,14 @@ in
       MemoryDenyWriteExecute = true;
       RestrictAddressFamilies = [
         "AF_INET"
-        "AF_NETLINK"
         "AF_UNIX"
       ];
       SocketBindDeny = "any";
-      SocketBindAllow = [ "tcp:8444" ];
-      # Only reach local vakhtad (127.0.0.1:8443) and public Nebula UDP (4242).
+      SocketBindAllow = [
+        "tcp:8444"
+        "ipv4:udp"
+      ];
+      # Only reach local vakhtad (127.0.0.1:8443) and dedicated vakhta Nebula UDP (4243).
       IPAddressDeny = "any";
       IPAddressAllow = [
         "127.0.0.1/32"
@@ -833,7 +1023,10 @@ in
         "tcp:443"
         "udp:443"
       ];
-      IPAddressDeny = [ "10.77.0.0/24" ];
+      IPAddressDeny = [
+        "10.77.0.0/24"
+        "${vakhtaOverlayCidr}"
+      ];
       InaccessiblePaths = lighthousePaths ++ [
         "-/var/lib/ntfy-sh"
         "-/var/lib/private"
@@ -911,6 +1104,12 @@ in
   users.groups."nebula-mycelium".gid = nebulaMyceliumGid;
   users.users.nebula-registry.uid = nebulaRegistryUid;
   users.groups.nebula-registry.gid = nebulaRegistryGid;
+  users.users."nebula-vakhta" = {
+    isSystemUser = true;
+    uid = nebulaVakhtaUid;
+    group = "nebula-vakhta";
+  };
+  users.groups."nebula-vakhta".gid = nebulaVakhtaGid;
 
   # Kernel-enforced cross-plane loopback and overlay firewalling by socket UID.
   # Combined with per-unit cgroupv2 BPF (IPAddressDeny/SocketBindDeny), this
@@ -929,17 +1128,19 @@ in
 
         # Nebula lighthouse processes must never connect to vakhta/ntfy/PG/OpenBao.
         oifname "lo" ct state new meta skuid ${toString nebulaMyceliumUid} drop
+        oifname "lo" ct state new meta skuid ${toString nebulaVakhtaUid} ip daddr 127.0.0.0/8 drop
+        oifname "lo" ct state new meta skuid ${toString nebulaVakhtaUid} meta l4proto != udp drop
         oifname "lo" ct state new meta skuid ${toString nebulaRegistryUid} tcp dport != 2222 drop
 
         # Caddy may only connect to vakhta-relay (8444) and ntfy-sh (8445) on lo.
         oifname "lo" ct state new meta skuid ${toString caddyUid} tcp dport != { 8444, 8445 } drop
 
         # DynamicUser services (vakhtad, vakhta-relay, vakhta-openbao, ntfy-sh,
-        # vakhtad-mycelium-proxy) and Caddy/PG must never initiate new connections
-        # into the Mycelium overlay. Replies to accepted 10.77.0.1:8443 sockets
+        # vakhtad-*-proxy) and Caddy/PG must never initiate new connections
+        # into either Nebula overlay. Replies to accepted :8443 sockets
         # already matched ct state established,related above.
-        oifname "nebula.mycelium" ct state new meta skuid { ${toString caddyUid}, ${toString postgresUid} } drop
-        oifname "nebula.mycelium" ct state new meta skuid 61184-65519 drop
+        oifname { "nebula.mycelium", "nebula.vakhta" } ct state new meta skuid { ${toString caddyUid}, ${toString postgresUid} } drop
+        oifname { "nebula.mycelium", "nebula.vakhta" } ct state new meta skuid 61184-65519 drop
       }
     '';
   };

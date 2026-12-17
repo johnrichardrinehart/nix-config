@@ -35,6 +35,13 @@ in
       80
       443
     ];
+    # Dedicated vakhta Nebula VPN UDP port (Mycelium uses UDP 4242).
+    firewall.allowedUDPPorts = [
+      4243
+    ];
+    firewall.interfaces."nebula.vakhta".allowedTCPPorts = [
+      8443
+    ];
   };
 
   # Run latest mainline stable (7.3.8), which fixes CVE-2026-143532 (TCP port
