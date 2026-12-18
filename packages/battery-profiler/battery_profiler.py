@@ -21,6 +21,7 @@ import pathlib
 import re
 import signal
 import sqlite3
+import subprocess
 import sys
 import time
 from dataclasses import asdict, dataclass
@@ -650,45 +651,86 @@ class BatteryHistoryStore:
             """,
             (battery_id, prev_boot),
         ).fetchone()
-        if last_sample is None or last_sample["status"] != "Discharging":
-            return False
-
-        clean_event = self.conn.execute(
+        last_clean = self.conn.execute(
             """
-            SELECT 1 FROM events
+            SELECT ts, kind FROM events
             WHERE battery_id = ? AND boot_id = ?
-              AND kind IN ('clean_shutdown', 'hibernate_complete')
-              AND ts >= ?
+              AND kind IN ('clean_shutdown', 'hibernate_complete', 'suspend_complete')
+            ORDER BY ts DESC
             LIMIT 1
             """,
-            (battery_id, prev_boot, float(last_sample["ts"]) - 120.0),
+            (battery_id, prev_boot),
         ).fetchone()
-        if clean_event is not None:
+        last_hib_start = self.conn.execute(
+            """
+            SELECT ts, energy_wh, full_wh, voltage_v, current_a, power_w, meta_json
+            FROM events
+            WHERE battery_id = ? AND boot_id = ?
+              AND kind = 'hibernate_start'
+            ORDER BY ts DESC
+            LIMIT 1
+            """,
+            (battery_id, prev_boot),
+        ).fetchone()
+
+        hib_meta = (
+            json.loads(last_hib_start["meta_json"])
+            if (last_hib_start is not None and last_hib_start["meta_json"])
+            else {}
+        )
+        hib_status = hib_meta.get("status")
+        uncompleted_hibernate = last_hib_start is not None and (
+            last_clean is None or float(last_hib_start["ts"]) > float(last_clean["ts"])
+        )
+
+        discharging = (
+            hib_status == "Discharging"
+            if (uncompleted_hibernate and isinstance(hib_status, str))
+            else (last_sample is not None and last_sample["status"] == "Discharging")
+        )
+        if not discharging:
+            return False
+
+        if (
+            not uncompleted_hibernate
+            and last_clean is not None
+            and last_sample is not None
+            and float(last_clean["ts"]) >= float(last_sample["ts"]) - 120.0
+        ):
+            return False
+
+        use_hib_telemetry = (
+            uncompleted_hibernate
+            and last_hib_start is not None
+            and last_hib_start["energy_wh"] is not None
+            and last_hib_start["full_wh"] is not None
+            and (
+                last_sample is None
+                or float(last_hib_start["ts"]) >= float(last_sample["ts"])
+            )
+        )
+        src = last_hib_start if use_hib_telemetry else last_sample
+        if src is None:
             return False
 
         self.insert_event(
-            ts=float(last_sample["ts"]),
+            ts=float(src["ts"]),
             boot_id=prev_boot,
             battery_id=battery_id,
             kind="unclean_cutoff",
-            energy_wh=float(last_sample["energy_wh"]),
-            full_wh=float(last_sample["full_wh"]),
+            energy_wh=float(src["energy_wh"]),
+            full_wh=float(src["full_wh"]),
             voltage_v=(
-                float(last_sample["voltage_v"])
-                if last_sample["voltage_v"] is not None
-                else None
+                float(src["voltage_v"]) if src["voltage_v"] is not None else None
             ),
             current_a=(
-                float(last_sample["current_a"])
-                if last_sample["current_a"] is not None
-                else None
+                float(src["current_a"]) if src["current_a"] is not None else None
             ),
-            power_w=(
-                float(last_sample["power_w"])
-                if last_sample["power_w"] is not None
-                else None
-            ),
-            meta={"detected_on_boot": current_boot_id},
+            power_w=(float(src["power_w"]) if src["power_w"] is not None else None),
+            meta={
+                "detected_on_boot": current_boot_id,
+                "during_hibernate": uncompleted_hibernate,
+            },
         )
         return True
 
@@ -867,14 +909,16 @@ def fit_battery_model(
         eff_full_wh = _weighted_median(full_items)
 
     # 3. Learned hibernate cost.
+    # Require >= 10 s so historical sub-10 s aborted cycles recorded before
+    # hibernate_abort existed do not pull the estimate downward.
     hib_events = [e for e in events if e["kind"] == "hibernate_complete"]
     hib_dur_items = [
         (float(e["duration_s"]), _decay_weight(float(e["ts"]), ts_now))
         for e in hib_events
-        if e["duration_s"] is not None and 5.0 <= float(e["duration_s"]) <= 600.0
+        if e["duration_s"] is not None and 10.0 <= float(e["duration_s"]) <= 600.0
     ]
     hibernate_duration_s = (
-        _weighted_quantile(hib_dur_items, 0.75) if hib_dur_items else 60.0
+        _weighted_quantile(hib_dur_items, 0.85) if hib_dur_items else 60.0
     )
     hib_wh_items = [
         (float(e["energy_wh"]), _decay_weight(float(e["ts"]), ts_now))
@@ -882,7 +926,7 @@ def fit_battery_model(
         if e["energy_wh"] is not None and 0.05 <= float(e["energy_wh"]) <= 15.0
     ]
     hibernate_energy_wh = (
-        _weighted_quantile(hib_wh_items, 0.75) if hib_wh_items else 0.8
+        _weighted_quantile(hib_wh_items, 0.85) if hib_wh_items else 0.8
     )
 
     # 4. Discharging samples: fit R_int, OCV(q), typical power, and load->power model.
@@ -1434,6 +1478,28 @@ class BatteryStateEvaluator:
             else 0.0
         )
         i_ref = model.typical_power_w / v_nom if v_nom > 0 else 1.0
+        # Reserve voltage-sag current and energy needed to survive a hibernate
+        # write so 0% reflects the lowest safe hibernate entry, not idle cutoff.
+        hib_power_w = model.typical_power_w
+        if (
+            model.load_power_intercept_w is not None
+            and model.load_power_cpu_slope_w is not None
+        ):
+            hib_power_w = max(
+                hib_power_w,
+                model.load_power_intercept_w + model.load_power_cpu_slope_w,
+            )
+        if eff_full_wh > 0.0:
+            hib_power_w = min(
+                hib_power_w, max(model.typical_power_w, 0.9 * eff_full_wh)
+            )
+        i_hib = hib_power_w / v_nom if v_nom > 0.0 else i_ref
+        i_baseline = max(i_ref, i_hib)
+        est_hib_wh = (hib_power_w * model.hibernate_duration_s) / 3600.0
+        hib_reserve_wh = max(model.hibernate_energy_wh, est_hib_wh)
+        if eff_full_wh > 0.0:
+            hib_reserve_wh = min(hib_reserve_wh, 0.15 * eff_full_wh)
+        q_hib_reserve = hib_reserve_wh / eff_full_wh if eff_full_wh > 0.0 else 0.0
 
         time_to_empty_s: float | None = None
         time_to_full_s: float | None = None
@@ -1443,13 +1509,17 @@ class BatteryStateEvaluator:
         if sample.status == "Discharging":
             self._charge_anchor_energy_wh = None
             self._charge_anchor_pct = None
-            # Anchor cutoff baseline at max(typical, sustained) so light idle never
-            # invents extra % over charging, while sustained heavy load accelerates drain.
+            # Anchor cutoff baseline at max(hibernate/typical, sustained) so
+            # light idle never invents extra % over charging, while sustained
+            # heavy load accelerates drain.
             i_load = (
-                max(i_ref, i_eff) if (i_eff is not None and i_eff > 0.05) else i_ref
+                max(i_baseline, i_eff)
+                if (i_eff is not None and i_eff > 0.05)
+                else i_baseline
             )
             ocv_cut = model.v_cutoff_v + i_load * model.r_int_ohm
-            q_cut = min(0.95, _invert_curve(model.ocv_curve, ocv_cut))
+            q_cut_v = min(0.95, _invert_curve(model.ocv_curve, ocv_cut))
+            q_cut = min(0.95, q_cut_v + q_hib_reserve)
             f_e = (
                 0.0
                 if q_cut >= 0.99
@@ -1494,8 +1564,9 @@ class BatteryStateEvaluator:
                 time_to_empty_s = max(0.0, (rem_electrical_wh / p_eta) * 3600.0)
         else:
             # Charging, Full, Not charging, or Unknown.
-            ocv_cut = model.v_cutoff_v + i_ref * model.r_int_ohm
-            q_cut = min(0.95, _invert_curve(model.ocv_curve, ocv_cut))
+            ocv_cut = model.v_cutoff_v + i_baseline * model.r_int_ohm
+            q_cut_v = min(0.95, _invert_curve(model.ocv_curve, ocv_cut))
+            q_cut = min(0.95, q_cut_v + q_hib_reserve)
             cutoff_wh = q_cut * eff_full_wh
             usable_full_wh = max(0.0, eff_full_wh - cutoff_wh)
 
@@ -1829,6 +1900,78 @@ def run_daemon(args: argparse.Namespace) -> int:
     return 0
 
 
+SLEEP_UNITS: tuple[str, ...] = (
+    "systemd-hibernate.service",
+    "systemd-suspend-then-hibernate.service",
+    "systemd-hybrid-sleep.service",
+    "systemd-suspend.service",
+)
+
+
+def inspect_systemd_sleep_outcome(
+    start_mono_s: float | None,
+    *,
+    systemctl_bin: str = "systemctl",
+) -> tuple[str, str | None]:
+    """Classify the just-finished systemd sleep unit as complete or aborted."""
+    try:
+        proc = subprocess.run(
+            [
+                systemctl_bin,
+                "show",
+                "--property=Id",
+                "--property=Result",
+                "--property=ExecMainStatus",
+                "--property=ExecMainExitTimestampMonotonic",
+                *SLEEP_UNITS,
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ("hibernate_complete", None)
+
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return ("hibernate_complete", None)
+
+    best: tuple[int, str, str, int] | None = None
+    min_exit_us = (
+        int((start_mono_s - 2.0) * 1_000_000) if start_mono_s is not None else 1
+    )
+
+    for block in proc.stdout.strip().split("\n\n"):
+        fields: dict[str, str] = {}
+        for line in block.splitlines():
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            fields[k.strip()] = v.strip()
+        unit_id = fields.get("Id")
+        if not unit_id:
+            continue
+        try:
+            exit_us = int(fields.get("ExecMainExitTimestampMonotonic") or "0")
+            status = int(fields.get("ExecMainStatus") or "0")
+        except ValueError:
+            continue
+        if exit_us < min_exit_us:
+            continue
+        result = fields.get("Result") or ""
+        if best is None or exit_us > best[0]:
+            best = (exit_us, unit_id, result, status)
+
+    if best is None:
+        return ("hibernate_complete", None)
+
+    _, unit_id, result, status = best
+    succeeded = result == "success" and status == 0
+    if unit_id == "systemd-suspend.service":
+        return ("suspend_complete" if succeeded else "suspend_abort", unit_id)
+    return ("hibernate_complete" if succeeded else "hibernate_abort", unit_id)
+
+
 def cmd_record_event(args: argparse.Namespace) -> int:
     state_dir = pathlib.Path(args.state_dir)
     power_root = pathlib.Path(args.power_supply_root)
@@ -1855,7 +1998,7 @@ def cmd_record_event(args: argparse.Namespace) -> int:
                 voltage_v=sample.voltage_v,
                 current_a=sample.current_a,
                 power_w=sample.power_w,
-                meta={"monotonic_s": time.monotonic()},
+                meta={"monotonic_s": time.monotonic(), "status": sample.status},
             )
         elif kind == "hibernate-resume":
             starts = store.fetch_events(
@@ -1863,28 +2006,43 @@ def cmd_record_event(args: argparse.Namespace) -> int:
             )
             duration_s: float | None = None
             energy_delta_wh: float | None = None
+            start_mono_s: float | None = None
             if starts:
                 last = starts[-1]
                 if last["boot_id"] == boot_id:
                     meta = json.loads(last["meta_json"]) if last["meta_json"] else {}
                     start_mono = meta.get("monotonic_s")
                     if isinstance(start_mono, (int, float)):
-                        elapsed = time.monotonic() - float(start_mono)
+                        start_mono_s = float(start_mono)
+                        elapsed = time.monotonic() - start_mono_s
                         if 2.0 <= elapsed <= 600.0:
                             duration_s = elapsed
                     if last["energy_wh"] is not None:
                         delta = float(last["energy_wh"]) - sample.energy_wh
                         if delta > 0:
                             energy_delta_wh = delta
+            sleep_outcome = getattr(args, "sleep_outcome", "auto")
+            outcome_map = {
+                "complete": "hibernate_complete",
+                "abort": "hibernate_abort",
+                "suspend-complete": "suspend_complete",
+                "suspend-abort": "suspend_abort",
+            }
+            sleep_unit: str | None = None
+            if sleep_outcome in outcome_map:
+                event_kind = outcome_map[sleep_outcome]
+            else:
+                event_kind, sleep_unit = inspect_systemd_sleep_outcome(start_mono_s)
             store.insert_event(
                 ts=now,
                 boot_id=boot_id,
                 battery_id=sample.battery_id,
-                kind="hibernate_complete",
+                kind=event_kind,
                 energy_wh=energy_delta_wh,
                 full_wh=sample.full_wh,
                 voltage_v=sample.voltage_v,
                 duration_s=duration_s,
+                meta={"sleep_unit": sleep_unit} if sleep_unit else None,
             )
         elif kind == "clean-shutdown":
             store.insert_event(
@@ -1984,6 +2142,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_event.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR))
     p_event.add_argument("--power-supply-root", default=str(DEFAULT_POWER_SUPPLY_ROOT))
     p_event.add_argument("--battery", default=None)
+    p_event.add_argument(
+        "--sleep-outcome",
+        choices=["auto", "complete", "abort", "suspend-complete", "suspend-abort"],
+        default="auto",
+    )
     p_event.set_defaults(func=cmd_record_event)
 
     p_status = sub.add_parser(

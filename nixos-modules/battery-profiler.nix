@@ -101,6 +101,7 @@ in
       wantedBy = [ "sleep.target" ];
       partOf = [ "sleep.target" ];
       before = [ "sleep.target" ];
+      path = [ config.systemd.package ];
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;

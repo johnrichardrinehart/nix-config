@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import pathlib
+import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 import battery_profiler as mod
 
@@ -833,6 +835,231 @@ class BatteryProfilerModelTest(unittest.TestCase):
                 self.assertIsNone(st_full["charge_anchor_energy_wh"])
             finally:
                 store.close()
+
+    def test_inspect_systemd_sleep_outcome_distinguishes_abort_and_suspend(
+        self,
+    ) -> None:
+        failed_hib = (
+            "Id=systemd-hibernate.service\n"
+            "Result=exit-code\n"
+            "ExecMainStatus=1\n"
+            "ExecMainExitTimestampMonotonic=172086500000\n\n"
+            "Id=systemd-suspend.service\n"
+            "Result=success\n"
+            "ExecMainStatus=0\n"
+            "ExecMainExitTimestampMonotonic=0\n"
+        )
+        with mock.patch.object(
+            mod.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(
+                [], 0, stdout=failed_hib, stderr=""
+            ),
+        ):
+            self.assertEqual(
+                mod.inspect_systemd_sleep_outcome(172080.0),
+                ("hibernate_abort", "systemd-hibernate.service"),
+            )
+
+        ok_suspend = (
+            "Id=systemd-hibernate.service\n"
+            "Result=exit-code\n"
+            "ExecMainStatus=1\n"
+            "ExecMainExitTimestampMonotonic=100000000000\n\n"
+            "Id=systemd-suspend.service\n"
+            "Result=success\n"
+            "ExecMainStatus=0\n"
+            "ExecMainExitTimestampMonotonic=172100000000\n"
+        )
+        with mock.patch.object(
+            mod.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(
+                [], 0, stdout=ok_suspend, stderr=""
+            ),
+        ):
+            self.assertEqual(
+                mod.inspect_systemd_sleep_outcome(172095.0),
+                ("suspend_complete", "systemd-suspend.service"),
+            )
+
+    def test_aborted_hibernate_does_not_mask_cutoff_or_poison_duration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = mod.BatteryHistoryStore(pathlib.Path(tmp) / "history.db")
+            try:
+                now = 1_797_571_200.0
+                store.set_meta("last_boot_id:NVT-Framewo-0196", "boot-old")
+                # Real prior hibernates (~30-45 s, ~0.6-0.9 Wh)
+                for idx, (dur, wh) in enumerate(
+                    [(30.0, 0.6), (42.0, 0.9), (36.0, 0.7)]
+                ):
+                    store.insert_event(
+                        ts=now - 7200 + idx * 100,
+                        boot_id="boot-old",
+                        battery_id="NVT-Framewo-0196",
+                        kind="hibernate_complete",
+                        energy_wh=wh,
+                        full_wh=40.0,
+                        voltage_v=14.5,
+                        duration_s=dur,
+                    )
+                # Aborted hibernates + legacy sub-10s bogus complete right before crash
+                store.insert_event(
+                    ts=now - 50,
+                    boot_id="boot-old",
+                    battery_id="NVT-Framewo-0196",
+                    kind="hibernate_complete",
+                    energy_wh=0.05,
+                    full_wh=40.0,
+                    voltage_v=13.4,
+                    duration_s=8.9,
+                )
+                store.insert_event(
+                    ts=now - 45,
+                    boot_id="boot-old",
+                    battery_id="NVT-Framewo-0196",
+                    kind="hibernate_abort",
+                    energy_wh=0.05,
+                    full_wh=40.0,
+                    voltage_v=13.4,
+                    duration_s=9.0,
+                )
+                # Last periodic sample at T-18s
+                store.insert_sample(
+                    make_sample(
+                        ts=now - 18,
+                        boot_id="boot-old",
+                        status="Discharging",
+                        energy_wh=4.56,
+                        full_wh=40.0,
+                        voltage_v=12.104,
+                        current_a=2.85,
+                        power_w=34.4,
+                    )
+                )
+                # Final hibernate_start at T-10s that died mid-write (newer than hibernate_complete)
+                store.insert_event(
+                    ts=now - 10,
+                    boot_id="boot-old",
+                    battery_id="NVT-Framewo-0196",
+                    kind="hibernate_start",
+                    energy_wh=4.48,
+                    full_wh=40.0,
+                    voltage_v=12.059,
+                    current_a=2.89,
+                    power_w=34.8,
+                    meta={"monotonic_s": 172132.3, "status": "Discharging"},
+                )
+
+                detected = store.detect_previous_boot_cutoff(
+                    "NVT-Framewo-0196", "boot-new"
+                )
+                self.assertTrue(detected)
+
+                cutoffs = store.fetch_events("NVT-Framewo-0196", kind="unclean_cutoff")
+                self.assertEqual(len(cutoffs), 1)
+                self.assertAlmostEqual(float(cutoffs[0]["voltage_v"]), 12.059, places=3)
+                self.assertAlmostEqual(float(cutoffs[0]["energy_wh"]), 4.48, places=2)
+                self.assertTrue(json.loads(cutoffs[0]["meta_json"])["during_hibernate"])
+
+                model = mod.fit_battery_model(
+                    store, make_sample(ts=now, boot_id="boot-new"), now=now
+                )
+                self.assertEqual(model.cutoff_events, 1)
+                self.assertGreater(model.v_cutoff_v, 12.06)
+                self.assertGreaterEqual(model.hibernate_duration_s, 36.0)
+            finally:
+                store.close()
+
+    def test_hibernate_start_while_charging_not_flagged_as_discharging_cutoff(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = mod.BatteryHistoryStore(pathlib.Path(tmp) / "history.db")
+            try:
+                now = 1_797_571_200.0
+                store.set_meta("last_boot_id:NVT-Framewo-0196", "boot-old")
+                store.insert_sample(
+                    make_sample(
+                        ts=now - 20,
+                        boot_id="boot-old",
+                        status="Discharging",
+                        energy_wh=20.0,
+                        full_wh=40.0,
+                        voltage_v=15.0,
+                        power_w=15.0,
+                    )
+                )
+                store.insert_event(
+                    ts=now - 5,
+                    boot_id="boot-old",
+                    battery_id="NVT-Framewo-0196",
+                    kind="hibernate_start",
+                    energy_wh=20.0,
+                    full_wh=40.0,
+                    voltage_v=17.0,
+                    current_a=2.0,
+                    power_w=34.0,
+                    meta={"monotonic_s": 1000.0, "status": "Charging"},
+                )
+                self.assertFalse(
+                    store.detect_previous_boot_cutoff("NVT-Framewo-0196", "boot-new")
+                )
+            finally:
+                store.close()
+
+    def test_hibernate_reserve_reduces_low_soc_idle_headroom_for_high_rint_pack(
+        self,
+    ) -> None:
+        model = mod.LearnedBatteryModel(
+            battery_id="NVT-Framewo-0196",
+            cell_count=4,
+            v_cutoff_v=12.18,
+            r_int_ohm=0.735,
+            ocv_curve=[
+                [0.0, 12.18],
+                [0.15, 14.69],
+                [0.25, 14.85],
+                [0.55, 15.56],
+                [0.85, 16.40],
+                [1.0, 16.87],
+            ],
+            typical_power_w=18.0,
+            v_chg_max_v=17.39,
+            v_ocv_full_v=16.87,
+            i_term_a=0.05,
+            effective_full_wh=40.0,
+            load_power_intercept_w=12.8,
+            load_power_cpu_slope_w=18.0,
+            charge_power_bins=[],
+            discharge_wh_scale_bins=[],
+            charge_wh_scale_bins=[],
+            hibernate_duration_s=45.0,
+            hibernate_energy_wh=0.80,
+            sample_count=5000,
+            discharge_sample_count=2500,
+            charge_sample_count=2500,
+            cutoff_events=1,
+            charge_complete_events=5,
+            confidence="high",
+        )
+        # Reproduces Dec 13 lid-close scenario: 18% raw (7.39 Wh) at light 16 W idle.
+        # Cutoff must reserve both hibernate sag current and hibernate write energy.
+        ev = mod.BatteryStateEvaluator()
+        st = ev.evaluate(
+            make_sample(
+                ts=1_797_571_200.0,
+                status="Discharging",
+                energy_wh=7.39,
+                full_wh=40.0,
+                voltage_v=14.03,
+                current_a=1.14,
+                power_w=16.0,
+            ),
+            model,
+        )
+        self.assertGreater(st["cutoff_energy_wh"], 4.0)
+        self.assertLess(st["effective_percent"], 10.0)
 
 
 if __name__ == "__main__":
