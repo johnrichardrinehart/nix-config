@@ -24,7 +24,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 SCHEMA_VERSION = 1
@@ -105,6 +105,7 @@ class LearnedBatteryModel:
     cutoff_events: int
     charge_complete_events: int
     confidence: str
+    r_int_bins: list[list[float]] = field(default_factory=list)
 
 
 def _read_text(path: pathlib.Path) -> str | None:
@@ -406,6 +407,64 @@ def _weighted_quantile(items: list[tuple[float, float]], q: float) -> float:
         if acc >= target:
             return val
     return ordered[-1][0]
+
+
+def _interp_curve(curve: list[list[float]], x: float) -> float:
+    """Evaluate a piecewise-linear curve [(x, y), ...] with endpoint clamping."""
+    if not curve:
+        return 0.0
+    if x <= curve[0][0]:
+        return curve[0][1]
+    if x >= curve[-1][0]:
+        return curve[-1][1]
+    for idx in range(len(curve) - 1):
+        x0, y0 = curve[idx]
+        x1, y1 = curve[idx + 1]
+        if x0 <= x <= x1:
+            if x1 <= x0:
+                return y0
+            return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+    return curve[-1][1]
+
+
+def _r_int_at(r_int_bins: list[list[float]], q: float, fallback: float) -> float:
+    """Return learned internal resistance (ohm) at charge fraction q."""
+    if not r_int_bins:
+        return fallback
+    return _interp_curve(r_int_bins, max(0.0, min(1.0, q)))
+
+
+def _find_voltage_cutoff_soc(
+    ocv_curve: list[list[float]],
+    r_int_bins: list[list[float]],
+    fallback_r_int: float,
+    v_cutoff_v: float,
+    i_load: float,
+) -> float:
+    """Find the highest SoC where OCV(q) - i_load * R_int(q) <= v_cutoff_v."""
+    if not ocv_curve:
+        return 0.0
+    if not r_int_bins:
+        return _invert_curve(ocv_curve, v_cutoff_v + i_load * fallback_r_int)
+    qs = sorted(
+        {0.0, 1.0}
+        | {float(p[0]) for p in ocv_curve}
+        | {float(p[0]) for p in r_int_bins}
+    )
+    loaded = [
+        (q, _interp_curve(ocv_curve, q) - i_load * _r_int_at(r_int_bins, q, fallback_r_int))
+        for q in qs
+    ]
+    if loaded[-1][1] <= v_cutoff_v:
+        return 1.0
+    if all(v > v_cutoff_v for _, v in loaded):
+        return 0.0
+    for idx in range(len(loaded) - 2, -1, -1):
+        q0, v0 = loaded[idx]
+        q1, v1 = loaded[idx + 1]
+        if v0 <= v_cutoff_v < v1:
+            return q0 + (q1 - q0) * (v_cutoff_v - v0) / (v1 - v0)
+    return 0.0
 
 
 def _invert_curve(curve: list[list[float]], y_target: float) -> float:
@@ -929,8 +988,8 @@ def fit_battery_model(
         _weighted_quantile(hib_wh_items, 0.85) if hib_wh_items else 0.8
     )
 
-    # 4. Discharging samples: fit R_int, OCV(q), typical power, and load->power model.
-    discharge_bins: dict[int, list[tuple[float, float, float]]] = {}
+    # 4. Discharging samples: fit R_int(q), OCV(q), typical power, and load->power model.
+    discharge_bins: dict[int, list[tuple[float, float, float, float]]] = {}
     discharge_powers: list[tuple[float, float]] = []
     load_power_pts: list[tuple[float, float, float]] = []
     discharge_count = 0
@@ -974,7 +1033,7 @@ def fit_battery_model(
                 and i_a >= 0.05
             ):
                 b = min(9, int(q * 10))
-                discharge_bins.setdefault(b, []).append((i_a, v, w))
+                discharge_bins.setdefault(b, []).append((q, i_a, v, w))
             if p_w is not None and p_w >= 3.0:
                 if prev_discharge is not None:
                     prev_ts, prev_e, prev_f, prev_p = prev_discharge
@@ -1017,22 +1076,36 @@ def fit_battery_model(
             prev_discharge = None
             prev_charge = None
 
-    # Weighted OLS per discharge bin to learn R_int.
+    # Fit R_int per 10% SoC bin using 2D weighted OLS (controlling for within-bin
+    # OCV slope dOCV/dq) with fallback to 1D OLS when q and I are collinear.
+    bin_r_raw: dict[int, tuple[float, float]] = {}
     r_estimates: list[tuple[float, float]] = []
-    for pts in discharge_bins.values():
+    for b, pts in sorted(discharge_bins.items()):
         if len(pts) < 8:
             continue
-        sum_w = sum(w for _, _, w in pts)
+        sum_w = sum(w for _, _, _, w in pts)
         if sum_w <= 0:
             continue
-        mi = sum(i * w for i, _, w in pts) / sum_w
-        mv = sum(v * w for _, v, w in pts) / sum_w
-        sii = sum(w * (i - mi) ** 2 for i, _, w in pts)
-        siv = sum(w * (i - mi) * (v - mv) for i, v, w in pts)
-        if sii > 0.05:
+        mq = sum(q_pt * w for q_pt, _, _, w in pts) / sum_w
+        mi = sum(i * w for _, i, _, w in pts) / sum_w
+        mv = sum(v * w for _, _, v, w in pts) / sum_w
+        sii = sum(w * (i - mi) ** 2 for _, i, _, w in pts)
+        if sii <= 0.05:
+            continue
+        sqq = sum(w * (q_pt - mq) ** 2 for q_pt, _, _, w in pts)
+        siq = sum(w * (i - mi) * (q_pt - mq) for q_pt, i, _, w in pts)
+        siv = sum(w * (i - mi) * (v - mv) for _, i, v, w in pts)
+        sqv = sum(w * (q_pt - mq) * (v - mv) for q_pt, _, v, w in pts)
+        det = sii * sqq - siq * siq
+        if sqq > 1e-6 and det > 0.05 * sii * sqq:
+            r_bin = -(sqq * siv - siq * sqv) / det
+            eff_sii = det / sqq
+        else:
             r_bin = -siv / sii
-            if 0.02 <= r_bin <= 2.5:
-                r_estimates.append((r_bin, sii))
+            eff_sii = sii
+        if 0.02 <= r_bin <= 2.5:
+            bin_r_raw[b] = (r_bin, eff_sii)
+            r_estimates.append((r_bin, eff_sii))
 
     if r_estimates:
         r_int_ohm = sum(r * wt for r, wt in r_estimates) / sum(
@@ -1041,18 +1114,30 @@ def fit_battery_model(
     else:
         r_int_ohm = 0.04 * cell_count
 
-    # Fit OCV(q) curve using learned R_int across populated discharge bins.
+    # Shrink sparse bins slightly toward global r_int_ohm to damp noise.
+    r_prior_sii = 1.0
+    r_int_bins: list[list[float]] = [
+        [
+            round((b + 0.5) / 10.0, 3),
+            round((wt * r_bin + r_prior_sii * r_int_ohm) / (wt + r_prior_sii), 4),
+        ]
+        for b, (r_bin, wt) in sorted(bin_r_raw.items())
+    ]
+
+    # Fit OCV(q) curve using learned R_int(q) across populated discharge bins.
     raw_ocv_pts: list[tuple[float, float]] = []
     for b in sorted(discharge_bins):
         pts = discharge_bins[b]
         if len(pts) < 5:
             continue
-        sum_w = sum(w for _, _, w in pts)
+        sum_w = sum(w for _, _, _, w in pts)
         if sum_w <= 0:
             continue
-        ocv = sum(w * (v + i * r_int_ohm) for i, v, w in pts) / sum_w
+        q_mid = (b + 0.5) / 10.0
+        r_b = _r_int_at(r_int_bins, q_mid, r_int_ohm)
+        ocv = sum(w * (v + i * r_b) for _, i, v, w in pts) / sum_w
         if v_cut < ocv <= 4.35 * cell_count:
-            raw_ocv_pts.append(((b + 0.5) / 10.0, ocv))
+            raw_ocv_pts.append((q_mid, ocv))
 
     if len(raw_ocv_pts) >= 3:
         v_ocv_full = max(raw_ocv_pts[-1][1] + 0.05, 4.15 * cell_count)
@@ -1179,6 +1264,7 @@ def fit_battery_model(
         cutoff_events=len(cutoff_events),
         charge_complete_events=len(charge_complete_events),
         confidence=confidence,
+        r_int_bins=r_int_bins,
     )
 
 
@@ -1517,8 +1603,16 @@ class BatteryStateEvaluator:
                 if (i_eff is not None and i_eff > 0.05)
                 else i_baseline
             )
-            ocv_cut = model.v_cutoff_v + i_load * model.r_int_ohm
-            q_cut_v = min(0.95, _invert_curve(model.ocv_curve, ocv_cut))
+            q_cut_v = min(
+                0.95,
+                _find_voltage_cutoff_soc(
+                    model.ocv_curve,
+                    model.r_int_bins,
+                    model.r_int_ohm,
+                    model.v_cutoff_v,
+                    i_load,
+                ),
+            )
             q_cut = min(0.95, q_cut_v + q_hib_reserve)
             f_e = (
                 0.0
@@ -1564,8 +1658,16 @@ class BatteryStateEvaluator:
                 time_to_empty_s = max(0.0, (rem_electrical_wh / p_eta) * 3600.0)
         else:
             # Charging, Full, Not charging, or Unknown.
-            ocv_cut = model.v_cutoff_v + i_baseline * model.r_int_ohm
-            q_cut_v = min(0.95, _invert_curve(model.ocv_curve, ocv_cut))
+            q_cut_v = min(
+                0.95,
+                _find_voltage_cutoff_soc(
+                    model.ocv_curve,
+                    model.r_int_bins,
+                    model.r_int_ohm,
+                    model.v_cutoff_v,
+                    i_baseline,
+                ),
+            )
             q_cut = min(0.95, q_cut_v + q_hib_reserve)
             cutoff_wh = q_cut * eff_full_wh
             usable_full_wh = max(0.0, eff_full_wh - cutoff_wh)
@@ -1685,6 +1787,7 @@ class BatteryStateEvaluator:
                         charge_elapsed_s=charge_elapsed_s,
                     )
 
+        r_int_current_ohm = _r_int_at(model.r_int_bins, q_e, model.r_int_ohm)
         effective_pct = max(0.0, min(100.0, effective_pct))
         self._last_pct = effective_pct
         self._last_status = sample.status
@@ -1715,6 +1818,7 @@ class BatteryStateEvaluator:
             "cutoff_energy_wh": round(cutoff_wh, 3),
             "usable_energy_wh": round(usable_wh, 3),
             "usable_full_wh": round(usable_full_wh, 3),
+            "r_int_current_ohm": round(r_int_current_ohm, 4),
             "charge_anchor_energy_wh": (
                 round(self._charge_anchor_energy_wh, 3)
                 if self._charge_anchor_energy_wh is not None
@@ -2102,12 +2206,21 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(
             f"Time to 100%:   {eta_s / 60.0:.1f} min (at {target.strftime('%H:%M %Z')})"
         )
+    r_now = data.get("r_int_current_ohm")
+    r_now_suffix = f" (now {r_now} ohm)" if r_now is not None else ""
     print(
-        f"Learned model:  {m.get('cell_count')}S, R_int={m.get('r_int_ohm')} ohm, "
+        f"Learned model:  {m.get('cell_count')}S, R_int={m.get('r_int_ohm')} ohm{r_now_suffix}, "
         f"V_cut={m.get('v_cutoff_v')} V, V_ocv_full={m.get('v_ocv_full_v')} V, "
         f"I_term={m.get('i_term_a')} A, samples={m.get('sample_count')} "
         f"({m.get('confidence')})"
     )
+    r_bins = m.get("r_int_bins")
+    if isinstance(r_bins, list) and r_bins:
+        bin_str = ", ".join(
+            f"{int(round(float(q) * 100))}%={float(r):.3f}"
+            for q, r in r_bins
+        )
+        print(f"R_int(SoC):     {bin_str} ohm")
     return 0
 
 

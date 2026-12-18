@@ -1061,6 +1061,143 @@ class BatteryProfilerModelTest(unittest.TestCase):
         self.assertGreater(st["cutoff_energy_wh"], 4.0)
         self.assertLess(st["effective_percent"], 10.0)
 
+    def test_learns_soc_dependent_r_int_curve_separating_ocv_slope(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = mod.BatteryHistoryStore(pathlib.Path(tmp) / "history.db")
+            try:
+                now = 1_797_600_000.0
+                full_wh = 40.0
+
+                def true_ocv(q: float) -> float:
+                    return 12.0 + 4.8 * q
+
+                def true_r(q: float) -> float:
+                    if q < 0.25:
+                        return 1.10
+                    if q < 0.75:
+                        return 0.55
+                    return 0.85
+
+                ts = now - 3600.0
+                # Populate low, mid, and high SoC bins with varied current and q.
+                for b_start in (0.10, 0.40, 0.50, 0.80, 0.90):
+                    for step in range(24):
+                        q = b_start + 0.004 * (step % 20) + 0.005
+                        current = 0.6 + 0.4 * (step % 5)
+                        voltage = true_ocv(q) - current * true_r(q)
+                        ts += 10.0
+                        store.insert_sample(
+                            make_sample(
+                                ts=ts,
+                                status="Discharging",
+                                energy_wh=q * full_wh,
+                                full_wh=full_wh,
+                                voltage_v=voltage,
+                                current_a=current,
+                                power_w=voltage * current,
+                            )
+                        )
+
+                latest = make_sample(
+                    ts=now,
+                    status="Discharging",
+                    energy_wh=20.0,
+                    full_wh=full_wh,
+                    voltage_v=14.0,
+                    current_a=1.0,
+                    power_w=14.0,
+                )
+                model = mod.fit_battery_model(store, latest, now=now)
+                self.assertGreaterEqual(len(model.r_int_bins), 5)
+                r_low = mod._r_int_at(model.r_int_bins, 0.15, model.r_int_ohm)
+                r_mid = mod._r_int_at(model.r_int_bins, 0.55, model.r_int_ohm)
+                r_high = mod._r_int_at(model.r_int_bins, 0.95, model.r_int_ohm)
+                self.assertAlmostEqual(r_low, 1.10, delta=0.08)
+                self.assertAlmostEqual(r_mid, 0.55, delta=0.05)
+                self.assertAlmostEqual(r_high, 0.85, delta=0.06)
+                self.assertGreater(r_low, r_mid + 0.35)
+            finally:
+                store.close()
+
+    def test_soc_dependent_r_int_raises_low_soc_cutoff_and_tracks_current_rint(
+        self,
+    ) -> None:
+        base_kwargs = dict(
+            battery_id="NVT-Framewo-0196",
+            cell_count=4,
+            v_cutoff_v=12.0,
+            r_int_ohm=0.70,
+            ocv_curve=[
+                [0.0, 12.0],
+                [0.15, 14.7],
+                [0.55, 15.5],
+                [0.95, 16.8],
+                [1.0, 16.9],
+            ],
+            typical_power_w=18.0,
+            v_chg_max_v=17.4,
+            v_ocv_full_v=16.9,
+            i_term_a=0.05,
+            effective_full_wh=40.0,
+            load_power_intercept_w=12.8,
+            load_power_cpu_slope_w=12.8,
+            charge_power_bins=[],
+            discharge_wh_scale_bins=[],
+            charge_wh_scale_bins=[],
+            hibernate_duration_s=30.0,
+            hibernate_energy_wh=0.60,
+            sample_count=5000,
+            discharge_sample_count=2500,
+            charge_sample_count=2500,
+            cutoff_events=1,
+            charge_complete_events=5,
+            confidence="high",
+        )
+        flat_model = mod.LearnedBatteryModel(**base_kwargs)
+        soc_model = mod.LearnedBatteryModel(
+            **base_kwargs,
+            r_int_bins=[[0.15, 1.05], [0.55, 0.65], [0.95, 0.85]],
+        )
+
+        # Cutoff SoC must be monotonically non-decreasing in current.
+        q_prev = 0.0
+        for amps in (0.5, 1.0, 1.5, 2.0, 3.0):
+            q_now = mod._find_voltage_cutoff_soc(
+                soc_model.ocv_curve,
+                soc_model.r_int_bins,
+                soc_model.r_int_ohm,
+                soc_model.v_cutoff_v,
+                amps,
+            )
+            self.assertGreaterEqual(q_now, q_prev)
+            q_prev = q_now
+
+        sample_low = make_sample(
+            ts=1_797_600_000.0,
+            status="Discharging",
+            energy_wh=6.0,
+            full_wh=40.0,
+            voltage_v=13.5,
+            current_a=1.2,
+            power_w=16.2,
+        )
+        st_flat = mod.BatteryStateEvaluator().evaluate(sample_low, flat_model)
+        st_soc = mod.BatteryStateEvaluator().evaluate(sample_low, soc_model)
+        self.assertGreater(st_soc["cutoff_energy_wh"], st_flat["cutoff_energy_wh"] + 0.5)
+        self.assertAlmostEqual(st_soc["r_int_current_ohm"], 1.05, places=3)
+
+        sample_mid = make_sample(
+            ts=1_797_600_010.0,
+            status="Discharging",
+            energy_wh=22.0,
+            full_wh=40.0,
+            voltage_v=14.8,
+            current_a=1.1,
+            power_w=16.3,
+        )
+        st_mid = mod.BatteryStateEvaluator().evaluate(sample_mid, soc_model)
+        self.assertAlmostEqual(st_mid["r_int_current_ohm"], 0.65, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()
