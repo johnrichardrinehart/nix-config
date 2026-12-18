@@ -26,7 +26,7 @@
     normalIntervalSeconds = 30;
     elevatedIntervalSeconds = 5;
     countdownIntervalSeconds = 1;
-    elevatedThresholdSeconds = 300;
+    elevatedThresholdSeconds = 420;
     countdownThresholdSeconds = null;
     percentMargin = 5;
     powerSmoothingWindowSeconds = 20;
@@ -41,6 +41,14 @@
     cancelConfirmSeconds = 5;
     notifyOnCancel = true;
     notifications = [
+      {
+        secondsBeforeAction = 300;
+        urgency = "low";
+        timeoutMs = 15000;
+        title = null;
+        message = null;
+        playTone = false;
+      }
       {
         secondsBeforeAction = 180;
         urgency = "low";

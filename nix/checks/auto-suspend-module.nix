@@ -289,13 +289,14 @@ assert evaluated.config.services.upower.percentageLow == 20;
 assert evaluated.config.services.upower.percentageCritical == 10;
 assert evaluated.config.services.upower.percentageAction == 5;
 assert evaluated.config.services.upower.criticalPowerAction == "Hibernate";
-# Default countdown spans 180s..5s with elevating priority and enabled hibernate tone.
+# Default countdown spans 300s..5s with elevating priority and enabled hibernate tone.
 assert defaultAutoSuspendCfg.countdown.enable;
-assert builtins.length defaultAutoSuspendCfg.countdown.notifications == 6;
-assert (builtins.head defaultAutoSuspendCfg.countdown.notifications).secondsBeforeAction == 180;
+assert builtins.length defaultAutoSuspendCfg.countdown.notifications == 7;
+assert (builtins.head defaultAutoSuspendCfg.countdown.notifications).secondsBeforeAction == 300;
 assert (builtins.head defaultAutoSuspendCfg.countdown.notifications).urgency == "low";
 assert (lib.last defaultAutoSuspendCfg.countdown.notifications).secondsBeforeAction == 5;
 assert (lib.last defaultAutoSuspendCfg.countdown.notifications).urgency == "critical";
+assert defaultAutoSuspendCfg.polling.elevatedThresholdSeconds == 420;
 assert defaultAutoSuspendCfg.hibernateTone.enable;
 assert defaultAutoSuspendCfg.hibernateTone.volume == 0.5;
 assert defaultAutoSuspendCfg.hibernateTone.forceSpeakers;
@@ -555,7 +556,7 @@ pkgs.runCommand "auto-suspend-module" { } ''
     refute grep -q '^systemctl ' "$TEST_LOG"
     grep -F 'Suspend canceled because the session was unlocked' "$TEST_LOG"
 
-    # End-to-end adaptive polling, 180s..5s escalating countdown, and hibernate tone.
+    # End-to-end adaptive polling, 300s..5s escalating countdown, and hibernate tone.
     reset_test
     export AUTO_SUSPEND_PROFILE_STATE_FILE="$TMPDIR/missing-profile.json"
     export TEST_POWER_MODE=discharging TEST_PERCENT=50 TEST_ENERGY=20.0 TEST_ENERGY_FULL=40.0 TEST_ENERGY_RATE=10.0 TEST_VOLTAGE=15.0 TEST_PRINT_NOTIFY_ID=1
@@ -563,58 +564,65 @@ pkgs.runCommand "auto-suspend-module" { } ''
     ${checkBatteryCountdownScript}
     test "$(cat "$AUTO_SUSPEND_RUNTIME_DIR/next-poll-seconds")" = 30
 
-    # Heavy draw projects hibernate within 300s (18% = 7.2 Wh at 45 W -> 256s to 10% = 4.0 Wh) -> polling accelerates to 5s.
-    export TEST_PERCENT=18 TEST_ENERGY=7.2 TEST_ENERGY_RATE=45.0 AUTO_SUSPEND_NOW=10005
+    # Heavy draw projects hibernate within 420s (19% = 7.6 Wh at 36 W -> 360s to 10% = 4.0 Wh) -> polling accelerates to 5s.
+    export TEST_PERCENT=19 TEST_ENERGY=7.6 TEST_ENERGY_RATE=36.0 AUTO_SUSPEND_NOW=10005
     ${checkBatteryCountdownScript}
     test "$(cat "$AUTO_SUSPEND_RUNTIME_DIR/next-poll-seconds")" = 5
 
-    # Crossing hibernateLevel (9% <= 10%, above 4% emergency) starts a 180s countdown.
+    # Crossing hibernateLevel (9% <= 10%, above 4% emergency) starts a 300s countdown.
     : > "$TEST_LOG"
     export TEST_PERCENT=9 TEST_ENERGY=3.6 TEST_ENERGY_RATE=30.0 AUTO_SUSPEND_NOW=10100
     ${checkBatteryCountdownScript}
     test "$(cat "$AUTO_SUSPEND_RUNTIME_DIR/next-poll-seconds")" = 1
-    grep -F 'notify Preemptive Hibernate in 3m' "$TEST_LOG" | grep -F 'low 15000'
+    grep -F 'notify Preemptive Hibernate in 5m' "$TEST_LOG" | grep -F 'low 15000'
     refute grep -q '^systemctl hibernate' "$TEST_LOG"
     refute grep -q '^tone ' "$TEST_LOG"
 
+    # 180s remaining -> low urgency, replaces previous notification ID 42.
+    : > "$TEST_LOG"
+    export AUTO_SUSPEND_NOW=10220
+    ${checkBatteryCountdownScript}
+    grep -F 'notify Preemptive Hibernate in 3m' "$TEST_LOG" | grep -F 'low 15000 42'
+    refute grep -q '^systemctl hibernate' "$TEST_LOG"
+
     # 120s remaining -> low urgency, replaces previous notification ID 42.
     : > "$TEST_LOG"
-    export AUTO_SUSPEND_NOW=10160
+    export AUTO_SUSPEND_NOW=10280
     ${checkBatteryCountdownScript}
     grep -F 'notify Preemptive Hibernate in 2m' "$TEST_LOG" | grep -F 'low 15000 42'
     refute grep -q '^systemctl hibernate' "$TEST_LOG"
 
     # 60s remaining -> normal urgency, replaces previous notification ID 42.
     : > "$TEST_LOG"
-    export AUTO_SUSPEND_NOW=10220
+    export AUTO_SUSPEND_NOW=10340
     ${checkBatteryCountdownScript}
     grep -F 'notify Preemptive Hibernate in 1m' "$TEST_LOG" | grep -F 'normal 15000 42'
     refute grep -q '^systemctl hibernate' "$TEST_LOG"
 
     # 30s remaining -> normal urgency, replaces previous notification ID 42.
     : > "$TEST_LOG"
-    export AUTO_SUSPEND_NOW=10250
+    export AUTO_SUSPEND_NOW=10370
     ${checkBatteryCountdownScript}
     grep -F 'notify Preemptive Hibernate in 30s' "$TEST_LOG" | grep -F 'normal 15000 42'
     refute grep -q '^systemctl hibernate' "$TEST_LOG"
 
     # 15s remaining -> normal urgency, 12000ms duration.
     : > "$TEST_LOG"
-    export AUTO_SUSPEND_NOW=10265
+    export AUTO_SUSPEND_NOW=10385
     ${checkBatteryCountdownScript}
     grep -F 'notify Preemptive Hibernate Imminent (15s)' "$TEST_LOG" | grep -F 'normal 12000 42'
     refute grep -q '^systemctl hibernate' "$TEST_LOG"
 
     # 5s remaining -> critical urgency, persistent (0ms).
     : > "$TEST_LOG"
-    export AUTO_SUSPEND_NOW=10275
+    export AUTO_SUSPEND_NOW=10395
     ${checkBatteryCountdownScript}
     grep -F 'notify Hibernating in 5s' "$TEST_LOG" | grep -F 'critical 0 42'
     refute grep -q '^systemctl hibernate' "$TEST_LOG"
 
     # 0s remaining -> plays hibernate clip at configured volume, then hibernates.
     : > "$TEST_LOG"
-    export AUTO_SUSPEND_NOW=10280
+    export AUTO_SUSPEND_NOW=10400
     ${checkBatteryCountdownScript}
     grep -Fx 'tone /fake/goodbye-sweet-love.ogg 0.850' "$TEST_LOG"
     grep -Fx 'systemctl hibernate' "$TEST_LOG"

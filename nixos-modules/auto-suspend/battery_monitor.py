@@ -247,7 +247,7 @@ class AutoSuspendController:
         self.poll_normal = int(poll.get("normalIntervalSeconds", 30))
         self.poll_elevated = int(poll.get("elevatedIntervalSeconds", 5))
         self.poll_countdown = int(poll.get("countdownIntervalSeconds", 1))
-        self.poll_elevated_threshold = float(poll.get("elevatedThresholdSeconds", 300))
+        self.poll_elevated_threshold = float(poll.get("elevatedThresholdSeconds", 420))
         self.poll_percent_margin = float(poll.get("percentMargin", 5.0))
         self.power_smoothing_window = int(poll.get("powerSmoothingWindowSeconds", 20))
         self.min_power_sustained_seconds = int(poll.get("minPowerSustainedSeconds", 15))

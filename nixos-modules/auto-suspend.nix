@@ -384,7 +384,7 @@ in
 
       elevatedThresholdSeconds = lib.mkOption {
         type = lib.types.ints.positive;
-        default = 300;
+        default = 420;
         description = ''
           Projected seconds until hibernate at or below which polling switches
           to `elevatedIntervalSeconds`.
@@ -537,6 +537,11 @@ in
           }
         );
         default = [
+          {
+            secondsBeforeAction = 300;
+            urgency = "low";
+            timeoutMs = 15000;
+          }
           {
             secondsBeforeAction = 180;
             urgency = "low";
