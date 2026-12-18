@@ -552,6 +552,26 @@ in
     users.users.${primaryUser}.extraGroups = [ "seat" ];
 
     services.greetd.enable = true;
+    # Stop fprintd after systemd-sleep freezes user.slice so hyprlock and
+    # pam-biometrics cannot keep the USB fingerprint sensor active across
+    # device freeze (prevents usb_dev_freeze -EBUSY aborts and post-resume
+    # libusb -99 / fprintd deadlocks). D-Bus reactivates fprintd on wake.
+    environment.etc."systemd/system-sleep/fprintd-quiesce" = lib.mkIf cfg.fingerprint.enable {
+      source = pkgs.writeShellScript "fprintd-quiesce" ''
+        set -u
+        [ "''${1:-}" = "pre" ] || exit 0
+        systemctl="${config.systemd.package}/bin/systemctl"
+        if "$systemctl" is-active --quiet fprintd.service; then
+          ${pkgs.coreutils}/bin/timeout 3 "$systemctl" stop fprintd.service 2>/dev/null \
+            || "$systemctl" kill --signal=SIGKILL fprintd.service 2>/dev/null \
+            || true
+          # Allow hub_wq to drain any final USB port-change event before freeze.
+          ${pkgs.coreutils}/bin/sleep 0.1
+        fi
+        exit 0
+      '';
+    };
+
     services.fprintd = lib.mkIf cfg.fingerprint.enable {
       enable = true;
       package = lib.mkDefault pkgs.dev.johnrinehart.fprintd;
