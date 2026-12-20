@@ -74,10 +74,32 @@ in
       default = 90;
       description = "Number of days of rolling sample history retained in SQLite.";
     };
+
+    kernelHibernateEnergy = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = pkgs.stdenv.hostPlatform.isx86_64;
+        description = ''
+          Load the hibernate_energy kernel module to capture battery energy,
+          Intel RAPL psys platform energy, AC online state, and swap-write
+          duration right before ACPI S4 power-off and persist them in EFI NVRAM.
+        '';
+      };
+    };
   };
 
   config = lib.mkIf cfg.enable {
     environment.systemPackages = [ pkg ];
+
+    boot.extraModulePackages = lib.mkIf cfg.kernelHibernateEnergy.enable [
+      (pkgs.dev.johnrinehart.hibernate-energy.override {
+        inherit (config.boot.kernelPackages) kernel kernelModuleMakeFlags;
+      })
+    ];
+    boot.kernelModules = lib.mkIf cfg.kernelHibernateEnergy.enable [ "hibernate_energy" ];
+    boot.extraModprobeConfig = lib.mkIf (cfg.kernelHibernateEnergy.enable && cfg.battery != null) ''
+      options hibernate_energy battery_name=${cfg.battery}
+    '';
 
     systemd.services.battery-profiler = {
       description = "Adaptive battery profiling daemon";

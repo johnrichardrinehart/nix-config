@@ -31,10 +31,15 @@ SCHEMA_VERSION = 1
 DEFAULT_STATE_DIR = pathlib.Path("/var/lib/battery-profile")
 DEFAULT_RUNTIME_DIR = pathlib.Path("/run/battery-profile")
 DEFAULT_POWER_SUPPLY_ROOT = pathlib.Path("/sys/class/power_supply")
+DEFAULT_POWERCAP_ROOT = pathlib.Path("/sys/class/powercap")
+DEFAULT_HIBERNATE_ENERGY_PATH = pathlib.Path(
+    "/sys/devices/platform/hibernate_energy/last_record"
+)
 DEFAULT_UPOWER_DIR = pathlib.Path("/var/lib/upower")
 DEFAULT_RETENTION_DAYS = 90
 HALF_LIFE_DAYS = 14.0
 MIN_RATE_WATTS = 0.5
+DEFAULT_PSYS_POWER_SCALE = 1.15
 
 # Standard Li-ion per-cell OCV(q) fallback curve (V per series cell).
 DEFAULT_CELL_OCV_CURVE: tuple[tuple[float, float], ...] = (
@@ -76,6 +81,7 @@ class RawBatterySample:
     load_1m: float | None
     temp_c: float | None
     mains_online: bool = False
+    psys_power_w: float | None = None
 
 
 @dataclass(frozen=True)
@@ -106,6 +112,8 @@ class LearnedBatteryModel:
     charge_complete_events: int
     confidence: str
     r_int_bins: list[list[float]] = field(default_factory=list)
+    psys_power_scale: float | None = None
+    last_hibernate: dict[str, Any] | None = None
 
 
 def _read_text(path: pathlib.Path) -> str | None:
@@ -230,6 +238,98 @@ def make_battery_id(
     return re.sub(r"[^A-Za-z0-9._-]+", "_", base)
 
 
+def read_psys_energy_uj(
+    powercap_root: pathlib.Path = DEFAULT_POWERCAP_ROOT,
+) -> tuple[int, int] | None:
+    """Read Intel RAPL psys total platform energy counter (energy_uj, max_range_uj)."""
+    if not powercap_root.is_dir():
+        return None
+    for entry in sorted(powercap_root.iterdir()):
+        if not entry.is_dir() or not entry.name.startswith("intel-rapl"):
+            continue
+        if _read_text(entry / "name") != "psys":
+            continue
+        energy_uj = _read_int(entry / "energy_uj")
+        max_uj = _read_int(entry / "max_energy_range_uj")
+        if energy_uj is not None and max_uj is not None and max_uj > 0:
+            return (energy_uj, max_uj)
+    return None
+
+
+def compute_psys_power_w(
+    prev: tuple[float, int, int] | None,
+    cur: tuple[float, int, int] | None,
+) -> float | None:
+    """Compute average whole-platform power (W) between two RAPL psys readings."""
+    if prev is None or cur is None:
+        return None
+    t0, e0, max0 = prev
+    t1, e1, _ = cur
+    dt_s = t1 - t0
+    if dt_s <= 0.05 or dt_s > 120.0:
+        return None
+    delta_uj = e1 - e0
+    if delta_uj < 0:
+        if max0 <= 0:
+            return None
+        delta_uj += max0
+    power_w = (delta_uj / 1_000_000.0) / dt_s
+    if power_w <= 0.0 or power_w > 300.0:
+        return None
+    return power_w
+
+
+def read_kernel_hibernate_record(
+    path: pathlib.Path = DEFAULT_HIBERNATE_ENERGY_PATH,
+) -> dict[str, Any] | None:
+    """Read the pre-poweroff record exposed by the hibernate_energy kernel module."""
+    raw = _read_text(path)
+    if not raw:
+        return None
+    int_keys = {
+        "version",
+        "prepare_wall_ns",
+        "poweroff_wall_ns",
+        "total_ms",
+        "prealloc_ms",
+        "write_ms",
+        "psys_valid",
+        "psys_total_uj",
+        "psys_write_uj",
+        "pkg_valid",
+        "pkg_total_uj",
+        "pkg_write_uj",
+        "bat_valid",
+        "bat_start_uwh",
+        "bat_end_uwh",
+        "bat_delta_uwh",
+        "bat_start_uv",
+        "bat_end_uv",
+        "ac_valid",
+        "ac_online_start",
+        "ac_online_end",
+    }
+    rec: dict[str, Any] = {}
+    for line in raw.splitlines():
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if k == "empty" and v == "1":
+            return None
+        if k in int_keys:
+            try:
+                rec[k] = int(v)
+            except ValueError:
+                return None
+        else:
+            rec[k] = v
+    if rec.get("version") != 1 or "prepare_wall_ns" not in rec:
+        return None
+    return rec
+
+
 def read_raw_sample(
     bat_dir: pathlib.Path,
     *,
@@ -237,6 +337,7 @@ def read_raw_sample(
     boot_id: str | None = None,
     cpu_util: float | None = None,
     load_1m: float | None = None,
+    psys_power_w: float | None = None,
 ) -> RawBatterySample | None:
     """Read raw battery telemetry from a sysfs battery directory."""
     ts = time.time() if now is None else now
@@ -354,6 +455,7 @@ def read_raw_sample(
         load_1m=load_1m,
         temp_c=temp_c,
         mains_online=mains_online,
+        psys_power_w=psys_power_w,
     )
 
 
@@ -554,6 +656,14 @@ class BatteryHistoryStore:
             );
             """
         )
+        cols = {
+            row["name"]
+            for row in self.conn.execute("PRAGMA table_info(samples)").fetchall()
+        }
+        if "psys_power_w" not in cols:
+            self.conn.execute("ALTER TABLE samples ADD COLUMN psys_power_w REAL")
+        if "mains_online" not in cols:
+            self.conn.execute("ALTER TABLE samples ADD COLUMN mains_online INTEGER")
         self.conn.commit()
 
     def get_meta(self, key: str) -> str | None:
@@ -575,8 +685,9 @@ class BatteryHistoryStore:
             """
             INSERT INTO samples (
                 ts, boot_id, battery_id, status, energy_wh, full_wh, design_wh,
-                voltage_v, current_a, power_w, raw_pct, cpu_util, load_1m, temp_c
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                voltage_v, current_a, power_w, raw_pct, cpu_util, load_1m, temp_c,
+                psys_power_w, mains_online
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 sample.ts,
@@ -593,6 +704,8 @@ class BatteryHistoryStore:
                 sample.cpu_util,
                 sample.load_1m,
                 sample.temp_c,
+                sample.psys_power_w,
+                1 if sample.mains_online else 0,
             ),
         )
         self.conn.commit()
@@ -653,7 +766,8 @@ class BatteryHistoryStore:
             self.conn.execute(
                 """
                 SELECT ts, status, energy_wh, full_wh, design_wh, voltage_v,
-                       current_a, power_w, raw_pct, cpu_util, load_1m, temp_c
+                       current_a, power_w, raw_pct, cpu_util, load_1m, temp_c,
+                       psys_power_w, mains_online
                 FROM samples
                 WHERE battery_id = ? AND ts >= ?
                 ORDER BY ts ASC
@@ -969,29 +1083,61 @@ def fit_battery_model(
 
     # 3. Learned hibernate cost.
     # Require >= 10 s so historical sub-10 s aborted cycles recorded before
-    # hibernate_abort existed do not pull the estimate downward.
+    # hibernate_abort existed do not pull the estimate downward. Exclude AC- or
+    # S3-contaminated energy deltas unless captured by the kernel module.
     hib_events = [e for e in events if e["kind"] == "hibernate_complete"]
-    hib_dur_items = [
-        (float(e["duration_s"]), _decay_weight(float(e["ts"]), ts_now))
-        for e in hib_events
-        if e["duration_s"] is not None and 10.0 <= float(e["duration_s"]) <= 600.0
-    ]
+    hib_dur_items: list[tuple[float, float]] = []
+    hib_wh_items: list[tuple[float, float]] = []
+    last_hibernate: dict[str, Any] | None = None
+    for e in hib_events:
+        e_ts = float(e["ts"])
+        e_w = _decay_weight(e_ts, ts_now)
+        meta = json.loads(e["meta_json"]) if e["meta_json"] else {}
+        dur = float(e["duration_s"]) if e["duration_s"] is not None else None
+        en = float(e["energy_wh"]) if e["energy_wh"] is not None else None
+        source = str(meta.get("energy_source") or "")
+        sleep_unit = str(meta.get("sleep_unit") or "")
+        if dur is not None and 10.0 <= dur <= 600.0:
+            hib_dur_items.append((dur, e_w))
+        energy_clean = (
+            en is not None
+            and 0.05 <= en <= 15.0
+            and not source.startswith("excluded_")
+            and (
+                source.startswith("kernel_")
+                or (
+                    sleep_unit != "systemd-suspend-then-hibernate.service"
+                    and (dur is None or dur >= 10.0)
+                )
+            )
+        )
+        if energy_clean and en is not None:
+            hib_wh_items.append((en, e_w))
+        last_hibernate = {
+            "ts": round(e_ts, 3),
+            "duration_s": round(dur, 2) if dur is not None else None,
+            "energy_wh": round(en, 3) if en is not None else None,
+            "energy_source": source or "legacy",
+            "sleep_unit": sleep_unit or None,
+            "ac_added_wh": meta.get("ac_added_wh"),
+            "kernel_write_ms": meta.get("kernel_write_ms"),
+            "kernel_prealloc_ms": meta.get("kernel_prealloc_ms"),
+            "psys_total_wh": meta.get("psys_total_wh"),
+            "bat_pre_poweroff_wh": meta.get("bat_pre_poweroff_wh"),
+        }
     hibernate_duration_s = (
         _weighted_quantile(hib_dur_items, 0.85) if hib_dur_items else 60.0
     )
-    hib_wh_items = [
-        (float(e["energy_wh"]), _decay_weight(float(e["ts"]), ts_now))
-        for e in hib_events
-        if e["energy_wh"] is not None and 0.05 <= float(e["energy_wh"]) <= 15.0
-    ]
     hibernate_energy_wh = (
         _weighted_quantile(hib_wh_items, 0.85) if hib_wh_items else 0.8
     )
 
-    # 4. Discharging samples: fit R_int(q), OCV(q), typical power, and load->power model.
+    # 4. Discharging samples: fit R_int(q), OCV(q), typical power, psys scale, and load->power model.
     discharge_bins: dict[int, list[tuple[float, float, float, float]]] = {}
     discharge_powers: list[tuple[float, float]] = []
     load_power_pts: list[tuple[float, float, float]] = []
+    ac_psys_load_pts: list[tuple[float, float, float]] = []
+    psys_scale_items: list[tuple[float, float]] = []
     discharge_count = 0
     discharge_scale_de = [0.0] * 10
     discharge_scale_pdt = [0.0] * 10
@@ -1015,6 +1161,8 @@ def fit_battery_model(
         v = float(r["voltage_v"]) if r["voltage_v"] is not None else None
         i_a = float(r["current_a"]) if r["current_a"] is not None else None
         p_w = float(r["power_w"]) if r["power_w"] is not None else None
+        psys_w = float(r["psys_power_w"]) if r["psys_power_w"] is not None else None
+        mains_flag = r["mains_online"]
         if f_wh <= 0:
             continue
         q = max(0.0, min(1.0, e_wh / f_wh))
@@ -1024,8 +1172,24 @@ def fit_battery_model(
             discharge_count += 1
             if p_w is not None and p_w > MIN_RATE_WATTS:
                 discharge_powers.append((p_w, w))
-                if r["cpu_util"] is not None:
+                if r["cpu_util"] is not None and mains_flag != 1:
                     load_power_pts.append((float(r["cpu_util"]) / 100.0, p_w, w))
+                if (
+                    mains_flag != 1
+                    and p_w >= 3.0
+                    and psys_w is not None
+                    and psys_w >= 1.0
+                ):
+                    ratio = p_w / psys_w
+                    if 0.8 <= ratio <= 2.0:
+                        psys_scale_items.append((ratio, w))
+            if (
+                mains_flag == 1
+                and psys_w is not None
+                and psys_w >= 1.0
+                and r["cpu_util"] is not None
+            ):
+                ac_psys_load_pts.append((float(r["cpu_util"]) / 100.0, psys_w, w))
             if (
                 v is not None
                 and v > 2.0 * cell_count
@@ -1051,6 +1215,8 @@ def fit_battery_model(
         elif st == "Charging":
             prev_discharge = None
             charge_count += 1
+            if psys_w is not None and psys_w >= 1.0 and r["cpu_util"] is not None:
+                ac_psys_load_pts.append((float(r["cpu_util"]) / 100.0, psys_w, w))
             if v is not None and v > 2.0 * cell_count:
                 charge_voltages.append((v, w))
             if p_w is not None and p_w > 0.3:
@@ -1075,6 +1241,8 @@ def fit_battery_model(
         else:
             prev_discharge = None
             prev_charge = None
+            if psys_w is not None and psys_w >= 1.0 and r["cpu_util"] is not None:
+                ac_psys_load_pts.append((float(r["cpu_util"]) / 100.0, psys_w, w))
 
     # Fit R_int per 10% SoC bin using 2D weighted OLS (controlling for within-bin
     # OCV slope dOCV/dq) with fallback to 1D OLS when q and I are collinear.
@@ -1217,6 +1385,27 @@ def fit_battery_model(
             scale = max(0.7, min(2.2, scale))
             charge_wh_scale_bins.append([round((sb + 0.5) / 10.0, 4), round(scale, 4)])
 
+    psys_power_scale: float | None = None
+    if len(psys_scale_items) >= 5:
+        psys_power_scale = round(
+            max(1.0, min(1.6, _weighted_median(psys_scale_items))), 4
+        )
+        store.set_meta(f"psys_power_scale:{sample.battery_id}", str(psys_power_scale))
+    else:
+        cached_scale = store.get_meta(f"psys_power_scale:{sample.battery_id}")
+        if cached_scale is not None:
+            try:
+                psys_power_scale = round(max(1.0, min(1.6, float(cached_scale))), 4)
+            except ValueError:
+                psys_power_scale = None
+
+    effective_psys_scale = (
+        psys_power_scale if psys_power_scale is not None else DEFAULT_PSYS_POWER_SCALE
+    )
+    if ac_psys_load_pts and psys_power_scale is not None:
+        for cpu_frac, psys_w, wt in ac_psys_load_pts:
+            load_power_pts.append((cpu_frac, psys_w * effective_psys_scale, wt))
+
     # Typical discharging power and CPU-load -> power correlation.
     typical_power_w = _weighted_median(discharge_powers) if discharge_powers else 15.0
     load_intercept: float | None = None
@@ -1265,6 +1454,8 @@ def fit_battery_model(
         charge_complete_events=len(charge_complete_events),
         confidence=confidence,
         r_int_bins=r_int_bins,
+        psys_power_scale=psys_power_scale,
+        last_hibernate=last_hibernate,
     )
 
 
@@ -1788,6 +1979,24 @@ class BatteryStateEvaluator:
                     )
 
         r_int_current_ohm = _r_int_at(model.r_int_bins, q_e, model.r_int_ohm)
+        psys_scale = (
+            model.psys_power_scale
+            if model.psys_power_scale is not None
+            else DEFAULT_PSYS_POWER_SCALE
+        )
+        system_power_w: float | None = (
+            sample.psys_power_w * psys_scale
+            if sample.psys_power_w is not None
+            else None
+        )
+        ac_power_w: float | None = None
+        if sample.mains_online and system_power_w is not None:
+            if sample.status == "Charging" and sample.power_w is not None:
+                ac_power_w = system_power_w + sample.power_w
+            elif sample.status == "Discharging" and sample.power_w is not None:
+                ac_power_w = max(0.0, system_power_w - sample.power_w)
+            else:
+                ac_power_w = system_power_w
         effective_pct = max(0.0, min(100.0, effective_pct))
         self._last_pct = effective_pct
         self._last_status = sample.status
@@ -1839,6 +2048,15 @@ class BatteryStateEvaluator:
             "power_w": round(sample.power_w, 3) if sample.power_w is not None else None,
             "smoothed_power_w": round(p_eff, 3) if p_eff is not None else None,
             "eta_power_w": round(p_eta, 3) if p_eta is not None else None,
+            "psys_power_w": (
+                round(sample.psys_power_w, 3)
+                if sample.psys_power_w is not None
+                else None
+            ),
+            "system_power_w": (
+                round(system_power_w, 3) if system_power_w is not None else None
+            ),
+            "ac_power_w": round(ac_power_w, 3) if ac_power_w is not None else None,
             "cpu_util": round(sample.cpu_util, 1)
             if sample.cpu_util is not None
             else None,
@@ -1875,6 +2093,11 @@ def run_daemon(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGINT, handle_signal)
 
     prev_cpu = read_cpu_ticks()
+    powercap_root = pathlib.Path(getattr(args, "powercap_root", str(DEFAULT_POWERCAP_ROOT)))
+    psys_init = read_psys_energy_uj(powercap_root)
+    prev_psys: tuple[float, int, int] | None = (
+        (time.monotonic(), psys_init[0], psys_init[1]) if psys_init is not None else None
+    )
     last_db_write = 0.0
     last_fit = 0.0
     last_prune = 0.0
@@ -1890,6 +2113,15 @@ def run_daemon(args: argparse.Namespace) -> int:
             cpu_util = compute_cpu_util(prev_cpu, cur_cpu)
             prev_cpu = cur_cpu
 
+            cur_psys_raw = read_psys_energy_uj(powercap_root)
+            cur_psys: tuple[float, int, int] | None = (
+                (time.monotonic(), cur_psys_raw[0], cur_psys_raw[1])
+                if cur_psys_raw is not None
+                else None
+            )
+            psys_power_w = compute_psys_power_w(prev_psys, cur_psys)
+            prev_psys = cur_psys
+
             bat_dir = find_battery_dir(power_root, args.battery)
             if bat_dir is None:
                 time.sleep(15.0)
@@ -1901,6 +2133,7 @@ def run_daemon(args: argparse.Namespace) -> int:
                 boot_id=boot_id,
                 cpu_util=cpu_util,
                 load_1m=read_load_1m(),
+                psys_power_w=psys_power_w,
             )
             if sample is None:
                 time.sleep(10.0)
@@ -2102,18 +2335,27 @@ def cmd_record_event(args: argparse.Namespace) -> int:
                 voltage_v=sample.voltage_v,
                 current_a=sample.current_a,
                 power_w=sample.power_w,
-                meta={"monotonic_s": time.monotonic(), "status": sample.status},
+                meta={
+                    "monotonic_s": time.monotonic(),
+                    "status": sample.status,
+                    "mains_online": sample.mains_online,
+                    "start_ts": now,
+                },
             )
         elif kind == "hibernate-resume":
             starts = store.fetch_events(
                 sample.battery_id, kind="hibernate_start", since_ts=now - 7 * 86400.0
             )
             duration_s: float | None = None
-            energy_delta_wh: float | None = None
+            raw_resume_delta_wh: float | None = None
             start_mono_s: float | None = None
+            start_ts: float | None = None
+            start_status: str | None = None
+            start_mains: bool | None = None
             if starts:
                 last = starts[-1]
                 if last["boot_id"] == boot_id:
+                    start_ts = float(last["ts"])
                     meta = json.loads(last["meta_json"]) if last["meta_json"] else {}
                     start_mono = meta.get("monotonic_s")
                     if isinstance(start_mono, (int, float)):
@@ -2121,10 +2363,13 @@ def cmd_record_event(args: argparse.Namespace) -> int:
                         elapsed = time.monotonic() - start_mono_s
                         if 2.0 <= elapsed <= 600.0:
                             duration_s = elapsed
+                    if isinstance(meta.get("status"), str):
+                        start_status = meta["status"]
+                    if isinstance(meta.get("mains_online"), bool):
+                        start_mains = meta["mains_online"]
                     if last["energy_wh"] is not None:
-                        delta = float(last["energy_wh"]) - sample.energy_wh
-                        if delta > 0:
-                            energy_delta_wh = delta
+                        raw_resume_delta_wh = float(last["energy_wh"]) - sample.energy_wh
+
             sleep_outcome = getattr(args, "sleep_outcome", "auto")
             outcome_map = {
                 "complete": "hibernate_complete",
@@ -2137,16 +2382,156 @@ def cmd_record_event(args: argparse.Namespace) -> int:
                 event_kind = outcome_map[sleep_outcome]
             else:
                 event_kind, sleep_unit = inspect_systemd_sleep_outcome(start_mono_s)
+
+            wall_duration_s = (now - start_ts) if start_ts is not None else None
+            energy_wh: float | None = None
+            event_meta: dict[str, Any] = {
+                "resume_status": sample.status,
+                "resume_mains_online": sample.mains_online,
+            }
+            if sleep_unit:
+                event_meta["sleep_unit"] = sleep_unit
+            if wall_duration_s is not None:
+                event_meta["wall_duration_s"] = round(wall_duration_s, 2)
+            if raw_resume_delta_wh is not None:
+                event_meta["raw_resume_delta_wh"] = round(raw_resume_delta_wh, 4)
+
+            he_path = pathlib.Path(
+                getattr(
+                    args, "hibernate_energy_path", str(DEFAULT_HIBERNATE_ENERGY_PATH)
+                )
+            )
+            krec = (
+                read_kernel_hibernate_record(he_path)
+                if event_kind == "hibernate_complete"
+                else None
+            )
+            krec_matched = False
+            if krec is not None:
+                prep_s = krec["prepare_wall_ns"] / 1_000_000_000.0
+                poff_s = krec["poweroff_wall_ns"] / 1_000_000_000.0
+                if poff_s <= now + 60.0 and (
+                    start_ts is None or prep_s >= start_ts - 60.0
+                ):
+                    krec_matched = True
+
+            if krec_matched and krec is not None:
+                cached_scale = store.get_meta(f"psys_power_scale:{sample.battery_id}")
+                try:
+                    psys_scale = (
+                        max(1.0, min(1.6, float(cached_scale)))
+                        if cached_scale is not None
+                        else DEFAULT_PSYS_POWER_SCALE
+                    )
+                except ValueError:
+                    psys_scale = DEFAULT_PSYS_POWER_SCALE
+
+                total_s = krec["total_ms"] / 1000.0
+                if 1.0 <= total_s <= 600.0:
+                    duration_s = total_s
+
+                psys_total_wh: float | None = None
+                psys_write_wh: float | None = None
+                if krec.get("psys_valid") == 1 and krec.get("psys_total_uj", 0) > 0:
+                    psys_total_wh = (
+                        krec["psys_total_uj"] / 3_600_000_000.0
+                    ) * psys_scale
+                    if krec.get("psys_write_uj", 0) > 0:
+                        psys_write_wh = (
+                            krec["psys_write_uj"] / 3_600_000_000.0
+                        ) * psys_scale
+
+                bat_pre_wh: float | None = None
+                if krec.get("bat_valid") == 1:
+                    bat_pre_wh = krec["bat_delta_uwh"] / 1_000_000.0
+
+                ac_start = krec.get("ac_online_start") == 1
+                ac_end = krec.get("ac_online_end") == 1
+                st_start = str(krec.get("bat_start_status") or "Unknown")
+                st_end = str(krec.get("bat_end_status") or "Unknown")
+                ac_during = (
+                    ac_start
+                    or ac_end
+                    or (st_start not in ("Discharging", "Unknown"))
+                    or (st_end not in ("Discharging", "Unknown"))
+                )
+
+                ac_added_wh: float | None = None
+                if ac_during:
+                    if psys_total_wh is not None and psys_total_wh > 0.01:
+                        energy_wh = psys_total_wh
+                        energy_source = "kernel_psys_ac"
+                        if bat_pre_wh is not None:
+                            ac_added_wh = max(0.0, psys_total_wh - bat_pre_wh)
+                    else:
+                        energy_source = "excluded_ac_no_psys"
+                else:
+                    ac_added_wh = 0.0
+                    valid_bat = bat_pre_wh is not None and bat_pre_wh > 0.01
+                    valid_psys = psys_total_wh is not None and psys_total_wh > 0.01
+                    if valid_bat and valid_psys and bat_pre_wh is not None and psys_total_wh is not None:
+                        energy_wh = max(bat_pre_wh, psys_total_wh)
+                        energy_source = "kernel_battery_and_psys"
+                    elif valid_bat and bat_pre_wh is not None:
+                        energy_wh = bat_pre_wh
+                        energy_source = "kernel_battery"
+                    elif valid_psys and psys_total_wh is not None:
+                        energy_wh = psys_total_wh
+                        energy_source = "kernel_psys"
+                    else:
+                        energy_source = "excluded_kernel_empty"
+
+                event_meta.update(
+                    {
+                        "energy_source": energy_source,
+                        "kernel_source": krec.get("source"),
+                        "kernel_total_ms": krec["total_ms"],
+                        "kernel_prealloc_ms": krec["prealloc_ms"],
+                        "kernel_write_ms": krec["write_ms"],
+                        "ac_online_start": ac_start,
+                        "ac_online_end": ac_end,
+                        "psys_scale_used": round(psys_scale, 4),
+                    }
+                )
+                if psys_total_wh is not None:
+                    event_meta["psys_total_wh"] = round(psys_total_wh, 4)
+                if psys_write_wh is not None:
+                    event_meta["psys_write_wh"] = round(psys_write_wh, 4)
+                if bat_pre_wh is not None:
+                    event_meta["bat_pre_poweroff_wh"] = round(bat_pre_wh, 4)
+                if ac_added_wh is not None:
+                    event_meta["ac_added_wh"] = round(ac_added_wh, 4)
+            elif event_kind == "hibernate_complete":
+                ac_contaminated = (
+                    (start_mains is True)
+                    or sample.mains_online
+                    or (start_status is not None and start_status != "Discharging")
+                    or (sample.status != "Discharging")
+                )
+                if sleep_unit == "systemd-suspend-then-hibernate.service":
+                    event_meta["energy_source"] = "excluded_suspend_then_hibernate"
+                elif ac_contaminated:
+                    event_meta["energy_source"] = "excluded_ac"
+                elif wall_duration_s is not None and wall_duration_s > 1800.0:
+                    event_meta["energy_source"] = "excluded_long_off"
+                elif raw_resume_delta_wh is not None and raw_resume_delta_wh > 0.0:
+                    energy_wh = raw_resume_delta_wh
+                    event_meta["energy_source"] = "resume_battery_only"
+                else:
+                    event_meta["energy_source"] = "excluded_nonpositive"
+            else:
+                event_meta["energy_source"] = "excluded_abort"
+
             store.insert_event(
                 ts=now,
                 boot_id=boot_id,
                 battery_id=sample.battery_id,
                 kind=event_kind,
-                energy_wh=energy_delta_wh,
+                energy_wh=energy_wh,
                 full_wh=sample.full_wh,
                 voltage_v=sample.voltage_v,
                 duration_s=duration_s,
-                meta={"sleep_unit": sleep_unit} if sleep_unit else None,
+                meta=event_meta,
             )
         elif kind == "clean-shutdown":
             store.insert_event(
@@ -2192,6 +2577,16 @@ def cmd_status(args: argparse.Namespace) -> int:
         f"Electrical:     {data.get('voltage_v')} V | "
         f"{data.get('power_w')} W | {data.get('current_a')} A"
     )
+    if data.get("system_power_w") is not None:
+        ac_str = (
+            f" | AC {data.get('ac_power_w')} W"
+            if data.get("ac_power_w") is not None
+            else ""
+        )
+        print(
+            f"Platform load:  {data.get('system_power_w')} W "
+            f"(psys {data.get('psys_power_w')} W{ac_str})"
+        )
     now_ts = data.get("updated_at")
     base_ts = float(now_ts) if isinstance(now_ts, (int, float)) else time.time()
     if data.get("time_to_empty_s") is not None:
@@ -2221,6 +2616,21 @@ def cmd_status(args: argparse.Namespace) -> int:
             for q, r in r_bins
         )
         print(f"R_int(SoC):     {bin_str} ohm")
+    last_hib = m.get("last_hibernate")
+    if isinstance(last_hib, dict):
+        parts: list[str] = []
+        if last_hib.get("energy_wh") is not None:
+            parts.append(f"{last_hib['energy_wh']} Wh")
+        if last_hib.get("duration_s") is not None:
+            parts.append(f"{last_hib['duration_s']} s")
+        if last_hib.get("kernel_write_ms") is not None:
+            parts.append(f"write {last_hib['kernel_write_ms']} ms")
+        if last_hib.get("ac_added_wh") is not None:
+            parts.append(f"AC +{last_hib['ac_added_wh']} Wh")
+        if last_hib.get("energy_source"):
+            parts.append(f"[{last_hib['energy_source']}]")
+        if parts:
+            print(f"Last hibernate: {' | '.join(parts)}")
     return 0
 
 
@@ -2237,6 +2647,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_daemon.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR))
     p_daemon.add_argument("--runtime-dir", default=str(DEFAULT_RUNTIME_DIR))
     p_daemon.add_argument("--power-supply-root", default=str(DEFAULT_POWER_SUPPLY_ROOT))
+    p_daemon.add_argument("--powercap-root", default=str(DEFAULT_POWERCAP_ROOT))
     p_daemon.add_argument("--upower-dir", default=str(DEFAULT_UPOWER_DIR))
     p_daemon.add_argument("--battery", default=None)
     p_daemon.add_argument("--poll-interval", type=float, default=5.0)
@@ -2255,6 +2666,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_event.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR))
     p_event.add_argument("--power-supply-root", default=str(DEFAULT_POWER_SUPPLY_ROOT))
     p_event.add_argument("--battery", default=None)
+    p_event.add_argument(
+        "--hibernate-energy-path", default=str(DEFAULT_HIBERNATE_ENERGY_PATH)
+    )
     p_event.add_argument(
         "--sleep-outcome",
         choices=["auto", "complete", "abort", "suspend-complete", "suspend-abort"],

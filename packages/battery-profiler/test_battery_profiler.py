@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import pathlib
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -27,6 +29,8 @@ def make_sample(
     raw_pct: float | None = None,
     cpu_util: float | None = 30.0,
     load_1m: float | None = 1.5,
+    mains_online: bool = False,
+    psys_power_w: float | None = None,
 ) -> mod.RawBatterySample:
     if current_a is None:
         current_a = power_w / voltage_v if voltage_v > 0 else 0.0
@@ -54,6 +58,8 @@ def make_sample(
         cpu_util=cpu_util,
         load_1m=load_1m,
         temp_c=32.0,
+        mains_online=mains_online,
+        psys_power_w=psys_power_w,
     )
 
 
@@ -1197,6 +1203,299 @@ class BatteryProfilerModelTest(unittest.TestCase):
         )
         st_mid = mod.BatteryStateEvaluator().evaluate(sample_mid, soc_model)
         self.assertAlmostEqual(st_mid["r_int_current_ohm"], 0.65, places=3)
+
+    def test_kernel_hibernate_record_accounts_for_charging_and_hybrid_discharge(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            state_dir = root / "state"
+            ps_root = root / "power_supply"
+            bat = ps_root / "BAT1"
+            ac = ps_root / "ACAD"
+            bat.mkdir(parents=True)
+            ac.mkdir(parents=True)
+            he_path = root / "last_record"
+
+            def write_sysfs(
+                *,
+                status: str,
+                ac_online: int,
+                charge_uah: int,
+                voltage_uv: int = 15_400_000,
+                current_ua: int = 1_000_000,
+            ) -> None:
+                (bat / "type").write_text("Battery\n")
+                (bat / "present").write_text("1\n")
+                (bat / "manufacturer").write_text("NVT\n")
+                (bat / "model_name").write_text("Framewo\n")
+                (bat / "serial_number").write_text("0196\n")
+                (bat / "status").write_text(f"{status}\n")
+                (bat / "capacity_level").write_text("Normal\n")
+                (bat / "charge_now").write_text(f"{charge_uah}\n")
+                (bat / "charge_full").write_text("2500000\n")
+                (bat / "voltage_min_design").write_text("15400000\n")
+                (bat / "voltage_now").write_text(f"{voltage_uv}\n")
+                (bat / "current_now").write_text(f"{current_ua}\n")
+                (ac / "type").write_text("Mains\n")
+                (ac / "online").write_text(f"{ac_online}\n")
+
+            store = mod.BatteryHistoryStore(state_dir / "history.db")
+            store.set_meta("psys_power_scale:NVT-Framewo-0196", "1.2")
+            store.close()
+
+            # Case A: Hybrid discharge during hibernate (AC online, net negative
+            # battery delta = 0.15 Wh, but psys raw = 0.50 Wh * 1.2 = 0.60 Wh).
+            write_sysfs(status="Discharging", ac_online=1, charge_uah=1_000_000)
+            mod.cmd_record_event(
+                argparse.Namespace(
+                    kind="hibernate-start",
+                    state_dir=str(state_dir),
+                    power_supply_root=str(ps_root),
+                    battery="BAT1",
+                    sleep_outcome="auto",
+                    hibernate_energy_path=str(he_path),
+                )
+            )
+            now_ns = int(time.time() * 1_000_000_000)
+            he_path.write_text(
+                "\n".join(
+                    [
+                        "source=efi",
+                        "version=1",
+                        "flags=0xff",
+                        f"prepare_wall_ns={now_ns - 30_000_000_000}",
+                        f"poweroff_wall_ns={now_ns - 1_500_000_000}",
+                        "total_ms=28500",
+                        "prealloc_ms=11200",
+                        "write_ms=14200",
+                        "psys_valid=1",
+                        "psys_total_uj=1800000000",
+                        "psys_write_uj=1000000000",
+                        "pkg_valid=1",
+                        "pkg_total_uj=700000000",
+                        "pkg_write_uj=400000000",
+                        "bat_valid=1",
+                        "bat_start_uwh=15400000",
+                        "bat_end_uwh=15250000",
+                        "bat_delta_uwh=150000",
+                        "bat_start_uv=14000000",
+                        "bat_end_uv=13600000",
+                        "bat_start_status=Discharging",
+                        "bat_end_status=Discharging",
+                        "ac_valid=1",
+                        "ac_online_start=1",
+                        "ac_online_end=1",
+                    ]
+                )
+                + "\n"
+            )
+            # Machine charged to 100% while powered off before resume.
+            write_sysfs(status="Full", ac_online=1, charge_uah=2_500_000)
+            mod.cmd_record_event(
+                argparse.Namespace(
+                    kind="hibernate-resume",
+                    state_dir=str(state_dir),
+                    power_supply_root=str(ps_root),
+                    battery="BAT1",
+                    sleep_outcome="complete",
+                    hibernate_energy_path=str(he_path),
+                )
+            )
+
+            # Case B: Unplugged during hibernate (bat_delta = 0.58 Wh, psys = 0.504 Wh),
+            # then plugged in overnight before resuming at 100% (raw_resume_delta < 0).
+            write_sysfs(status="Discharging", ac_online=0, charge_uah=800_000)
+            mod.cmd_record_event(
+                argparse.Namespace(
+                    kind="hibernate-start",
+                    state_dir=str(state_dir),
+                    power_supply_root=str(ps_root),
+                    battery="BAT1",
+                    sleep_outcome="auto",
+                    hibernate_energy_path=str(he_path),
+                )
+            )
+            now_ns2 = int(time.time() * 1_000_000_000)
+            he_path.write_text(
+                "\n".join(
+                    [
+                        "source=efi",
+                        "version=1",
+                        "flags=0xc7",
+                        f"prepare_wall_ns={now_ns2 - 25_000_000_000}",
+                        f"poweroff_wall_ns={now_ns2 - 1_000_000_000}",
+                        "total_ms=24000",
+                        "prealloc_ms=10000",
+                        "write_ms=12000",
+                        "psys_valid=1",
+                        "psys_total_uj=1512000000",
+                        "psys_write_uj=900000000",
+                        "pkg_valid=1",
+                        "pkg_total_uj=600000000",
+                        "pkg_write_uj=350000000",
+                        "bat_valid=1",
+                        "bat_start_uwh=12320000",
+                        "bat_end_uwh=11740000",
+                        "bat_delta_uwh=580000",
+                        "bat_start_uv=13800000",
+                        "bat_end_uv=12900000",
+                        "bat_start_status=Discharging",
+                        "bat_end_status=Discharging",
+                        "ac_valid=1",
+                        "ac_online_start=0",
+                        "ac_online_end=0",
+                    ]
+                )
+                + "\n"
+            )
+            write_sysfs(status="Charging", ac_online=1, charge_uah=2_400_000)
+            mod.cmd_record_event(
+                argparse.Namespace(
+                    kind="hibernate-resume",
+                    state_dir=str(state_dir),
+                    power_supply_root=str(ps_root),
+                    battery="BAT1",
+                    sleep_outcome="complete",
+                    hibernate_energy_path=str(he_path),
+                )
+            )
+
+            store = mod.BatteryHistoryStore(state_dir / "history.db")
+            try:
+                evs = store.fetch_events("NVT-Framewo-0196", kind="hibernate_complete")
+                self.assertEqual(len(evs), 2)
+                m0 = json.loads(evs[0]["meta_json"])
+                self.assertAlmostEqual(evs[0]["energy_wh"], 0.60, places=3)
+                self.assertAlmostEqual(evs[0]["duration_s"], 28.5, places=2)
+                self.assertEqual(m0["energy_source"], "kernel_psys_ac")
+                self.assertAlmostEqual(m0["ac_added_wh"], 0.45, places=3)
+                self.assertEqual(m0["kernel_write_ms"], 14200)
+
+                m1 = json.loads(evs[1]["meta_json"])
+                self.assertAlmostEqual(evs[1]["energy_wh"], 0.58, places=3)
+                self.assertAlmostEqual(evs[1]["duration_s"], 24.0, places=2)
+                self.assertEqual(m1["energy_source"], "kernel_battery_and_psys")
+                self.assertAlmostEqual(m1["ac_added_wh"], 0.0, places=3)
+            finally:
+                store.close()
+
+    def test_psys_calibration_and_hybrid_ac_power(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = mod.BatteryHistoryStore(pathlib.Path(tmp) / "history.db")
+            try:
+                now = 1_797_700_000.0
+                for idx in range(12):
+                    store.insert_sample(
+                        make_sample(
+                            ts=now - (12 - idx) * 20.0,
+                            status="Discharging",
+                            mains_online=False,
+                            energy_wh=25.0 - idx * 0.05,
+                            full_wh=40.0,
+                            voltage_v=14.8,
+                            current_a=1.2,
+                            power_w=18.0,
+                            psys_power_w=15.0,
+                        )
+                    )
+                latest = make_sample(
+                    ts=now,
+                    status="Charging",
+                    mains_online=True,
+                    energy_wh=24.0,
+                    full_wh=40.0,
+                    voltage_v=16.5,
+                    current_a=1.5,
+                    power_w=25.0,
+                    psys_power_w=10.0,
+                )
+                model = mod.fit_battery_model(store, latest, now=now)
+                self.assertAlmostEqual(model.psys_power_scale or 0.0, 1.2, places=3)
+
+                ev = mod.BatteryStateEvaluator()
+                st_chg = ev.evaluate(latest, model)
+                self.assertAlmostEqual(st_chg["system_power_w"], 12.0, places=2)
+                self.assertAlmostEqual(st_chg["ac_power_w"], 37.0, places=2)
+
+                hybrid = make_sample(
+                    ts=now + 5.0,
+                    status="Discharging",
+                    mains_online=True,
+                    energy_wh=23.9,
+                    full_wh=40.0,
+                    voltage_v=14.4,
+                    current_a=0.55,
+                    power_w=8.0,
+                    psys_power_w=25.0,
+                )
+                st_hyb = ev.evaluate(hybrid, model)
+                self.assertAlmostEqual(st_hyb["system_power_w"], 30.0, places=2)
+                self.assertAlmostEqual(st_hyb["ac_power_w"], 22.0, places=2)
+            finally:
+                store.close()
+
+    def test_fallback_excludes_ac_and_suspend_then_hibernate_deltas(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            state_dir = root / "state"
+            ps_root = root / "power_supply"
+            bat = ps_root / "BAT1"
+            ac = ps_root / "ACAD"
+            bat.mkdir(parents=True)
+            ac.mkdir(parents=True)
+            missing_he = root / "missing_last_record"
+
+            def write_sysfs(status: str, ac_online: int, charge_uah: int) -> None:
+                (bat / "type").write_text("Battery\n")
+                (bat / "present").write_text("1\n")
+                (bat / "manufacturer").write_text("NVT\n")
+                (bat / "model_name").write_text("Framewo\n")
+                (bat / "serial_number").write_text("0196\n")
+                (bat / "status").write_text(f"{status}\n")
+                (bat / "capacity_level").write_text("Normal\n")
+                (bat / "charge_now").write_text(f"{charge_uah}\n")
+                (bat / "charge_full").write_text("2500000\n")
+                (bat / "voltage_min_design").write_text("15400000\n")
+                (bat / "voltage_now").write_text("15400000\n")
+                (bat / "current_now").write_text("1000000\n")
+                (ac / "type").write_text("Mains\n")
+                (ac / "online").write_text(f"{ac_online}\n")
+
+            # AC online during hybrid discharge: positive delta must still be excluded
+            # when the kernel hibernate_energy record is absent.
+            write_sysfs("Discharging", 1, 1_500_000)
+            mod.cmd_record_event(
+                argparse.Namespace(
+                    kind="hibernate-start",
+                    state_dir=str(state_dir),
+                    power_supply_root=str(ps_root),
+                    battery="BAT1",
+                    sleep_outcome="auto",
+                    hibernate_energy_path=str(missing_he),
+                )
+            )
+            write_sysfs("Discharging", 1, 1_490_000)
+            mod.cmd_record_event(
+                argparse.Namespace(
+                    kind="hibernate-resume",
+                    state_dir=str(state_dir),
+                    power_supply_root=str(ps_root),
+                    battery="BAT1",
+                    sleep_outcome="complete",
+                    hibernate_energy_path=str(missing_he),
+                )
+            )
+
+            store = mod.BatteryHistoryStore(state_dir / "history.db")
+            try:
+                evs = store.fetch_events("NVT-Framewo-0196", kind="hibernate_complete")
+                self.assertEqual(len(evs), 1)
+                self.assertIsNone(evs[0]["energy_wh"])
+                meta = json.loads(evs[0]["meta_json"])
+                self.assertEqual(meta["energy_source"], "excluded_ac")
+            finally:
+                store.close()
 
 
 if __name__ == "__main__":
