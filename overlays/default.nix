@@ -156,6 +156,9 @@ inputs: {
           rmuxDeckSrc = inputs.rmux-deck;
           rmuxSrc = inputs.rmux;
         };
+        hibernate-energy = {
+          inherit (final.linuxPackages_latest) kernel kernelModuleMakeFlags;
+        };
         sleep-deadman = {
           inherit (final.linuxPackages_latest) kernel kernelModuleMakeFlags;
         };
