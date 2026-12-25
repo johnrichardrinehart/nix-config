@@ -9,6 +9,7 @@
   flakeAttr ? name,
   description,
   baseRuntimeInputs ? [ ],
+  runtimeEnv ? { },
   pluginSet ? { },
   pluginFlag,
   pluginPath,
@@ -33,7 +34,7 @@ let
       escapedPluginArgs = lib.optionalString (pluginArgs != [ ]) " ${lib.escapeShellArgs pluginArgs}";
     in
     (writeShellApplication {
-      inherit name runtimeInputs;
+      inherit name runtimeEnv runtimeInputs;
       # Runs the current llm-agents.nix package, resolved at start-up.
       text = ''
         exec nix --tarball-ttl 86400 run github:numtide/llm-agents.nix#${flakeAttr} --${escapedPluginArgs} "$@"

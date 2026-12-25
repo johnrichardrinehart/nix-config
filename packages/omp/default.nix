@@ -1,11 +1,13 @@
 {
   bash,
+  chromium,
   context-mode,
   lib,
   nix,
   nodejs,
   pi-optmem,
   python3,
+  stdenv,
   writeShellApplication,
 }:
 let
@@ -21,6 +23,10 @@ mkLlmAgentWrapper {
     nodejs
     python3
   ];
+  # Puppeteer's downloaded Chrome cannot use the NixOS dynamic linker.
+  runtimeEnv = lib.optionalAttrs stdenv.hostPlatform.isLinux {
+    PUPPETEER_EXECUTABLE_PATH = lib.getExe chromium;
+  };
   pluginSet = {
     inherit context-mode pi-optmem;
   };
