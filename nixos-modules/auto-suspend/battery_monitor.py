@@ -31,6 +31,7 @@ class BatteryReading:
     source: str = "upower"
     time_to_empty_s: float | None = None
     raw_percentage: float | None = None
+    mains_online: bool = False
 
     @property
     def percentage_int(self) -> int:
@@ -215,6 +216,7 @@ class AutoSuspendController:
         self.power_samples_file = self.runtime_dir / "power-samples"
         self.countdown_file = self.runtime_dir / "countdown.json"
         self.next_poll_file = self.runtime_dir / "next-poll-seconds"
+        self.mains_state_file = self.runtime_dir / "mains-online"
 
         self.upower_bin = str(config["bins"]["upower"])
         self.systemctl_bin = str(config["bins"]["systemctl"])
@@ -357,7 +359,27 @@ class AutoSuspendController:
             energy_rate_w=parse_first_float("energy-rate"),
             voltage_v=parse_first_float("voltage"),
             source="upower",
+            mains_online=state in ("charging", "fully-charged", "pending-charge"),
         )
+
+    def _read_sysfs_mains_online(self, native_path: str | None = None) -> bool | None:
+        if not self.sysfs_dir.is_dir():
+            return None
+        if native_path and not (self.sysfs_dir / native_path).is_dir():
+            return None
+        saw_mains = False
+        try:
+            entries = list(self.sysfs_dir.iterdir())
+        except OSError:
+            return None
+        for entry in entries:
+            if not entry.is_dir():
+                continue
+            if _read_text_file(entry / "type") == "Mains":
+                saw_mains = True
+                if _read_float_file(entry / "online") == 1.0:
+                    return True
+        return False if saw_mains else None
 
     def _overlay_sysfs(self, reading: BatteryReading) -> BatteryReading:
         if not reading.native_path:
@@ -413,6 +435,16 @@ class AutoSuspendController:
                 if current_now_ua is not None:
                     energy_rate_w = abs(current_now_ua / 1e6) * v_ref
 
+        sysfs_mains = self._read_sysfs_mains_online(reading.native_path)
+        mains_online = (
+            sysfs_mains
+            if sysfs_mains is not None
+            else (
+                reading.mains_online
+                or state in ("charging", "fully-charged", "pending-charge")
+            )
+        )
+
         return BatteryReading(
             battery_path=reading.battery_path,
             native_path=reading.native_path,
@@ -424,6 +456,7 @@ class AutoSuspendController:
             energy_rate_w=energy_rate_w,
             voltage_v=voltage_v,
             source="sysfs",
+            mains_online=mains_online,
         )
 
     def _read_profiler_state(self) -> BatteryReading | None:
@@ -460,6 +493,12 @@ class AutoSuspendController:
             voltage_v = data.get("voltage_v")
         tte = data.get("time_to_empty_s")
         raw_pct = data.get("raw_percent")
+        mains_online = bool(data.get("mains_online", False))
+        sysfs_mains = self._read_sysfs_mains_online(dev_name)
+        if sysfs_mains is not None:
+            mains_online = sysfs_mains
+        elif state in ("charging", "fully-charged", "pending-charge"):
+            mains_online = True
         return BatteryReading(
             battery_path=f"/org/freedesktop/UPower/devices/battery_{dev_name or 'BAT0'}",
             native_path=dev_name,
@@ -479,6 +518,7 @@ class AutoSuspendController:
             raw_percentage=float(raw_pct)
             if isinstance(raw_pct, (int, float))
             else None,
+            mains_online=mains_online,
         )
 
     def read_battery(self, battery_path: str | None = None) -> BatteryReading | None:
@@ -510,6 +550,16 @@ class AutoSuspendController:
         if proc.returncode != 0:
             return reading.state
         return self.parse_upower_info(reading.battery_path, proc.stdout).state
+
+    def current_mains_online(self, reading: BatteryReading) -> bool:
+        sysfs_mains = self._read_sysfs_mains_online(reading.native_path)
+        if sysfs_mains is not None:
+            return sysfs_mains
+        if reading.source == "profiler":
+            fresh = self._read_profiler_state()
+            if fresh is not None:
+                return fresh.mains_online
+        return reading.mains_online
 
     def send_notification(
         self,
@@ -619,7 +669,9 @@ class AutoSuspendController:
                     return True
         return False
 
-    def _request_sleep(self, verb: str, *, ignore_inhibitors: bool = False) -> bool:
+    def _request_sleep(
+        self, verb: str, *, ignore_inhibitors: bool = False
+    ) -> tuple[bool, bool]:
         cmd = [self.systemctl_bin]
         if ignore_inhibitors:
             cmd.append("--check-inhibitors=no")
@@ -627,21 +679,29 @@ class AutoSuspendController:
         proc = self._run(cmd)
         if proc.returncode == 0:
             print(f"Successfully initiated {verb}", flush=True)
-            return True
+            return (True, False)
         output = (proc.stdout + "\n" + proc.stderr).strip()
         if output:
             print(output, flush=True)
         if "already in progress" in output:
             print("A sleep operation is already in progress", flush=True)
-            return True
-        return False
+            return (True, False)
+        return (False, "block inhibitor" in output.lower())
 
-    def _do_sleep(self, verbs: list[str], *, ignore_inhibitors: bool = False) -> bool:
+    def _do_sleep(
+        self, verbs: list[str], *, ignore_inhibitors: bool = False
+    ) -> tuple[bool, bool]:
+        any_inhibited = False
         for verb in verbs:
-            if self._request_sleep(verb, ignore_inhibitors=ignore_inhibitors):
-                return True
+            ok, inhibited = self._request_sleep(
+                verb, ignore_inhibitors=ignore_inhibitors
+            )
+            if ok:
+                return (True, False)
+            if inhibited:
+                any_inhibited = True
             print(f"{verb} failed", flush=True)
-        return False
+        return (False, any_inhibited)
 
     def _read_last_action(self) -> tuple[str, int]:
         raw = _read_text_file(self.state_file)
@@ -938,7 +998,11 @@ class AutoSuspendController:
         if best_eta is not None and best_eta <= self.poll_elevated_threshold:
             return self.poll_elevated
 
-        if (reading.percent_exact - self.hibernate_level) <= self.poll_percent_margin:
+        if (
+            not reading.mains_online
+            and (reading.percent_exact - self.hibernate_level)
+            <= self.poll_percent_margin
+        ):
             return self.poll_elevated
 
         return self.poll_normal
@@ -970,7 +1034,23 @@ class AutoSuspendController:
                 flush=True,
             )
             self.reset_discharge_cycle()
+            on_mains = reading.mains_online or reading.state in (
+                "charging",
+                "fully-charged",
+                "pending-charge",
+            )
+            _atomic_write(self.mains_state_file, "1\n" if on_mains else "0\n")
             return CheckOutcome(state=reading.state, poll_interval_seconds=None)
+
+        prev_mains = _read_text_file(self.mains_state_file) == "1"
+        _atomic_write(self.mains_state_file, "1\n" if reading.mains_online else "0\n")
+        if reading.mains_online and not prev_mains:
+            print(
+                "AC mains connected during discharge; dismissing unplugged warnings",
+                flush=True,
+            )
+            self.reset_discharge_cycle()
+            _atomic_write(self.mains_state_file, "1\n")
 
         now = self.now()
 
@@ -980,6 +1060,8 @@ class AutoSuspendController:
         minutes_left: float | None = None
         instant_w: float | None = None
         sustained_w: float | None = None
+        sample_rate_pm: float | None = None
+        sample_min_left: float | None = None
 
         if self.predictive_enable:
             sample_rate_pm, sample_min_left = self._update_discharge_samples(
@@ -992,26 +1074,29 @@ class AutoSuspendController:
             candidates: list[tuple[float, float | None]] = []
             if sample_min_left is not None:
                 candidates.append((sample_min_left, sample_rate_pm))
-            if (
-                sustained_w is not None
-                and sustained_w > 0
-                and reading.energy_wh is not None
-                and reading.energy_full_wh
-                and reading.energy_full_wh > 0
-            ):
-                power_min_left = max(0.0, reading.energy_wh / sustained_w * 60.0)
-                power_rate_pm = (sustained_w / reading.energy_full_wh) * 100.0 / 60.0
-                candidates.append((power_min_left, power_rate_pm))
-            if (
-                reading.time_to_empty_s is not None
-                and sustained_w is not None
-                and sustained_w > 0
-            ):
-                prof_min = max(0.0, reading.time_to_empty_s / 60.0)
-                prof_rate = (
-                    (reading.percent_exact / prof_min) if prof_min > 0.05 else None
-                )
-                candidates.append((prof_min, prof_rate))
+            if not reading.mains_online:
+                if (
+                    sustained_w is not None
+                    and sustained_w > 0
+                    and reading.energy_wh is not None
+                    and reading.energy_full_wh
+                    and reading.energy_full_wh > 0
+                ):
+                    power_min_left = max(0.0, reading.energy_wh / sustained_w * 60.0)
+                    power_rate_pm = (
+                        (sustained_w / reading.energy_full_wh) * 100.0 / 60.0
+                    )
+                    candidates.append((power_min_left, power_rate_pm))
+                if (
+                    reading.time_to_empty_s is not None
+                    and sustained_w is not None
+                    and sustained_w > 0
+                ):
+                    prof_min = max(0.0, reading.time_to_empty_s / 60.0)
+                    prof_rate = (
+                        (reading.percent_exact / prof_min) if prof_min > 0.05 else None
+                    )
+                    candidates.append((prof_min, prof_rate))
 
             if candidates:
                 minutes_left, drain_per_min = min(candidates, key=lambda c: c[0])
@@ -1030,6 +1115,7 @@ class AutoSuspendController:
 
         last_action, last_action_time = self._read_last_action()
         prior_hibernate = last_action in ("hibernate", "critical")
+        prior_deferred = last_action in ("inhibited", "failed")
         last_resume = self._read_last_resume()
 
         voltage_part = (
@@ -1047,6 +1133,7 @@ class AutoSuspendController:
             if reading.raw_percentage is not None
             else ""
         )
+        mains_part = ", mains: online" if reading.mains_online else ""
         emerg_part = (
             f", emergency={self.emergency_level}%"
             if self.emergency_level is not None
@@ -1056,7 +1143,7 @@ class AutoSuspendController:
             f"Battery at {reading.percentage_int}% [{reading.source}] "
             f"({_format_num(reading.energy_wh)} Wh of "
             f"{_format_num(reading.energy_full_wh)} Wh{voltage_part}{power_part}{raw_part}), "
-            f"capacity-level: {reading.capacity_level}, state: {reading.state}, "
+            f"capacity-level: {reading.capacity_level}, state: {reading.state}{mains_part}, "
             f"last action: {last_action}",
             flush=True,
         )
@@ -1073,9 +1160,10 @@ class AutoSuspendController:
                     notified_levels.add(int(tok))
 
         notify_level: int | None = None
-        for level in self.notification_levels:
-            if reading.percentage_int <= level and level not in notified_levels:
-                notify_level = level
+        if not reading.mains_online:
+            for level in self.notification_levels:
+                if reading.percentage_int <= level and level not in notified_levels:
+                    notify_level = level
 
         if notify_level is not None:
             latest_state = self.current_state(reading)
@@ -1085,7 +1173,19 @@ class AutoSuspendController:
                     flush=True,
                 )
                 self.reset_discharge_cycle()
+                _atomic_write(self.mains_state_file, "1\n")
                 return CheckOutcome(state=latest_state, poll_interval_seconds=None)
+
+            if not reading.mains_online and self.current_mains_online(reading):
+                print(
+                    "AC mains connected, cancelling discharge actions",
+                    flush=True,
+                )
+                self.reset_discharge_cycle()
+                _atomic_write(self.mains_state_file, "1\n")
+                return CheckOutcome(
+                    state=reading.state, poll_interval_seconds=self.poll_normal
+                )
 
             # Avoid sending a duplicate banner in the same tick that the escalating
             # countdown notification fires at or below hibernateLevel.
@@ -1131,8 +1231,11 @@ class AutoSuspendController:
                         nf.write(f"{level}\n")
 
         # Determine active hibernate triggers (percentage-only).
+        # While AC mains is online, transient hybrid-power dips do not trigger
+        # unplugged level warnings; sustained net discharge on an undersized
+        # adapter still acts via predictive drain or confirmed emergency drain.
         cap_lower = reading.capacity_level.lower()
-        hibernate_by_level = (
+        hibernate_by_level = (not reading.mains_online) and (
             cap_lower == "critical" or reading.percent_exact <= self.hibernate_level
         )
         hibernate_triggered = hibernate_by_level or predicted_hibernate
@@ -1143,14 +1246,16 @@ class AutoSuspendController:
             self.emergency_level is not None
             and reading.percent_exact <= self.emergency_level
         ):
-            emergency_triggered = True
-            emergency_reason = (
-                f"charge {reading.percentage_int}% <= emergency {self.emergency_level}%"
+            on_ac_confirmed = reading.percent_exact <= 1.0 or (
+                sample_rate_pm is not None and sample_rate_pm > 0
             )
+            if not reading.mains_online or on_ac_confirmed:
+                emergency_triggered = True
+                emergency_reason = f"charge {reading.percentage_int}% <= emergency {self.emergency_level}%"
 
         # Project seconds until preemptive hibernate using sustained & instantaneous rates.
         effective_watts: float | None = None
-        if sustained_w is not None and sustained_w > 0:
+        if not reading.mains_online and sustained_w is not None and sustained_w > 0:
             effective_watts = sustained_w
         if drain_per_min is not None and drain_per_min > 0 and reading.energy_full_wh:
             sample_w = (drain_per_min / 100.0) * reading.energy_full_wh * 60.0
@@ -1165,6 +1270,8 @@ class AutoSuspendController:
                 candidates.append(
                     max(0.0, (pred_min_left - self.predictive_hibernate_minutes) * 60.0)
                 )
+            if reading.mains_online:
+                return min(candidates) if candidates else None
             if (
                 watts is not None
                 and watts > 0
@@ -1221,7 +1328,19 @@ class AutoSuspendController:
                     flush=True,
                 )
                 self.reset_discharge_cycle()
+                _atomic_write(self.mains_state_file, "1\n")
                 return CheckOutcome(state=latest_state, poll_interval_seconds=None)
+
+            if not reading.mains_online and self.current_mains_online(reading):
+                print(
+                    "AC mains connected, cancelling discharge actions",
+                    flush=True,
+                )
+                self.reset_discharge_cycle()
+                _atomic_write(self.mains_state_file, "1\n")
+                return CheckOutcome(
+                    state=reading.state, poll_interval_seconds=self.poll_normal
+                )
 
             if self._slept_since(check_started):
                 print(
@@ -1233,8 +1352,15 @@ class AutoSuspendController:
                 )
 
             print(reason_log, flush=True)
+            cd_active = self.load_countdown()
+            replace_id = (
+                cd_active.notification_id
+                if (cd_active and self.countdown_replace_previous)
+                else None
+            )
             if (
                 fast_drain_notice
+                and not prior_deferred
                 and drain_per_min is not None
                 and minutes_left is not None
             ):
@@ -1245,13 +1371,34 @@ class AutoSuspendController:
                     "critical",
                 )
 
-            self.play_tone()
-            self.clear_countdown()
-            _atomic_write(self.state_file, f"hibernate {int(now)}\n")
-            self._do_sleep(
+            if ignore_inhibitors or not prior_deferred:
+                self.play_tone()
+            slept, blocked_by_inhibitor = self._do_sleep(
                 ["hibernate", "suspend-then-hibernate", "suspend"],
                 ignore_inhibitors=ignore_inhibitors,
             )
+            self.clear_countdown()
+            if slept:
+                _atomic_write(self.state_file, f"hibernate {int(now)}\n")
+            else:
+                tag = "inhibited" if blocked_by_inhibitor else "failed"
+                _atomic_write(self.state_file, f"{tag} {int(now)}\n")
+                if blocked_by_inhibitor and last_action != "inhibited":
+                    emerg_clause = (
+                        f" or at {self.emergency_level}% emergency floor"
+                        if self.emergency_level is not None
+                        else ""
+                    )
+                    self.send_notification(
+                        "Preemptive Hibernate Deferred",
+                        f"Active sleep inhibitor blocked hibernation ({reading.percentage_int}%). "
+                        f"Retrying periodically{emerg_clause}.",
+                        "normal",
+                        timeout_ms=15000,
+                        replace_id=replace_id,
+                    )
+                elif not blocked_by_inhibitor and replace_id:
+                    self.dismiss_notifications()
             self.write_next_poll(self.poll_normal)
             return CheckOutcome(
                 state=reading.state,
@@ -1271,30 +1418,28 @@ class AutoSuspendController:
                 if self.countdown_enable and self.countdown_steps:
                     max_step = self.countdown_steps[0].seconds_before_action
                     if repeat_remaining <= max_step:
-                        repeat_started_at = min(
-                            now,
-                            float(since)
-                            + max(
-                                0.0, self.repeat_seconds - self.countdown_lead_seconds
-                            ),
-                        )
+                        repeat_deadline = float(since + self.repeat_seconds)
+                        skipped_steps = [
+                            s.seconds_before_action
+                            for s in self.countdown_steps
+                            if s.seconds_before_action > self.repeat_seconds
+                        ]
                         if cd is None:
                             cd = CountdownState(
-                                reason="hibernate repeat", started_at=repeat_started_at
+                                reason="hibernate repeat",
+                                started_at=float(since),
+                                deadline=repeat_deadline,
+                                fired_steps=skipped_steps,
                             )
-                        elif cd.started_at is None:
-                            cd.started_at = repeat_started_at
+                        else:
+                            if cd.started_at is None:
+                                cd.started_at = float(since)
+                            if cd.deadline is None:
+                                cd.deadline = repeat_deadline
                         cd.recovery_since = None
-                        effective_repeat_remaining = max(
-                            repeat_remaining,
-                            max(
-                                0.0,
-                                (cd.started_at + self.countdown_lead_seconds) - now,
-                            ),
-                        )
                         self._fire_countdown_step(
                             cd,
-                            effective_repeat_remaining,
+                            repeat_remaining,
                             reading=reading,
                             minutes_left=minutes_left,
                             now=now,
@@ -1309,6 +1454,24 @@ class AutoSuspendController:
                 )
                 self.write_next_poll(poll_sec)
                 return CheckOutcome(state=reading.state, poll_interval_seconds=poll_sec)
+
+            if prior_deferred and not emergency_triggered:
+                deferred_elapsed = int(now) - last_action_time
+                if deferred_elapsed < self.repeat_seconds:
+                    print(
+                        f"Hibernation deferred ({last_action}) {deferred_elapsed}s ago; "
+                        f"retrying after {self.repeat_seconds}s",
+                        flush=True,
+                    )
+                    self.write_next_poll(self.poll_normal)
+                    return CheckOutcome(
+                        state=reading.state,
+                        poll_interval_seconds=self.poll_normal,
+                    )
+                return execute_hibernate(
+                    f"Retrying deferred preemptive hibernate ({last_action} {deferred_elapsed}s ago)",
+                    fast_drain_notice=False,
+                )
 
             if hibernate_by_level:
                 reason_log = (
@@ -1356,7 +1519,19 @@ class AutoSuspendController:
                     flush=True,
                 )
                 self.reset_discharge_cycle()
+                _atomic_write(self.mains_state_file, "1\n")
                 return CheckOutcome(state=latest_state, poll_interval_seconds=None)
+
+            if not reading.mains_online and self.current_mains_online(reading):
+                print(
+                    "AC mains connected, cancelling discharge actions",
+                    flush=True,
+                )
+                self.reset_discharge_cycle()
+                _atomic_write(self.mains_state_file, "1\n")
+                return CheckOutcome(
+                    state=reading.state, poll_interval_seconds=self.poll_normal
+                )
 
             cd = self.load_countdown() or CountdownState(
                 reason=short_reason, started_at=now
@@ -1496,8 +1671,13 @@ class AutoSuspendController:
             return CheckOutcome(state=None, poll_interval_seconds=None)
 
         previous_state = _read_text_file(self.power_state_file) or ""
-        if reading.state != previous_state:
-            _atomic_write(self.power_state_file, f"{reading.state}\n")
+        state_key = (
+            "discharging-ac"
+            if (reading.state == "discharging" and reading.mains_online)
+            else reading.state
+        )
+        if state_key != previous_state:
+            _atomic_write(self.power_state_file, f"{state_key}\n")
 
         if reading.state == "discharging":
             trigger_file = Path(f"{self.power_state_file}.last-check")
@@ -1514,7 +1694,7 @@ class AutoSuspendController:
             if adaptive_poll is not None and adaptive_poll < min_spacing:
                 min_spacing = adaptive_poll
 
-            if reading.state != previous_state or (now - last_check) >= min_spacing:
+            if state_key != previous_state or (now - last_check) >= min_spacing:
                 _atomic_write(trigger_file, f"{now}\n")
                 if run_check_inline:
                     return self.check_once()

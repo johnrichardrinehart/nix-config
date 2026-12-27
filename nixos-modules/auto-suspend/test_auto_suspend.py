@@ -201,6 +201,7 @@ def _reading(
     energy_rate_w: float | None = 10.0,
     voltage_v: float | None = 15.0,
     capacity_level: str = "Normal",
+    mains_online: bool = False,
 ) -> battery_monitor.BatteryReading:
     return battery_monitor.BatteryReading(
         battery_path="/org/freedesktop/UPower/devices/battery_BAT1",
@@ -213,6 +214,7 @@ def _reading(
         energy_rate_w=energy_rate_w,
         voltage_v=voltage_v,
         source="sysfs",
+        mains_online=mains_online,
     )
 
 
@@ -703,6 +705,194 @@ class BatteryMonitorTests(unittest.TestCase):
 
             with mock.patch.object(ctrl, "now", return_value=1200.0):
                 self.assertIsNone(ctrl._read_profiler_state())
+
+    def test_block_inhibitor_defers_cleanly_without_flapping_countdown_or_tone(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _base_config(Path(tmp))
+            cfg["countdown"]["notifications"].insert(
+                0, {"secondsBeforeAction": 300, "urgency": "low", "timeoutMs": 15000}
+            )
+            ctrl = FakeAutoSuspendController(
+                cfg,
+                reading=_reading(percentage=6.0, energy_wh=1.8, energy_rate_w=35.0),
+                now_ts=10000,
+            )
+            ctrl.block_inhibitor_active = True
+
+            # Start 300s countdown -> 5m notification.
+            ctrl.check_once()
+            self.assertEqual(
+                ctrl.notifications[-1]["title"], "Preemptive Hibernate in 5m"
+            )
+            notif_id = ctrl.notifications[-1]["id"]
+
+            # Advance to 5s remaining -> critical sticky notification.
+            ctrl.fake_now = 10295
+            ctrl.check_once()
+            self.assertEqual(ctrl.notifications[-1]["title"], "Hibernating in 5s")
+            self.assertEqual(ctrl.notifications[-1]["timeout_ms"], 0)
+            self.assertEqual(ctrl.notifications[-1]["replace_id"], notif_id)
+
+            # Countdown expires at +300s while block inhibitor denies hibernate.
+            ctrl.fake_now = 10300
+            out = ctrl.check_once()
+            self.assertTrue(out.acted)
+            self.assertEqual(len(ctrl.tones), 1)
+            self.assertEqual(
+                ctrl.notifications[-1]["title"], "Preemptive Hibernate Deferred"
+            )
+            self.assertEqual(ctrl.notifications[-1]["replace_id"], notif_id)
+            self.assertEqual(ctrl.notifications[-1]["timeout_ms"], 15000)
+            notif_count_after_defer = len(ctrl.notifications)
+
+            # 15s and 60s later: must NOT bounce back to a 4m 45s / 5m countdown!
+            for dt in (15, 60, 120):
+                ctrl.fake_now = 10300 + dt
+                out = ctrl.check_once()
+                self.assertFalse(out.acted)
+                self.assertEqual(out.poll_interval_seconds, 30)
+                self.assertEqual(len(ctrl.notifications), notif_count_after_defer)
+
+            # At +180s (repeatSeconds), quietly retries without replaying tone or notifications.
+            ctrl.systemctl_calls.clear()
+            ctrl.fake_now = 10480
+            out = ctrl.check_once()
+            self.assertTrue(out.acted)
+            self.assertEqual(len(ctrl.tones), 1)
+            self.assertEqual(len(ctrl.notifications), notif_count_after_defer)
+            self.assertIn(["/bin/systemctl", "hibernate"], ctrl.systemctl_calls)
+
+            # Once inhibitor clears, next retry hibernates cleanly.
+            ctrl.block_inhibitor_active = False
+            ctrl.systemctl_calls.clear()
+            ctrl.fake_now = 10660
+            out = ctrl.check_once()
+            self.assertTrue(out.acted)
+            self.assertEqual(ctrl.systemctl_calls, [["/bin/systemctl", "hibernate"]])
+
+    def test_post_resume_repeat_cooldown_does_not_inflate_above_repeat_seconds(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _base_config(Path(tmp))
+            cfg["countdown"]["notifications"].insert(
+                0, {"secondsBeforeAction": 300, "urgency": "low", "timeoutMs": 15000}
+            )
+            ctrl = FakeAutoSuspendController(
+                cfg,
+                reading=_reading(percentage=7.0, energy_wh=2.1, energy_rate_w=20.0),
+                now_ts=20000,
+            )
+            ctrl.state_dir.mkdir(parents=True, exist_ok=True)
+            ctrl.runtime_dir.mkdir(parents=True, exist_ok=True)
+            ctrl.state_file.write_text("hibernate 19000\n", encoding="utf-8")
+            (ctrl.runtime_dir / "last-resume").write_text("19985\n", encoding="utf-8")
+
+            # 15s into a 180s post-resume cooldown (165s left): must show 2m 45s, NOT 4m 45s.
+            out = ctrl.check_once()
+            self.assertFalse(out.acted)
+            self.assertEqual(
+                ctrl.notifications[-1]["title"], "Preemptive Hibernate in 2m 45s"
+            )
+
+            # At 180s post-resume (t=20165), hibernates right on schedule.
+            ctrl.fake_now = 20165
+            out = ctrl.check_once()
+            self.assertTrue(out.acted)
+            self.assertIn(["/bin/systemctl", "hibernate"], ctrl.systemctl_calls)
+
+    def test_ac_hybrid_power_charging_discharging_bounce_does_not_flap_notifications(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _base_config(Path(tmp))
+            cfg["countdown"]["notifications"].insert(
+                0, {"secondsBeforeAction": 300, "urgency": "low", "timeoutMs": 15000}
+            )
+            ctrl = FakeAutoSuspendController(
+                cfg,
+                reading=_reading(
+                    state="discharging",
+                    percentage=6.0,
+                    energy_wh=1.8,
+                    energy_rate_w=35.0,
+                    mains_online=False,
+                ),
+                now_ts=30000,
+            )
+            # Unplugged low battery starts 5m countdown.
+            ctrl.check_once()
+            self.assertEqual(len(ctrl.notifications), 1)
+            self.assertEqual(
+                ctrl.notifications[-1]["title"], "Preemptive Hibernate in 5m"
+            )
+
+            # Plugging in AC under heavy load (still reporting discharging, mains_online=True)
+            # immediately dismisses unplugged warnings without starting a new countdown.
+            ctrl.fake_now = 30010
+            ctrl.fake_reading = _reading(
+                state="discharging",
+                percentage=6.0,
+                energy_wh=1.95,
+                energy_rate_w=4.6,
+                mains_online=True,
+            )
+            out = ctrl.check_once()
+            self.assertFalse(out.acted)
+            self.assertGreaterEqual(ctrl.dismiss_count, 1)
+            self.assertEqual(len(ctrl.notifications), 1)
+
+            # Repeated Charging <-> Discharging toggles while mains_online=True must stay silent.
+            for idx, (st, pw, pct) in enumerate(
+                [
+                    ("charging", 5.0, 6.1),
+                    ("discharging", 3.8, 6.1),
+                    ("charging", 5.2, 6.2),
+                    ("discharging", 1.1, 6.2),
+                    ("charging", 5.5, 6.3),
+                ],
+                start=1,
+            ):
+                ctrl.fake_now = 30010 + idx * 5
+                ctrl.fake_reading = _reading(
+                    state=st,
+                    percentage=pct,
+                    energy_wh=1.97,
+                    energy_rate_w=pw,
+                    mains_online=True,
+                )
+                out = ctrl.check_once()
+                self.assertFalse(out.acted)
+                self.assertEqual(len(ctrl.notifications), 1)
+                self.assertEqual(ctrl.systemctl_calls, [])
+
+            # Severely undersized charger that genuinely loses net SoC on AC
+            # down to <=3 min remaining still triggers predictive warning.
+            ctrl.fake_now = 30100
+            ctrl.fake_reading = _reading(
+                state="discharging",
+                percentage=6.0,
+                energy_wh=1.8,
+                energy_rate_w=25.0,
+                mains_online=True,
+            )
+            ctrl.check_once()
+            ctrl.fake_now = 30160
+            ctrl.fake_reading = _reading(
+                state="discharging",
+                percentage=3.5,
+                energy_wh=1.05,
+                energy_rate_w=25.0,
+                mains_online=True,
+            )
+            out = ctrl.check_once()
+            self.assertTrue(out.acted)
+            self.assertIn(
+                ["/bin/systemctl", "--check-inhibitors=no", "hibernate"],
+                ctrl.systemctl_calls,
+            )
 
 
 if __name__ == "__main__":

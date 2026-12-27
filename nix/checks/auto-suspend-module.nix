@@ -636,6 +636,31 @@ pkgs.runCommand "auto-suspend-module" { } ''
     grep -Fx 'tone /fake/goodbye-sweet-love.ogg 0.850' "$TEST_LOG"
     grep -Fx 'systemctl --check-inhibitors=no hibernate' "$TEST_LOG"
     refute grep -Fx 'systemctl --check-inhibitors=no suspend-then-hibernate' "$TEST_LOG"
+
+    # Active sleep block inhibitor above emergency floor replaces the 5s warning
+    # with Preemptive Hibernate Deferred and does not restart a 4m45s/5m countdown.
+    reset_test
+    export TEST_POWER_MODE=discharging TEST_PERCENT=6 TEST_ENERGY=2.4 TEST_ENERGY_FULL=40.0 TEST_ENERGY_RATE=30.0 TEST_VOLTAGE=13.4 TEST_BLOCK_INHIBITOR=1 TEST_PRINT_NOTIFY_ID=1 AUTO_SUSPEND_NOW=12000
+    ${checkBatteryCountdownScript}
+    export AUTO_SUSPEND_NOW=12295
+    ${checkBatteryCountdownScript}
+    : > "$TEST_LOG"
+    export AUTO_SUSPEND_NOW=12300
+    ${checkBatteryCountdownScript}
+    grep -F 'notify Preemptive Hibernate Deferred' "$TEST_LOG" | grep -F 'normal 15000 42'
+    : > "$TEST_LOG"
+    export AUTO_SUSPEND_NOW=12315
+    ${checkBatteryCountdownScript}
+    refute grep -q '^notify ' "$TEST_LOG"
+
+    # Hybrid-power discharging while AC mains is online does not start a 5m countdown.
+    reset_test
+    export AUTO_SUSPEND_PROFILE_STATE_FILE="$TMPDIR/hybrid-ac-profile.json"
+    printf '{"schema_version":1,"updated_at":13000,"device_name":"BAT1","status":"Discharging","mains_online":true,"capacity_level":"Normal","effective_percent":6.0,"raw_percent":48.0,"usable_energy_wh":1.95,"usable_full_wh":30.67,"power_w":3.5,"voltage_v":15.17}\n' > "$AUTO_SUSPEND_PROFILE_STATE_FILE"
+    export AUTO_SUSPEND_NOW=13005
+    ${checkBatteryCountdownScript}
+    refute grep -q '^notify ' "$TEST_LOG"
+    refute grep -q '^systemctl ' "$TEST_LOG"
     unset AUTO_SUSPEND_PROFILE_STATE_FILE
     # Adaptive handle-power-state tightens event spacing when next-poll-seconds is 1.
     reset_test
