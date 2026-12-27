@@ -1189,7 +1189,9 @@ class BatteryProfilerModelTest(unittest.TestCase):
         )
         st_flat = mod.BatteryStateEvaluator().evaluate(sample_low, flat_model)
         st_soc = mod.BatteryStateEvaluator().evaluate(sample_low, soc_model)
-        self.assertGreater(st_soc["cutoff_energy_wh"], st_flat["cutoff_energy_wh"] + 0.5)
+        self.assertGreater(
+            st_soc["cutoff_energy_wh"], st_flat["cutoff_energy_wh"] + 0.5
+        )
         self.assertAlmostEqual(st_soc["r_int_current_ohm"], 1.05, places=3)
 
         sample_mid = make_sample(
@@ -1494,6 +1496,198 @@ class BatteryProfilerModelTest(unittest.TestCase):
                 self.assertIsNone(evs[0]["energy_wh"])
                 meta = json.loads(evs[0]["meta_json"])
                 self.assertEqual(meta["energy_source"], "excluded_ac")
+            finally:
+                store.close()
+
+    def test_high_rint_plateau_sag_does_not_cliff_into_voltage_knee(self) -> None:
+        model = mod.LearnedBatteryModel(
+            battery_id="NVT-Framewo-0196",
+            cell_count=4,
+            v_cutoff_v=12.933,
+            r_int_ohm=0.7377,
+            ocv_curve=[
+                [0.0, 12.933],
+                [0.15, 14.8322],
+                [0.35, 15.0656],
+                [0.45, 15.3148],
+                [0.55, 15.4649],
+                [0.65, 15.7401],
+                [0.75, 16.1222],
+                [0.85, 16.4335],
+                [0.95, 16.8412],
+                [1.0, 16.8912],
+            ],
+            r_int_bins=[
+                [0.15, 0.8587],
+                [0.25, 0.6798],
+                [0.35, 0.7027],
+                [0.45, 0.7314],
+                [0.55, 0.7022],
+                [0.65, 0.7242],
+                [0.75, 0.7859],
+                [0.85, 0.7712],
+                [0.95, 0.8166],
+            ],
+            typical_power_w=16.89,
+            v_chg_max_v=17.389,
+            v_ocv_full_v=16.891,
+            i_term_a=0.05,
+            effective_full_wh=36.483,
+            load_power_intercept_w=12.54,
+            load_power_cpu_slope_w=23.99,
+            charge_power_bins=[],
+            discharge_wh_scale_bins=[],
+            charge_wh_scale_bins=[],
+            hibernate_duration_s=30.4,
+            hibernate_energy_wh=0.54,
+            psys_power_scale=1.0,
+            sample_count=22141,
+            discharge_sample_count=9489,
+            charge_sample_count=11704,
+            cutoff_events=2,
+            charge_complete_events=22,
+            confidence="high",
+        )
+        ev = mod.BatteryStateEvaluator()
+        # Sustained 36.4 W load at 58.6% raw (21.38 Wh) sags terminal V to 13.401 V.
+        st_sag = ev.evaluate(
+            make_sample(
+                ts=1_798_313_000.0,
+                status="Discharging",
+                energy_wh=21.38,
+                full_wh=36.483,
+                voltage_v=13.401,
+                current_a=2.717,
+                power_w=36.41,
+                psys_power_w=39.97,
+            ),
+            model,
+        )
+        self.assertIsNone(st_sag["voltage_based_percent"])
+        self.assertGreater(st_sag["effective_percent"], 40.0)
+
+        # Sudden burst at 47.8% raw where SBS current lags (1.991 A) while psys
+        # already reflects 35.54 W platform draw and terminal V drops to 13.448 V.
+        ev_burst = mod.BatteryStateEvaluator()
+        ev_burst.evaluate(
+            make_sample(
+                ts=1_798_306_514.0,
+                status="Discharging",
+                energy_wh=17.65,
+                full_wh=36.483,
+                voltage_v=14.698,
+                current_a=1.244,
+                power_w=18.28,
+                psys_power_w=16.23,
+            ),
+            model,
+        )
+        st_burst = ev_burst.evaluate(
+            make_sample(
+                ts=1_798_306_530.0,
+                status="Discharging",
+                energy_wh=17.45,
+                full_wh=36.483,
+                voltage_v=13.448,
+                current_a=1.991,
+                power_w=26.77,
+                psys_power_w=35.54,
+            ),
+            model,
+        )
+        self.assertIsNone(st_burst["voltage_based_percent"])
+        self.assertGreater(st_burst["effective_percent"], 30.0)
+
+        # Transient I2C register glitch (< 2.0 V/cell) must not latch 0%.
+        st_glitch = ev.evaluate(
+            make_sample(
+                ts=1_798_313_002.0,
+                status="Discharging",
+                energy_wh=21.35,
+                full_wh=36.483,
+                voltage_v=5.911,
+                current_a=2.70,
+                power_w=36.0,
+            ),
+            model,
+        )
+        self.assertGreater(st_glitch["effective_percent"], 40.0)
+
+        # Real terminal collapse to <= V_cut still snaps immediately to 0%.
+        st_cut = mod.BatteryStateEvaluator().evaluate(
+            make_sample(
+                ts=1_798_313_600.0,
+                status="Discharging",
+                energy_wh=9.0,
+                full_wh=36.483,
+                voltage_v=12.90,
+                current_a=2.70,
+                power_w=34.8,
+            ),
+            model,
+        )
+        self.assertEqual(st_cut["effective_percent_int"], 0)
+
+    def test_completed_kernel_hibernate_followed_by_cold_boot_is_not_unclean_cutoff(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            store = mod.BatteryHistoryStore(root / "history.db")
+            he_path = root / "last_record"
+            try:
+                hib_ts = 1_797_906_730.35
+                store.set_meta("last_boot_id:NVT-Framewo-0196", "boot-hib")
+                store.insert_event(
+                    ts=hib_ts,
+                    boot_id="boot-hib",
+                    battery_id="NVT-Framewo-0196",
+                    kind="hibernate_start",
+                    energy_wh=8.84,
+                    full_wh=37.04,
+                    voltage_v=12.813,
+                    current_a=2.76,
+                    power_w=35.36,
+                    meta={"monotonic_s": 23729.37, "status": "Discharging"},
+                )
+                prep_ns = int((hib_ts + 0.8) * 1_000_000_000)
+                poff_ns = int((hib_ts + 25.4) * 1_000_000_000)
+                he_path.write_text(
+                    "\n".join(
+                        [
+                            "source=efi",
+                            "version=1",
+                            f"prepare_wall_ns={prep_ns}",
+                            f"poweroff_wall_ns={poff_ns}",
+                            "total_ms=24600",
+                            "prealloc_ms=5200",
+                            "write_ms=16100",
+                            "psys_valid=1",
+                            "psys_total_uj=720000000",
+                            "psys_write_uj=510000000",
+                            "bat_valid=1",
+                            "bat_start_uwh=8840000",
+                            "bat_end_uwh=8620000",
+                            "bat_delta_uwh=220000",
+                            "bat_start_uv=12813000",
+                            "bat_end_uv=12640000",
+                            "ac_valid=1",
+                            "ac_online_start=0",
+                            "ac_online_end=0",
+                        ]
+                    )
+                    + "\n"
+                )
+                detected = store.detect_previous_boot_cutoff(
+                    "NVT-Framewo-0196",
+                    "boot-cold-next",
+                    hibernate_energy_path=he_path,
+                )
+                self.assertFalse(detected)
+                self.assertEqual(
+                    len(store.fetch_events("NVT-Framewo-0196", kind="unclean_cutoff")),
+                    0,
+                )
             finally:
                 store.close()
 

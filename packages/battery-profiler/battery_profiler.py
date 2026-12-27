@@ -554,7 +554,11 @@ def _find_voltage_cutoff_soc(
         | {float(p[0]) for p in r_int_bins}
     )
     loaded = [
-        (q, _interp_curve(ocv_curve, q) - i_load * _r_int_at(r_int_bins, q, fallback_r_int))
+        (
+            q,
+            _interp_curve(ocv_curve, q)
+            - i_load * _r_int_at(r_int_bins, q, fallback_r_int),
+        )
         for q in qs
     ]
     if loaded[-1][1] <= v_cutoff_v:
@@ -806,7 +810,11 @@ class BatteryHistoryStore:
         )
 
     def detect_previous_boot_cutoff(
-        self, battery_id: str, current_boot_id: str
+        self,
+        battery_id: str,
+        current_boot_id: str,
+        *,
+        hibernate_energy_path: pathlib.Path | None = None,
     ) -> bool:
         """Detect if the preceding boot ended uncleanly while discharging."""
         prev_boot = self.get_meta(f"last_boot_id:{battery_id}")
@@ -855,6 +863,18 @@ class BatteryHistoryStore:
         uncompleted_hibernate = last_hib_start is not None and (
             last_clean is None or float(last_hib_start["ts"]) > float(last_clean["ts"])
         )
+        if (
+            uncompleted_hibernate
+            and last_hib_start is not None
+            and hibernate_energy_path is not None
+        ):
+            krec = read_kernel_hibernate_record(hibernate_energy_path)
+            if krec is not None:
+                hib_ts = float(last_hib_start["ts"])
+                prep_s = krec["prepare_wall_ns"] / 1_000_000_000.0
+                poff_s = krec["poweroff_wall_ns"] / 1_000_000_000.0
+                if hib_ts - 60.0 <= prep_s <= hib_ts + 300.0 and poff_s >= prep_s:
+                    return False
 
         discharging = (
             hib_status == "Discharging"
@@ -1707,7 +1727,8 @@ class BatteryStateEvaluator:
         alpha_fast = 1.0 - math.exp(-dt / 4.0)
         alpha_eta = 1.0 - math.exp(-dt / 180.0)
 
-        if sample.voltage_v is not None:
+        min_valid_v = 2.0 * model.cell_count
+        if sample.voltage_v is not None and sample.voltage_v >= min_valid_v:
             self._v_slow = (
                 sample.voltage_v
                 if self._v_slow is None
@@ -1812,18 +1833,47 @@ class BatteryStateEvaluator:
             )
             energy_based_pct = 100.0 * f_e
 
-            # Lag-free terminal-voltage cutoff knee guard:
-            # Above V_cut + 0.15 V/cell, trust coulomb energy against load-adjusted
-            # q_cut (Li-ion's mid-SoC OCV plateau is too flat for OCV inversion, and
-            # mixing fast V with lagged fuel-gauge I creates false dips). Inside the
-            # steep low-voltage knee, map smoothed terminal voltage directly to 0..10%,
-            # snapping to 0% immediately if live voltage hits V_cut.
-            v_knee_span = 0.15 * model.cell_count
-            if sample.voltage_v is not None and sample.voltage_v <= model.v_cutoff_v:
+            # Terminal-voltage cutoff knee guard:
+            # Cap the knee span at the model's loaded voltage at 10% effective
+            # charge so ohmic IR sag on the flat mid-SoC plateau cannot trigger
+            # a discontinuous <=10% drop, while genuine low-voltage collapse
+            # maps smoothly to 0..10% and snaps to 0% at V_cut.
+            psys_scale_now = (
+                model.psys_power_scale
+                if model.psys_power_scale is not None
+                else DEFAULT_PSYS_POWER_SCALE
+            )
+            i_knee = (
+                max(i_load, sample.current_a)
+                if sample.current_a is not None
+                else i_load
+            )
+            if (
+                not sample.mains_online
+                and sample.psys_power_w is not None
+                and sample.voltage_v is not None
+                and sample.voltage_v > 2.0 * model.cell_count
+            ):
+                i_psys = (sample.psys_power_w * psys_scale_now) / sample.voltage_v
+                i_knee = max(i_knee, i_psys)
+
+            q_10 = min(1.0, q_cut + 0.10 * (1.0 - q_cut))
+            v_loaded_10 = _interp_curve(model.ocv_curve, q_10) - i_knee * _r_int_at(
+                model.r_int_bins, q_10, model.r_int_ohm
+            )
+            v_knee_span = max(
+                0.02 * model.cell_count,
+                min(0.15 * model.cell_count, v_loaded_10 - model.v_cutoff_v),
+            )
+            min_valid_v = 2.0 * model.cell_count
+            if (
+                sample.voltage_v is not None
+                and min_valid_v <= sample.voltage_v <= model.v_cutoff_v
+            ):
                 voltage_based_pct = 0.0
             elif (
                 self._v_fast is not None
-                and self._v_fast <= model.v_cutoff_v + v_knee_span
+                and min_valid_v <= self._v_fast <= model.v_cutoff_v + v_knee_span
             ):
                 voltage_based_pct = 10.0 * max(
                     0.0, (self._v_fast - model.v_cutoff_v) / v_knee_span
@@ -2093,10 +2143,14 @@ def run_daemon(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGINT, handle_signal)
 
     prev_cpu = read_cpu_ticks()
-    powercap_root = pathlib.Path(getattr(args, "powercap_root", str(DEFAULT_POWERCAP_ROOT)))
+    powercap_root = pathlib.Path(
+        getattr(args, "powercap_root", str(DEFAULT_POWERCAP_ROOT))
+    )
     psys_init = read_psys_energy_uj(powercap_root)
     prev_psys: tuple[float, int, int] | None = (
-        (time.monotonic(), psys_init[0], psys_init[1]) if psys_init is not None else None
+        (time.monotonic(), psys_init[0], psys_init[1])
+        if psys_init is not None
+        else None
     )
     last_db_write = 0.0
     last_fit = 0.0
@@ -2141,7 +2195,18 @@ def run_daemon(args: argparse.Namespace) -> int:
 
             if sample.battery_id not in boot_checked_ids:
                 boot_checked_ids.add(sample.battery_id)
-                if store.detect_previous_boot_cutoff(sample.battery_id, boot_id):
+                he_path = pathlib.Path(
+                    getattr(
+                        args,
+                        "hibernate_energy_path",
+                        str(DEFAULT_HIBERNATE_ENERGY_PATH),
+                    )
+                )
+                if store.detect_previous_boot_cutoff(
+                    sample.battery_id,
+                    boot_id,
+                    hibernate_energy_path=he_path,
+                ):
                     print(
                         f"Detected unclean discharging cutoff from previous boot for {sample.battery_id}",
                         flush=True,
@@ -2368,7 +2433,9 @@ def cmd_record_event(args: argparse.Namespace) -> int:
                     if isinstance(meta.get("mains_online"), bool):
                         start_mains = meta["mains_online"]
                     if last["energy_wh"] is not None:
-                        raw_resume_delta_wh = float(last["energy_wh"]) - sample.energy_wh
+                        raw_resume_delta_wh = (
+                            float(last["energy_wh"]) - sample.energy_wh
+                        )
 
             sleep_outcome = getattr(args, "sleep_outcome", "auto")
             outcome_map = {
@@ -2469,7 +2536,12 @@ def cmd_record_event(args: argparse.Namespace) -> int:
                     ac_added_wh = 0.0
                     valid_bat = bat_pre_wh is not None and bat_pre_wh > 0.01
                     valid_psys = psys_total_wh is not None and psys_total_wh > 0.01
-                    if valid_bat and valid_psys and bat_pre_wh is not None and psys_total_wh is not None:
+                    if (
+                        valid_bat
+                        and valid_psys
+                        and bat_pre_wh is not None
+                        and psys_total_wh is not None
+                    ):
                         energy_wh = max(bat_pre_wh, psys_total_wh)
                         energy_source = "kernel_battery_and_psys"
                     elif valid_bat and bat_pre_wh is not None:
@@ -2612,8 +2684,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     r_bins = m.get("r_int_bins")
     if isinstance(r_bins, list) and r_bins:
         bin_str = ", ".join(
-            f"{int(round(float(q) * 100))}%={float(r):.3f}"
-            for q, r in r_bins
+            f"{int(round(float(q) * 100))}%={float(r):.3f}" for q, r in r_bins
         )
         print(f"R_int(SoC):     {bin_str} ohm")
     last_hib = m.get("last_hibernate")
