@@ -1061,6 +1061,7 @@ in
   # Bind Caddy only to the public IPv4 address so nebula-registry keeps 10.77.0.1:443.
   services.caddy = {
     enable = true;
+    enableReload = false;
     globalConfig = ''
       admin off
       default_bind ${publicAddress}
