@@ -6,6 +6,7 @@
 }:
 {
   imports = [
+    ./fsend.nix
     ./nebula.nix
     ./neocache.nix
   ];

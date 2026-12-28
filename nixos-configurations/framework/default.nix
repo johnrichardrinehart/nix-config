@@ -1,8 +1,14 @@
-{ config, inputs, pkgs, ... }:
+{
+  config,
+  inputs,
+  pkgs,
+  ...
+}:
 {
   imports = [
     ./framie.nix
     ./framework.nix
+    ./fsend.nix
     ./git-send-email.nix
     ./nebula.nix
     ./neocache.nix

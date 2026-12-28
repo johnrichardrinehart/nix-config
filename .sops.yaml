@@ -50,3 +50,8 @@ creation_rules:
       - age:
           - *framework
           - *thinkie
+  - path_regex: secrets/fsend\.yaml$
+    key_groups:
+      - age:
+          - *framework
+          - *thinkie
