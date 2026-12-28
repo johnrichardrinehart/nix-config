@@ -85,6 +85,7 @@ inputs: {
         };
         focus-or-spawn.fuzzel = final.fuzzel;
         fprintd.fprintd = prev.fprintd;
+        fsend-web.fsend = johnPkgs.fsend;
         framework-ec-flash = {
           inherit (johnPkgs) framework-ec;
           frameworkTool = final.framework-tool;

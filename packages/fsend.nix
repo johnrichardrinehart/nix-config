@@ -19,7 +19,10 @@ buildGo127Module (finalAttrs: {
     hash = "sha256-LH3EOtoqP+G40ZyNK9mTkAzG9zarwTlOzEgPjTHA6t0=";
   };
 
-  patches = [ ./patches/fsend-qr.patch ];
+  patches = [
+    ./patches/fsend-qr.patch
+    ./patches/fsend-web.patch
+  ];
 
   vendorHash = "sha256-ETOB3DtDbHBD+haa00AIhbyQUkONX/W7dcszGPWctok=";
 

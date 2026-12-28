@@ -1,0 +1,683 @@
+diff -ruN a/cmd/fsend/internet.go b/cmd/fsend/internet.go
+--- a/cmd/fsend/internet.go	2026-12-28 17:57:35.926132252 -0500
++++ b/cmd/fsend/internet.go	2026-12-28 17:59:24.626909883 -0500
+@@ -462,6 +462,17 @@
+ 	)
+ 	if controlling {
+ 		dctx, dcancel := context.WithTimeout(ctx, iceBudget)
++		stopDecisionWatch := make(chan struct{})
++		go func() {
++			select {
++			case c := <-decision:
++				if c == pathChoiceRelay {
++					debugf("ICE: remote peer requested relay; skipping direct wait")
++					dcancel()
++				}
++			case <-stopDecisionWatch:
++			}
++		}()
+ 		cutoff := time.AfterFunc(noSrflxCutoff, func() {
+ 			if !srflx.Load() {
+ 				debugf("ICE: no server-reflexive candidate on either side after %s; using the relay", uxlog.HumanDuration(noSrflxCutoff))
+@@ -469,6 +480,7 @@
+ 			}
+ 		})
+ 		conn, dialErr = agent.Dial(dctx)
++		close(stopDecisionWatch)
+ 		cutoff.Stop()
+ 		dcancel()
+ 		if dialErr == nil {
+diff -ruN a/cmd/fsend/root.go b/cmd/fsend/root.go
+--- a/cmd/fsend/root.go	2026-12-28 17:57:36.254603190 -0500
++++ b/cmd/fsend/root.go	2026-12-28 17:59:24.760909379 -0500
+@@ -834,9 +834,16 @@
+ 		return runSend(f, f.posArgs)
+ 	}
+ 
+-	// Single arg: code-vs-path auto-detect (including fsend:// QR URIs).
++	// Single arg: code-vs-path auto-detect (including fsend:// and https:// share URIs).
+ 	arg := f.posArgs[0]
+-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(arg)), "fsend://") {
++	lowerArg := strings.ToLower(strings.TrimSpace(arg))
++	isShareURI := strings.HasPrefix(lowerArg, "fsend://")
++	if !isShareURI && (strings.HasPrefix(lowerArg, "https://") || strings.HasPrefix(lowerArg, "http://")) {
++		if _, statErr := os.Lstat(arg); statErr != nil {
++			isShareURI = true
++		}
++	}
++	if isShareURI {
+ 		c, srv, loc, err := qrcode.ParseQRPayload(arg)
+ 		if err != nil {
+ 			return fmt.Errorf("%w: %v", fserrors.ErrInvalidCodeFormat, err)
+diff -ruN a/internal/qrcode/qrcode.go b/internal/qrcode/qrcode.go
+--- a/internal/qrcode/qrcode.go	2026-12-28 17:57:36.256593560 -0500
++++ b/internal/qrcode/qrcode.go	2026-12-28 17:59:24.666909732 -0500
+@@ -112,13 +112,14 @@
+ }
+ 
+ // ParseQRPayload extracts a validated share code and optional routing hints
+-// from a scanned fsend:// URI, CLI command line, or bare share code.
++// from a scanned fsend:// URI, https:// web share link, CLI command line, or bare share code.
+ func ParseQRPayload(raw string) (code, server string, localOnly bool, err error) {
+ 	s := strings.TrimSpace(raw)
+ 	if s == "" {
+ 		return "", "", false, errors.New("empty QR payload")
+ 	}
+-	if strings.HasPrefix(strings.ToLower(s), "fsend://") {
++	lower := strings.ToLower(s)
++	if strings.HasPrefix(lower, "fsend://") {
+ 		u, uerr := url.Parse(s)
+ 		if uerr != nil {
+ 			return "", "", false, fmt.Errorf("invalid fsend URI: %w", uerr)
+@@ -135,6 +136,38 @@
+ 		srv := strings.TrimSpace(q.Get("server"))
+ 		return c, srv, loc, nil
+ 	}
++	if strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://") {
++		u, uerr := url.Parse(s)
++		if uerr != nil || u.Host == "" {
++			return "", "", false, fmt.Errorf("invalid share URL: %w", uerr)
++		}
++		var candidates []string
++		frag := strings.TrimSpace(u.Fragment)
++		if frag != "" {
++			if fq, ferr := url.ParseQuery(frag); ferr == nil && fq.Get("code") != "" {
++				candidates = append(candidates, fq.Get("code"))
++			}
++			candidates = append(candidates, strings.TrimPrefix(frag, "/"))
++		}
++		q := u.Query()
++		if q.Get("code") != "" {
++			candidates = append(candidates, q.Get("code"))
++		}
++		if p := strings.Trim(u.Path, "/"); p != "" {
++			candidates = append(candidates, p)
++		}
++		for _, cand := range candidates {
++			norm := strings.ToLower(strings.TrimSpace(cand))
++			if codepkg.Validate(norm) == nil {
++				srv := strings.TrimSpace(q.Get("server"))
++				if srv == "" {
++					srv = u.Host
++				}
++				return norm, srv, false, nil
++			}
++		}
++		return "", "", false, errors.New("no valid fsend share code found in URL")
++	}
+ 	fields := strings.Fields(s)
+ 	for i := range fields {
+ 		tok := strings.ToLower(strings.TrimSpace(fields[i]))
+diff -ruN a/internal/qrcode/qrcode_test.go b/internal/qrcode/qrcode_test.go
+--- a/internal/qrcode/qrcode_test.go	2026-12-28 17:57:36.256695595 -0500
++++ b/internal/qrcode/qrcode_test.go	2026-12-28 17:59:24.711909563 -0500
+@@ -31,4 +31,13 @@
+ 	if len(lines) == 0 || !strings.Contains(lines[0], "\x1b[30;47m") {
+ 		t.Fatalf("expected ANSI black-on-white QR terminal lines, got %d lines", len(lines))
+ 	}
++
++	webURL := "https://fsend.johnrinehart.dev/#" + c
++	webCode, webSrv, webLocal, err := ParseQRPayload(webURL)
++	if err != nil {
++		t.Fatalf("ParseQRPayload(webURL): %v", err)
++	}
++	if webCode != c || webSrv != "fsend.johnrinehart.dev" || webLocal {
++		t.Fatalf("got (%q, %q, %v), want (%q, fsend.johnrinehart.dev, false)", webCode, webSrv, webLocal, c)
++	}
+ }
+diff -ruN a/internal/relay/wsconn.go b/internal/relay/wsconn.go
+--- a/internal/relay/wsconn.go	2026-12-28 17:57:36.130758188 -0500
++++ b/internal/relay/wsconn.go	2026-12-28 17:58:46.556052846 -0500
+@@ -40,9 +40,16 @@
+ // ConnectWS opens the WebSocket to wsURL without registering. ctx bounds
+ // the dial only.
+ func ConnectWS(ctx context.Context, wsURL string, header http.Header) (*WSLink, error) {
++	return ConnectWSWithSubprotocols(ctx, wsURL, header, nil)
++}
++
++// ConnectWSWithSubprotocols opens the WebSocket to wsURL with optional
++// subprotocols (used by browser clients to present single-use tickets)
++// without registering. ctx bounds the dial only.
++func ConnectWSWithSubprotocols(ctx context.Context, wsURL string, header http.Header, subprotocols []string) (*WSLink, error) {
+ 	// On success the body is the upgraded connection, owned by ws;
+ 	// wsDialErr closes it on failure.
+-	ws, resp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: header}) //nolint:bodyclose
++	ws, resp, err := dialRelayWS(ctx, wsURL, header, subprotocols) //nolint:bodyclose
+ 	if err != nil {
+ 		return nil, wsDialErr(resp, err)
+ 	}
+@@ -68,7 +75,7 @@
+ // to wsURL, has the server echo a message, and returns the response
+ // headers (the server names its UDP relay address there).
+ func ProbeWS(ctx context.Context, wsURL string, header http.Header) (http.Header, error) {
+-	ws, resp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: header}) //nolint:bodyclose // see DialWS
++	ws, resp, err := dialRelayWS(ctx, wsURL, header, nil) //nolint:bodyclose // see DialWS
+ 	if err != nil {
+ 		return nil, wsDialErr(resp, err)
+ 	}
+diff -ruN a/internal/relay/wsdial_js.go b/internal/relay/wsdial_js.go
+--- a/internal/relay/wsdial_js.go	1969-12-31 19:00:00.000000000 -0500
++++ b/internal/relay/wsdial_js.go	2026-12-28 17:58:46.619052609 -0500
+@@ -0,0 +1,16 @@
++//go:build js
++
++package relay
++
++import (
++	"context"
++	"net/http"
++
++	"github.com/coder/websocket"
++)
++
++func dialRelayWS(ctx context.Context, wsURL string, _ http.Header, subprotocols []string) (*websocket.Conn, *http.Response, error) {
++	return websocket.Dial(ctx, wsURL, &websocket.DialOptions{
++		Subprotocols: subprotocols,
++	})
++}
+diff -ruN a/internal/relay/wsdial_notjs.go b/internal/relay/wsdial_notjs.go
+--- a/internal/relay/wsdial_notjs.go	1969-12-31 19:00:00.000000000 -0500
++++ b/internal/relay/wsdial_notjs.go	2026-12-28 17:58:46.574052778 -0500
+@@ -0,0 +1,17 @@
++//go:build !js
++
++package relay
++
++import (
++	"context"
++	"net/http"
++
++	"github.com/coder/websocket"
++)
++
++func dialRelayWS(ctx context.Context, wsURL string, header http.Header, subprotocols []string) (*websocket.Conn, *http.Response, error) {
++	return websocket.Dial(ctx, wsURL, &websocket.DialOptions{
++		HTTPHeader:   header,
++		Subprotocols: subprotocols,
++	})
++}
+diff -ruN a/internal/relay/ws.go b/internal/relay/ws.go
+--- a/internal/relay/ws.go	2026-12-28 17:57:36.129562467 -0500
++++ b/internal/relay/ws.go	2026-12-28 17:58:46.539052910 -0500
+@@ -23,6 +23,15 @@
+ // Caddy cuts a backend read after 30 s) and detects a dead TCP peer.
+ const wsPingInterval = 15 * time.Second
+ 
++// WSSubprotocol is the WebSocket subprotocol negotiated by browser clients
++// that present a one-time allocation ticket alongside it.
++const WSSubprotocol = "fsend.v1"
++
++// WSTicketSubprotocolPrefix prefixes the single-use ticket subprotocol entry
++// offered by browser clients that cannot set custom HTTP headers on WebSocket
++// upgrades.
++const WSTicketSubprotocolPrefix = "fsend.ticket."
++
+ // wsLink is one WebSocket peer's outbound side.
+ type wsLink struct {
+ 	out  chan []byte
+@@ -135,5 +144,8 @@
+ // acceptWS upgrades r. net/http clears its ReadTimeout deadline on hijack,
+ // so a long-lived link isn't cut (TestRelayWS_OutlivesReadTimeout).
+ func acceptWS(w http.ResponseWriter, r *http.Request) (*websocket.Conn, error) {
+-	return websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionDisabled})
++	return websocket.Accept(w, r, &websocket.AcceptOptions{
++		Subprotocols:    []string{WSSubprotocol},
++		CompressionMode: websocket.CompressionDisabled,
++	})
+ }
+diff -ruN a/internal/server/relayws.go b/internal/server/relayws.go
+--- a/internal/server/relayws.go	2026-12-28 17:57:36.138178915 -0500
++++ b/internal/server/relayws.go	2026-12-28 17:58:46.846051757 -0500
+@@ -1,11 +1,22 @@
+ package server
+ 
+ import (
++	"crypto/rand"
++	"crypto/subtle"
++	"encoding/hex"
+ 	"net/http"
++	"strings"
++	"time"
+ 
+ 	"github.com/polius/fsend/internal/relay"
+ )
+ 
++const (
++	wsTicketBytes          = 32
++	wsTicketTTL            = 30 * time.Second
++	maxWSTicketsPerSession = 8
++)
++
+ // relayWSServer is the relay's TCP fallback (internal/relay.Server). It is
+ // optional on the allocator, so test fakes and relays without it still fit.
+ type relayWSServer interface {
+@@ -23,36 +34,130 @@
+ 	return ws
+ }
+ 
++func (sess *session) mintWSTicket(now time.Time) (string, error) {
++	keep := sess.wsTickets[:0]
++	for _, entry := range sess.wsTickets {
++		if now.Before(entry.expires) {
++			keep = append(keep, entry)
++		}
++	}
++	if len(keep) >= maxWSTicketsPerSession {
++		keep = keep[len(keep)-(maxWSTicketsPerSession-1):]
++	}
++	var raw [wsTicketBytes]byte
++	if _, err := rand.Read(raw[:]); err != nil {
++		sess.wsTickets = keep
++		return "", err
++	}
++	ticket := hex.EncodeToString(raw[:])
++	sess.wsTickets = append(keep, wsTicketEntry{
++		ticket:  ticket,
++		expires: now.Add(wsTicketTTL),
++	})
++	return ticket, nil
++}
++
++func (sess *session) consumeWSTicket(got string, now time.Time) bool {
++	if len(got) != wsTicketBytes*2 {
++		return false
++	}
++	matched := -1
++	keep := sess.wsTickets[:0]
++	for _, entry := range sess.wsTickets {
++		if !now.Before(entry.expires) {
++			continue
++		}
++		eq := subtle.ConstantTimeCompare([]byte(entry.ticket), []byte(got)) == 1
++		if eq && matched < 0 {
++			matched = len(keep)
++			continue
++		}
++		keep = append(keep, entry)
++	}
++	sess.wsTickets = keep
++	return matched >= 0
++}
++
++func extractRelayWSTicket(r *http.Request) string {
++	for _, hdr := range r.Header.Values("Sec-WebSocket-Protocol") {
++		for part := range strings.SplitSeq(hdr, ",") {
++			tok := strings.TrimSpace(part)
++			if ticket, ok := strings.CutPrefix(tok, relay.WSTicketSubprotocolPrefix); ok && len(ticket) == wsTicketBytes*2 {
++				return ticket
++			}
++		}
++	}
++	return ""
++}
++
+ // relayWebSocket is GET /v1/relay/ws: the relay over a WebSocket, for
+-// clients whose network blocks UDP. With a session_id it is authenticated
+-// like allocateRelay and carries that session's relay traffic; without one
+-// it is a reachability probe for `fsend doctor`, which also learns the
+-// relay's UDP address from the RelayAddrHeader.
++// clients whose network blocks UDP (or browser clients without raw UDP).
++// With a session_id it is authenticated either via headers (like allocateRelay)
++// or via a single-use Sec-WebSocket-Protocol ticket minted by allocateRelay;
++// without a session_id it is a reachability probe for `fsend doctor`.
+ func (s *Server) relayWebSocket(w http.ResponseWriter, r *http.Request) {
+-	ws := s.relayTCPFallback()
+-	if ws == nil {
+-		writeJSONError(w, http.StatusServiceUnavailable, "relay TCP fallback not available on this server")
+-		return
++	headerAuthed := s.cfg.ServerPassword == "" || authTokenEqual(s.cfg.ServerPassword, r.Header.Get(AuthHeader))
++	rejectServerAuth := func() {
++		s.met.rejAuth.Add(1)
++		w.Header().Set("WWW-Authenticate", `X-Fsend-Auth realm="fsend"`)
++		writeJSONError(w, http.StatusUnauthorized, "server password required")
+ 	}
++
+ 	id := r.URL.Query().Get("session_id")
+ 	if id == "" {
++		if !headerAuthed {
++			rejectServerAuth()
++			return
++		}
++		ws := s.relayTCPFallback()
++		if ws == nil {
++			writeJSONError(w, http.StatusServiceUnavailable, "relay TCP fallback not available on this server")
++			return
++		}
+ 		w.Header().Set(RelayAddrHeader, s.relayAddrFor(r))
+ 		ws.ProbeWS(w, r)
+ 		return
+ 	}
++
++	ticket := extractRelayWSTicket(r)
+ 	s.mu.Lock()
+ 	sess, ok := s.byID[id]
+ 	if !ok || !sess.relayTokenSet {
+ 		s.mu.Unlock()
++		if !headerAuthed {
++			rejectServerAuth()
++			return
++		}
++		if s.relayTCPFallback() == nil {
++			writeJSONError(w, http.StatusServiceUnavailable, "relay TCP fallback not available on this server")
++			return
++		}
+ 		writeJSONError(w, http.StatusNotFound, "relay not allocated for this session")
+ 		return
+ 	}
+-	if _, authed := sess.sideForToken(bearerToken(r)); !authed {
++	authed := false
++	if headerAuthed {
++		_, authed = sess.sideForToken(bearerToken(r))
++	}
++	if !authed && ticket != "" {
++		authed = sess.consumeWSTicket(ticket, time.Now())
++	}
++	if !authed {
+ 		s.mu.Unlock()
++		if !headerAuthed {
++			rejectServerAuth()
++			return
++		}
+ 		writeJSONError(w, http.StatusUnauthorized, "missing or invalid role token")
+ 		return
+ 	}
+ 	tok := sess.relayToken
+ 	s.mu.Unlock()
++
++	ws := s.relayTCPFallback()
++	if ws == nil {
++		writeJSONError(w, http.StatusServiceUnavailable, "relay TCP fallback not available on this server")
++		return
++	}
+ 	ws.ServeWS(w, r, tok)
+ }
+diff -ruN a/internal/server/relayws_ticket_test.go b/internal/server/relayws_ticket_test.go
+--- a/internal/server/relayws_ticket_test.go	1969-12-31 19:00:00.000000000 -0500
++++ b/internal/server/relayws_ticket_test.go	2026-12-28 17:59:24.799909233 -0500
+@@ -0,0 +1,149 @@
++package server_test
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++
++	"github.com/polius/fsend/internal/code"
++	"github.com/polius/fsend/internal/relay"
++	"github.com/polius/fsend/internal/server"
++	"github.com/polius/fsend/internal/wire"
++)
++
++func TestAuthCheckAndRelayWSTicket(t *testing.T) {
++	const serverPw = "correct-horse-battery-staple-1234"
++
++	udpConn, err := net.ListenPacket("udp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatalf("ListenPacket: %v", err)
++	}
++	defer func() { _ = udpConn.Close() }()
++
++	relayCtx, relayCancel := context.WithCancel(context.Background())
++	defer relayCancel()
++	relaySrv := relay.NewServer(udpConn, relay.ServerConfig{})
++	go func() { _ = relaySrv.Run(relayCtx) }()
++
++	udpPort := udpConn.LocalAddr().(*net.UDPAddr).Port
++	srv := server.New(server.Config{
++		ServerVersion:  "1.24.1",
++		ServerPassword: serverPw,
++	}).WithRelay(relaySrv, udpPort)
++
++	ts := httptest.NewServer(srv.Handler())
++	defer ts.Close()
++
++	hc := ts.Client()
++
++	// 1. Unauthenticated /v1/auth/check must return 401.
++	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/auth/check", nil)
++	resp, err := hc.Do(req)
++	if err != nil {
++		t.Fatalf("GET /v1/auth/check: %v", err)
++	}
++	_ = resp.Body.Close()
++	if resp.StatusCode != http.StatusUnauthorized {
++		t.Fatalf("unauthenticated /v1/auth/check status = %d, want 401", resp.StatusCode)
++	}
++
++	// 2. Authenticated /v1/auth/check must return 200.
++	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/v1/auth/check", nil)
++	req.Header.Set(server.AuthHeader, serverPw)
++	resp, err = hc.Do(req)
++	if err != nil {
++		t.Fatalf("authenticated GET /v1/auth/check: %v", err)
++	}
++	var checkOut server.AuthCheckResponse
++	if err := json.NewDecoder(resp.Body).Decode(&checkOut); err != nil {
++		_ = resp.Body.Close()
++		t.Fatalf("decode /v1/auth/check: %v", err)
++	}
++	_ = resp.Body.Close()
++	if resp.StatusCode != http.StatusOK || !checkOut.Authenticated || !checkOut.PasswordRequired {
++		t.Fatalf("unexpected /v1/auth/check response: status=%d body=%+v", resp.StatusCode, checkOut)
++	}
++
++	// 3. Create session + allocate relay to obtain a single-use ws_ticket.
++	shareCode, err := code.Generate()
++	if err != nil {
++		t.Fatalf("code.Generate: %v", err)
++	}
++	slot := code.SlotAt(shareCode, code.Epoch(time.Now()))
++	createBody, _ := json.Marshal(server.CreateSessionRequest{
++		ClientVersion: "1.24.1",
++		Slot:          slot,
++	})
++	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/v1/session", bytes.NewReader(createBody))
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set(server.AuthHeader, serverPw)
++	req.Header.Set(server.ProtocolHeader, "1")
++	req.Header.Set("User-Agent", "fsend/1.24.1")
++	if wire.ProtocolVersion > 1 {
++		req.Header.Set(server.ProtocolHeader, "99")
++	}
++	resp, err = hc.Do(req)
++	if err != nil {
++		t.Fatalf("POST /v1/session: %v", err)
++	}
++	var created server.CreateSessionResponse
++	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
++		_ = resp.Body.Close()
++		t.Fatalf("decode CreateSessionResponse: %v", err)
++	}
++	_ = resp.Body.Close()
++	if resp.StatusCode != http.StatusOK {
++		t.Fatalf("create session status = %d, want 200", resp.StatusCode)
++	}
++
++	allocBody, _ := json.Marshal(server.RelayAllocateRequest{SessionID: created.SessionID})
++	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/v1/relay/allocate", bytes.NewReader(allocBody))
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set(server.AuthHeader, serverPw)
++	req.Header.Set("Authorization", "Bearer "+created.RoleToken)
++	resp, err = hc.Do(req)
++	if err != nil {
++		t.Fatalf("POST /v1/relay/allocate: %v", err)
++	}
++	var alloc server.RelayAllocateResponse
++	if err := json.NewDecoder(resp.Body).Decode(&alloc); err != nil {
++		_ = resp.Body.Close()
++		t.Fatalf("decode RelayAllocateResponse: %v", err)
++	}
++	_ = resp.Body.Close()
++	if resp.StatusCode != http.StatusOK || alloc.WSTicket == "" {
++		t.Fatalf("allocate status=%d ws_ticket=%q, want 200 with non-empty ticket", resp.StatusCode, alloc.WSTicket)
++	}
++
++	tok, err := relay.ParseToken(alloc.SessionToken)
++	if err != nil {
++		t.Fatalf("ParseToken: %v", err)
++	}
++
++	// 4. Connect to /v1/relay/ws WITHOUT X-Fsend-Auth or Authorization headers,
++	// using ONLY Sec-WebSocket-Protocol ticket (mimicking a browser WebSocket).
++	wsURL := ts.URL + "/v1/relay/ws?session_id=" + created.SessionID
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	subprotos := []string{relay.WSSubprotocol, relay.WSTicketSubprotocolPrefix + alloc.WSTicket}
++	link, err := relay.ConnectWSWithSubprotocols(ctx, wsURL, nil, subprotos)
++	if err != nil {
++		t.Fatalf("ConnectWSWithSubprotocols with valid ticket failed: %v", err)
++	}
++	rc, err := link.Register(ctx, tok, relay.PeerIDFor(created.RoleToken))
++	if err != nil {
++		t.Fatalf("Register over ticket-authenticated WS failed: %v", err)
++	}
++	_ = rc.Close()
++
++	// 5. Replaying the consumed ws_ticket must fail with HTTP 401.
++	if replayLink, err := relay.ConnectWSWithSubprotocols(ctx, wsURL, nil, subprotos); err == nil {
++		replayLink.Close()
++		t.Fatalf("expected consumed ws_ticket replay to be rejected")
++	}
++}
+diff -ruN a/internal/server/server.go b/internal/server/server.go
+--- a/internal/server/server.go	2026-12-28 17:57:36.139081240 -0500
++++ b/internal/server/server.go	2026-12-28 17:58:46.822051847 -0500
+@@ -290,6 +290,7 @@
+ 	m.HandleFunc("POST /v1/relay/allocate", s.allocateRelay)
+ 	m.HandleFunc("GET /v1/relay/status", s.relayStatus)
+ 	m.HandleFunc("GET /v1/relay/ws", s.relayWebSocket)
++	m.HandleFunc("GET /v1/auth/check", s.authCheck)
+ 	// /health is the legacy combined probe (kept for existing monitors and
+ 	// the documented Docker HEALTHCHECK); /healthz is pure liveness (always
+ 	// 200 — the process is up); /readyz is readiness (503 while a wired
+@@ -391,6 +392,13 @@
+ 		case "/health", "/healthz", "/readyz", "/":
+ 			inner.ServeHTTP(w, r)
+ 			return
++		case "/v1/relay/ws":
++			if r.Header.Get(AuthHeader) == "" &&
++				r.URL.Query().Get("session_id") != "" &&
++				extractRelayWSTicket(r) != "" {
++				inner.ServeHTTP(w, r)
++				return
++			}
+ 		}
+ 		got := r.Header.Get(AuthHeader)
+ 		if !authTokenEqual(s.cfg.ServerPassword, got) {
+@@ -403,6 +411,13 @@
+ 	})
+ }
+ 
++func (s *Server) authCheck(w http.ResponseWriter, _ *http.Request) {
++	writeJSON(w, http.StatusOK, AuthCheckResponse{
++		Authenticated:    true,
++		PasswordRequired: s.cfg.ServerPassword != "",
++	})
++}
++
+ // authTokenEqual compares the configured server password with a request
+ // header using fixed-width, length-independent work. Padding both sides to
+ // MaxHeaderBytes avoids ConstantTimeCompare's unequal-length short-circuit
+@@ -522,6 +537,16 @@
+ 		sess.relayTokenSet = true
+ 	}
+ 	relayTok := sess.relayToken
++	wsTicket := ""
++	if s.relayTCPFallback() != nil && s.relayAllocator.Forwarding() {
++		t, err := sess.mintWSTicket(time.Now())
++		if err != nil {
++			s.mu.Unlock()
++			writeJSONError(w, http.StatusInternalServerError, "alloc failed")
++			return
++		}
++		wsTicket = t
++	}
+ 	s.mu.Unlock()
+ 	writeJSON(w, http.StatusOK, RelayAllocateResponse{
+ 		RelayAddr:          s.relayAddrFor(r),
+@@ -529,6 +554,7 @@
+ 		TTLSeconds:         int(s.cfg.PairedTTL.Seconds()),
+ 		ForwardingDisabled: !s.relayAllocator.Forwarding(),
+ 		TCPFallback:        s.relayTCPFallback() != nil,
++		WSTicket:           wsTicket,
+ 	})
+ }
+ 
+diff -ruN a/internal/server/types.go b/internal/server/types.go
+--- a/internal/server/types.go	2026-12-28 17:57:36.141692858 -0500
++++ b/internal/server/types.go	2026-12-28 17:58:46.684052365 -0500
+@@ -115,6 +115,16 @@
+ 	ForwardingDisabled bool   `json:"forwarding_disabled,omitempty"`
+ 	BudgetExhausted    bool   `json:"budget_exhausted,omitempty"`
+ 	TCPFallback        bool   `json:"tcp_fallback,omitempty"`
++	// WSTicket is a single-use, short-lived credential for browser clients
++	// that cannot attach Authorization or X-Fsend-Auth headers to a WebSocket
++	// upgrade and instead offer it via Sec-WebSocket-Protocol.
++	WSTicket string `json:"ws_ticket,omitempty"`
++}
++
++// AuthCheckResponse is the body of GET /v1/auth/check.
++type AuthCheckResponse struct {
++	Authenticated    bool `json:"authenticated"`
++	PasswordRequired bool `json:"password_required"`
+ }
+ 
+ // RelayAddrHeader carries the relay's UDP address on the response to the
+@@ -192,5 +202,11 @@
+ 	// for the relay's source-addr de-mux to pair them.
+ 	relayToken    relay.Token
+ 	relayTokenSet bool
++	wsTickets     []wsTicketEntry
+ 	waiters       chan struct{}
+ }
++
++type wsTicketEntry struct {
++	ticket  string
++	expires time.Time
++}
+diff -ruN a/internal/signaling/client.go b/internal/signaling/client.go
+--- a/internal/signaling/client.go	2026-12-28 17:57:36.141844900 -0500
++++ b/internal/signaling/client.go	2026-12-28 17:58:46.883051618 -0500
+@@ -24,6 +24,7 @@
+ 	"net"
+ 	"net/http"
+ 	"net/url"
++	"runtime"
+ 	"strconv"
+ 	"strings"
+ 	"sync"
+@@ -131,8 +132,10 @@
+ // scheme is preserved as-is — callers control TLS via the URL.
+ func New(baseURL, clientVersion string) *Client {
+ 	tr := http.DefaultTransport.(*http.Transport).Clone()
+-	tr.DialContext = (&net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}).DialContext
+-	tr.TLSHandshakeTimeout = connectTimeout
++	if runtime.GOOS != "js" {
++		tr.DialContext = (&net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}).DialContext
++		tr.TLSHandshakeTimeout = connectTimeout
++	}
+ 	return &Client{
+ 		baseURL: strings.TrimRight(baseURL, "/"),
+ 		hc:      &http.Client{Timeout: DefaultRequestTimeout, Transport: tr},
+@@ -141,6 +144,16 @@
+ 	}
+ }
+ 
++// CheckAuth verifies that the client's configured server password (if any)
++// is accepted by the server without creating a pairing session.
++func (c *Client) CheckAuth(ctx context.Context) (*server.AuthCheckResponse, error) {
++	var out server.AuthCheckResponse
++	if err := c.do(ctx, http.MethodGet, "/v1/auth/check", nil, &out, nil); err != nil {
++		return nil, err
++	}
++	return &out, nil
++}
++
+ // WithPassword attaches a shared-secret server password that the client
+ // presents in the X-Fsend-Auth header on every request. Empty disables
+ // the header. Returns c so the call composes with New.
