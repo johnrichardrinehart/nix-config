@@ -786,6 +786,11 @@ in
         '';
     };
 
+    xdg.configFile."fsend/config.json".text = builtins.toJSON {
+      schema_version = 1;
+      server = "fsend.johnrinehart.dev:443";
+    };
+
     home.stateVersion = "24.05";
 
     manual.manpages.enable = false;
