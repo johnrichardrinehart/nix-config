@@ -1084,10 +1084,31 @@ in
       }
     '';
     virtualHosts."fsend.johnrinehart.dev".extraConfig = ''
-      reverse_proxy http://127.0.0.1:8446 {
-        flush_interval -1
-        header_up X-Forwarded-Proto {scheme}
-        header_up X-Real-IP {remote_host}
+      @fsend_api path /v1/* /health /healthz /readyz
+      handle @fsend_api {
+        reverse_proxy http://127.0.0.1:8446 {
+          flush_interval -1
+          header_up X-Forwarded-Proto {scheme}
+          header_up X-Real-IP {remote_host}
+        }
+      }
+
+      handle {
+        root * ${pkgs.dev.johnrinehart.fsend-web}
+        header {
+          Strict-Transport-Security "max-age=31536000"
+          X-Content-Type-Options "nosniff"
+          X-Frame-Options "DENY"
+          Referrer-Policy "no-referrer"
+          Permissions-Policy "camera=(self), microphone=(), geolocation=()"
+          Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' wss://fsend.johnrinehart.dev; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+        }
+        @wasm path *.wasm
+        header @wasm Cache-Control "public, max-age=300"
+        try_files {path} /index.html
+        file_server {
+          precompressed zstd br gzip
+        }
       }
     '';
   };
