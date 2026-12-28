@@ -50,6 +50,7 @@ let
     "-/run/vakhtad"
     "-/run/vakhta-openbao"
     "-/var/lib/caddy"
+    "-/var/lib/fsend-secrets"
     "-/var/lib/ntfy-sh"
     "-/var/lib/postgresql"
     "-/var/lib/private"
@@ -1024,8 +1025,10 @@ in
         "10.77.0.0/24"
         "${vakhtaOverlayCidr}"
       ];
+      LoadCredential = "server-password:/var/lib/fsend-secrets/server-password";
       InaccessiblePaths = lighthousePaths ++ [
         "-/var/lib/caddy"
+        "-/var/lib/fsend-secrets"
         "-/var/lib/ntfy-sh"
         "-/var/lib/private"
         "-/var/lib/postgresql"
@@ -1036,7 +1039,18 @@ in
         "-/var/lib/vakhtad"
         "-/run/vakhta-relay"
       ];
-      ExecStart = "${pkgs.dev.johnrinehart.fsend}/bin/fsend server";
+      ExecStart = pkgs.writeShellScript "fsend-server-start" ''
+        set -euo pipefail
+        pw_file="''${CREDENTIALS_DIRECTORY:?missing CREDENTIALS_DIRECTORY}/server-password"
+        ${pkgs.coreutils}/bin/test -s "$pw_file"
+        pw_len=$(${pkgs.coreutils}/bin/tr -d '\r\n' < "$pw_file" | ${pkgs.coreutils}/bin/wc -c)
+        if [ "$pw_len" -lt 16 ]; then
+          echo "fsend-server: server-password credential must be at least 16 bytes" >&2
+          exit 1
+        fi
+        export FSEND_SERVER_PASSWORD_FILE="$pw_file"
+        exec ${pkgs.dev.johnrinehart.fsend}/bin/fsend server
+      '';
       Restart = "on-failure";
       RestartSec = "2s";
     };
