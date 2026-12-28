@@ -174,13 +174,13 @@ func renderQRSVG(payload string) (string, error) {
 		return "", err
 	}
 	n := len(grid)
-	const quiet = 2
+	const quiet = 3
 	total := n + quiet*2
 	var sb strings.Builder
-	sb.Grow(total * 32)
-	fmt.Fprintf(&sb, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" shape-rendering="crispEdges" role="img" aria-label="QR code">`, total, total)
-	fmt.Fprintf(&sb, `<rect width="%d" height="%d" fill="#FFFFFF"/>`, total, total)
-	sb.WriteString(`<path fill="#0E1013" d="`)
+	sb.Grow(total * 36)
+	fmt.Fprintf(&sb, `<svg class="qr-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" shape-rendering="crispEdges" role="img" aria-label="QR code">`, total, total)
+	fmt.Fprintf(&sb, `<rect width="%d" height="%d" fill="#FFFFFF" stroke="none" style="fill:#FFFFFF;stroke:none"/>`, total, total)
+	sb.WriteString(`<path fill="#0B0D10" stroke="none" style="fill:#0B0D10;stroke:none" d="`)
 	for y := range n {
 		x := 0
 		for x < n {

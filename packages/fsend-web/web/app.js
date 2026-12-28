@@ -48,6 +48,7 @@
 
   const sendCompose = el("send-compose");
   const fileDropzone = el("file-dropzone");
+  const dropzoneTitle = el("dropzone-title");
   const pickFilesBtn = el("pick-files-btn");
   const pickFolderBtn = el("pick-folder-btn");
   const fileInput = el("file-input");
@@ -73,6 +74,7 @@
   const sendCodeValue = el("send-code-value");
   const copyCodeBtn = el("copy-code-btn");
   const sendCliCmd = el("send-cli-cmd");
+  const copyCliBtn = el("copy-cli-btn");
   const copyLinkBtn = el("copy-link-btn");
   const sendProgressWrap = el("send-progress-wrap");
   const sendProgressFill = el("send-progress-fill");
@@ -466,11 +468,13 @@
   // File Staging & Recursive Folder Drop
   function renderStagedFiles() {
     if (stagedFiles.length === 0) {
+      if (dropzoneTitle) dropzoneTitle.textContent = "Drop files or folders here";
       stagedFilesBox.hidden = true;
       textDivider.hidden = false;
       textFieldWrap.hidden = false;
       return;
     }
+    if (dropzoneTitle) dropzoneTitle.textContent = "Add more files or folders";
     sendTextInput.value = "";
     textDivider.hidden = true;
     textFieldWrap.hidden = true;
@@ -795,6 +799,14 @@
     await navigator.clipboard.writeText(currentShareCode);
     showToast("Copied share code");
   });
+
+  if (copyCliBtn) {
+    copyCliBtn.addEventListener("click", async () => {
+      if (!currentShareCode) return;
+      await navigator.clipboard.writeText(`fsend ${currentShareCode}`);
+      showToast("Copied CLI command");
+    });
+  }
 
   copyLinkBtn.addEventListener("click", async () => {
     if (!currentShareUrl) return;

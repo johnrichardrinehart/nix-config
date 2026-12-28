@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="referrer" content="no-referrer" />
     <meta name="color-scheme" content="dark" />
+    <meta name="darkreader-lock" />
     <meta name="theme-color" content="#0E1013" />
     <title>fsend · Encrypted File Transfer</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
@@ -50,7 +51,7 @@
       </header>
 
       <!-- Server Password Gate -->
-      <section id="auth-card" class="card" aria-labelledby="auth-heading">
+      <section id="auth-card" class="card auth-card" aria-labelledby="auth-heading">
         <div class="card-header">
           <div class="section-badge" aria-hidden="true">
             <svg class="icon-sm" viewBox="0 0 24 24">
@@ -113,7 +114,7 @@
       </section>
 
       <!-- Main Send / Receive Workspace -->
-      <main id="workspace-card" class="card" hidden>
+      <main id="workspace-card" class="card workspace-card" hidden>
         <div class="tabs" role="tablist" aria-label="Transfer mode">
           <button
             id="tab-send"
@@ -145,83 +146,87 @@
 
         <!-- SEND PANEL -->
         <section id="panel-send" role="tabpanel" aria-labelledby="tab-send" class="stack-md">
-          <div id="send-compose" class="stack-md">
-            <div
-              id="file-dropzone"
-              class="dropzone"
-              tabindex="0"
-              role="button"
-              aria-label="Drop files here or browse files"
-            >
-              <div class="section-badge" aria-hidden="true">
-                <svg class="icon-sm" viewBox="0 0 24 24">
-                  <path d="M12 16V6m0 0L8 10m4-4l4 4M4 17v1.5A1.5 1.5 0 005.5 20h13a1.5 1.5 0 001.5-1.5V17" />
-                </svg>
-              </div>
-              <p class="dropzone-title">Drop files here or select from device</p>
-              <p class="dropzone-meta">End-to-end encrypted · streams directly from disk</p>
-              <div class="dropzone-actions">
-                <button id="pick-files-btn" type="button" class="btn btn-secondary btn-sm">
-                  Select Files
-                </button>
-                <button id="pick-folder-btn" type="button" class="btn btn-secondary btn-sm">
-                  Select Folder
-                </button>
-              </div>
-              <input id="file-input" type="file" multiple hidden />
-              <input id="folder-input" type="file" webkitdirectory directory multiple hidden />
-            </div>
-
-            <div id="staged-files-box" class="staged-box" hidden>
-              <div class="staged-header">
-                <span id="staged-summary" class="staged-summary"></span>
-                <button id="clear-files-btn" type="button" class="link-btn">Clear</button>
-              </div>
-              <ul id="staged-list" class="file-list"></ul>
-            </div>
-
-            <div id="text-divider" class="divider">
-              <span>OR SEND TEXT</span>
-            </div>
-
-            <div id="text-field-wrap" class="field">
-              <label for="send-text-input" class="field-label">Text snippet</label>
-              <textarea
-                id="send-text-input"
-                class="text-area"
-                rows="3"
-                placeholder="Paste or type text to send without creating a file"
-              ></textarea>
-            </div>
-
-            <details class="advanced-box">
-              <summary class="advanced-summary">Additional transfer passphrase (optional)</summary>
-              <div class="advanced-body">
-                <div class="input-row">
-                  <input
-                    id="send-passphrase-input"
-                    type="password"
-                    class="text-input"
-                    placeholder="Optional secondary passphrase (-p)"
-                    autocomplete="new-password"
-                    spellcheck="false"
-                  />
-                  <button
-                    id="toggle-send-pass-btn"
-                    type="button"
-                    class="inline-btn"
-                  >
-                    Show
+          <div id="send-compose" class="compose-grid">
+            <div class="compose-left">
+              <div
+                id="file-dropzone"
+                class="dropzone"
+                tabindex="0"
+                role="button"
+                aria-label="Drop files here or browse files"
+              >
+                <div class="section-badge dropzone-badge" aria-hidden="true">
+                  <svg class="icon-md" viewBox="0 0 24 24">
+                    <path d="M12 16V6m0 0L8 10m4-4l4 4M4 17v1.5A1.5 1.5 0 005.5 20h13a1.5 1.5 0 001.5-1.5V17" />
+                  </svg>
+                </div>
+                <p id="dropzone-title" class="dropzone-title">Drop files or folders here</p>
+                <p class="dropzone-meta">End-to-end encrypted · streams directly from disk</p>
+                <div class="dropzone-actions">
+                  <button id="pick-files-btn" type="button" class="btn btn-secondary btn-sm">
+                    Select Files
+                  </button>
+                  <button id="pick-folder-btn" type="button" class="btn btn-secondary btn-sm">
+                    Select Folder
                   </button>
                 </div>
+                <input id="file-input" type="file" multiple hidden />
+                <input id="folder-input" type="file" webkitdirectory directory multiple hidden />
               </div>
-            </details>
+            </div>
 
-            <div id="send-error" class="alert alert-error" role="alert" hidden></div>
+            <div class="compose-right">
+              <div id="staged-files-box" class="staged-box" hidden>
+                <div class="staged-header">
+                  <span id="staged-summary" class="staged-summary"></span>
+                  <button id="clear-files-btn" type="button" class="link-btn">Clear all</button>
+                </div>
+                <ul id="staged-list" class="file-list"></ul>
+              </div>
 
-            <button id="start-send-btn" type="button" class="btn btn-primary btn-full">
-              Generate Share Code
-            </button>
+              <div id="text-divider" class="divider">
+                <span>OR SEND TEXT</span>
+              </div>
+
+              <div id="text-field-wrap" class="field text-field-grow">
+                <label for="send-text-input" class="field-label">Text snippet</label>
+                <textarea
+                  id="send-text-input"
+                  class="text-area"
+                  rows="4"
+                  placeholder="Paste or type text to send without creating a file"
+                ></textarea>
+              </div>
+
+              <details class="advanced-box">
+                <summary class="advanced-summary">Additional transfer passphrase (optional)</summary>
+                <div class="advanced-body">
+                  <div class="input-row">
+                    <input
+                      id="send-passphrase-input"
+                      type="password"
+                      class="text-input"
+                      placeholder="Optional secondary passphrase (-p)"
+                      autocomplete="new-password"
+                      spellcheck="false"
+                    />
+                    <button
+                      id="toggle-send-pass-btn"
+                      type="button"
+                      class="inline-btn"
+                    >
+                      Show
+                    </button>
+                  </div>
+                </div>
+              </details>
+
+              <div id="send-error" class="alert alert-error" role="alert" hidden></div>
+
+              <button id="start-send-btn" type="button" class="btn btn-primary btn-full">
+                Generate Share Code
+              </button>
+            </div>
           </div>
 
           <!-- Active / Completed Send State -->
@@ -235,30 +240,44 @@
             </div>
 
             <div id="send-pairing-box" class="pairing-box">
-              <div id="send-qr-frame" class="qr-frame" aria-label="Transfer QR code"></div>
-
-              <div class="field">
-                <label class="field-label">Share code</label>
-                <div class="code-display-row">
-                  <code id="send-code-value" class="code-value"></code>
-                  <button
-                    id="copy-code-btn"
-                    type="button"
-                    class="icon-btn"
-                    aria-label="Copy share code"
-                    title="Copy share code"
-                  >
-                    <svg class="icon-sm" viewBox="0 0 24 24" aria-hidden="true">
-                      <rect x="9" y="9" width="11" height="11" rx="2" />
-                      <path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1" />
-                    </svg>
-                  </button>
-                </div>
+              <div class="qr-column">
+                <div id="send-qr-frame" class="qr-frame" aria-label="Transfer QR code"></div>
               </div>
 
-              <div class="share-aux-row">
-                <span class="cli-hint">CLI: <code id="send-cli-cmd"></code></span>
-                <button id="copy-link-btn" type="button" class="link-btn">Copy web link</button>
+              <div class="pairing-details">
+                <div class="field">
+                  <label class="field-label">Share code</label>
+                  <div class="code-display-row">
+                    <code id="send-code-value" class="code-value"></code>
+                    <button
+                      id="copy-code-btn"
+                      type="button"
+                      class="icon-btn"
+                      aria-label="Copy share code"
+                      title="Copy share code"
+                    >
+                      <svg class="icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+                        <rect x="9" y="9" width="11" height="11" rx="2" />
+                        <path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1" />
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="field">
+                  <label class="field-label">Receive from terminal or link</label>
+                  <div class="cli-command-row">
+                    <code id="send-cli-cmd" class="cli-command-text"></code>
+                    <div class="cli-command-actions">
+                      <button id="copy-cli-btn" type="button" class="inline-btn">Copy CLI</button>
+                      <button id="copy-link-btn" type="button" class="inline-btn">Copy web link</button>
+                    </div>
+                  </div>
+                </div>
+
+                <p class="pairing-hint">
+                  Scan the QR code with a phone camera or fsend Android app, or enter the 3-4-3 share code on the receiving device.
+                </p>
               </div>
             </div>
 
@@ -288,41 +307,64 @@
           class="stack-md"
           hidden
         >
-          <form id="receive-form" class="stack-md" autocomplete="off">
-            <div class="field">
-              <label for="receive-code-input" class="field-label">Share code</label>
-              <div class="input-row">
-                <input
-                  id="receive-code-input"
-                  type="text"
-                  class="text-input code-input"
-                  placeholder="abc-defg-jkm"
-                  inputmode="latin"
-                  autocomplete="off"
-                  autocorrect="off"
-                  autocapitalize="off"
-                  spellcheck="false"
-                />
-                <button
-                  id="scan-qr-btn"
-                  type="button"
-                  class="icon-btn"
-                  aria-label="Scan QR code"
-                  title="Scan QR code"
-                >
-                  <svg class="icon-sm" viewBox="0 0 24 24" aria-hidden="true">
-                    <path d="M4 8V6a2 2 0 012-2h2M16 4h2a2 2 0 012 2v2M20 16v2a2 2 0 01-2 2h-2M8 20H6a2 2 0 01-2-2v-2" />
-                    <rect x="8" y="8" width="8" height="8" rx="1" />
-                  </svg>
-                </button>
+          <form id="receive-form" class="receive-grid" autocomplete="off">
+            <div class="receive-main">
+              <div class="receive-intro">
+                <h2 class="pane-heading">Receive an encrypted transfer</h2>
+                <p class="pane-desc">
+                  Enter or paste the 3-4-3 share code or web link from the sender.
+                </p>
               </div>
+
+              <div class="field">
+                <label for="receive-code-input" class="field-label">Share code</label>
+                <div class="input-row code-input-row">
+                  <input
+                    id="receive-code-input"
+                    type="text"
+                    class="text-input code-input"
+                    placeholder="abc-defg-jkm"
+                    inputmode="latin"
+                    autocomplete="off"
+                    autocorrect="off"
+                    autocapitalize="off"
+                    spellcheck="false"
+                  />
+                  <button
+                    id="scan-qr-btn"
+                    type="button"
+                    class="icon-btn"
+                    aria-label="Scan QR code"
+                    title="Scan QR code"
+                  >
+                    <svg class="icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M4 8V6a2 2 0 012-2h2M16 4h2a2 2 0 012 2v2M20 16v2a2 2 0 01-2 2h-2M8 20H6a2 2 0 01-2-2v-2" />
+                      <rect x="8" y="8" width="8" height="8" rx="1" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+
+              <div id="receive-error" class="alert alert-error" role="alert" hidden></div>
+
+              <button id="start-receive-btn" type="submit" class="btn btn-primary btn-full">
+                Receive
+              </button>
             </div>
 
-            <div id="receive-error" class="alert alert-error" role="alert" hidden></div>
-
-            <button id="start-receive-btn" type="submit" class="btn btn-primary btn-full">
-              Receive
-            </button>
+            <aside class="receive-aside" aria-label="CLI usage hints">
+              <div class="aside-block">
+                <span class="aside-label">Send from terminal</span>
+                <code class="aside-code">fsend &lt;file-or-folder&gt;</code>
+              </div>
+              <div class="aside-block">
+                <span class="aside-label">Show terminal QR code</span>
+                <code class="aside-code">fsend --qr &lt;file&gt;</code>
+              </div>
+              <p class="aside-note">
+                Keys are negotiated end to end via hybrid post-quantum PAKE (CPace + ML-KEM-1024) and verified with BLAKE3.
+              </p>
+            </aside>
           </form>
 
           <!-- Incoming Offer Consent Prompt -->

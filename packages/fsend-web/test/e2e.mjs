@@ -170,7 +170,9 @@ try {
       (evJSON) => {
         const ev = JSON.parse(evJSON);
         if (ev.type === "code") {
-          assert.ok(ev.qrSvg.startsWith("<svg"), "Expected QR SVG");
+          assert.ok(ev.qrSvg.startsWith('<svg class="qr-svg"'), "Expected QR SVG with qr-svg class");
+          assert.ok(ev.qrSvg.includes('stroke="none"'), "Expected stroke=none on QR SVG paths");
+          assert.ok(ev.qrSvg.includes("M3 3h7v1h-7z"), "Expected top-left 7-module QR finder pattern");
           assert.equal(ev.shareUrl, `${baseURL}/#${ev.code}`);
           // Also verify CLI accepts the full https/http web share URL!
           const cli = spawn(
