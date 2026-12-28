@@ -22,6 +22,8 @@ let
   nebulaRegistryGid = 989;
   nebulaVakhtaUid = 991;
   nebulaVakhtaGid = 988;
+  fsendUid = 990;
+  fsendGid = 987;
   caddyUid = config.ids.uids.caddy;
   postgresUid = config.ids.uids.postgres;
   vakhtaPkgs = inputs.vakhta.packages.${system};
@@ -41,6 +43,7 @@ let
   ];
 
   vakhtaAndEdgePaths = [
+    "-/run/fsend"
     "-/run/postgresql"
     "-/run/vakhta-pki"
     "-/run/vakhta-relay"
@@ -440,6 +443,12 @@ in
       TasksMax = 512;
     };
     ntfy.sliceConfig = {
+      CPUWeight = 100;
+      MemoryHigh = "128M";
+      MemoryMax = "256M";
+      TasksMax = 128;
+    };
+    fsend.sliceConfig = {
       CPUWeight = 100;
       MemoryHigh = "128M";
       MemoryMax = "256M";
@@ -963,14 +972,87 @@ in
     ];
   };
 
-  # Public HTTPS reverse proxy for vakhta.johnrinehart.dev and ntfy.johnrinehart.dev.
-  # Admin API is disabled and Caddy binds strictly to the public interface so
-  # 10.77.0.1:443 remains exclusively owned by nebula-registry.
+  # Run fsend.johnrinehart.dev as a pinned non-root user with loopback HTTP signaling behind Caddy and public UDP 443 STUN and relay.
+  systemd.services.fsend-server = {
+    description = "fsend pairing and relay server (fsend.johnrinehart.dev)";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "network-online.target" ];
+    wants = [ "network-online.target" ];
+    environment = {
+      HOME = "/run/fsend";
+      XDG_CONFIG_HOME = "/run/fsend/config";
+      XDG_CACHE_HOME = "/run/fsend/cache";
+      FSEND_SERVER_ADDR = "127.0.0.1:8446";
+      FSEND_RELAY_ADDR = "${publicAddress}:443";
+      FSEND_SERVER_TRUSTED_PROXIES = "127.0.0.1";
+      FSEND_SERVER_MAX_SESSIONS_PER_IP = "20";
+      FSEND_SERVER_MAX_SESSIONS_PER_IP_PER_MINUTE = "60";
+      FSEND_RELAY_MAX_BYTES_PER_SESSION = "10GB";
+      FSEND_RELAY_MAX_BYTES_PER_DAY = "100GB";
+    };
+    serviceConfig = commonHardening // {
+      Slice = "fsend.slice";
+      Type = "simple";
+      User = "fsend";
+      Group = "fsend";
+      RuntimeDirectory = "fsend";
+      RuntimeDirectoryMode = "0700";
+      TimeoutStopSec = "40s";
+      ExecStartPre = [
+        (pkgs.writeShellScript "fsend-wait-public-ip" ''
+          for _ in $(${pkgs.coreutils}/bin/seq 1 60); do
+            ${pkgs.iproute2}/bin/ip -4 addr show | ${pkgs.gnugrep}/bin/grep -qF "${publicAddress}/" && exit 0
+            ${pkgs.coreutils}/bin/sleep 0.5
+          done
+          exit 1
+        '')
+      ];
+      CapabilityBoundingSet = [ "CAP_NET_BIND_SERVICE" ];
+      AmbientCapabilities = [ "CAP_NET_BIND_SERVICE" ];
+      MemoryDenyWriteExecute = true;
+      RestrictAddressFamilies = [
+        "AF_INET"
+        "AF_NETLINK"
+        "AF_UNIX"
+      ];
+      SocketBindDeny = "any";
+      SocketBindAllow = [
+        "tcp:8446"
+        "udp:443"
+      ];
+      IPAddressDeny = [
+        "10.77.0.0/24"
+        "${vakhtaOverlayCidr}"
+      ];
+      InaccessiblePaths = lighthousePaths ++ [
+        "-/var/lib/caddy"
+        "-/var/lib/ntfy-sh"
+        "-/var/lib/private"
+        "-/var/lib/postgresql"
+        "-/run/postgresql"
+        "-/var/lib/vakhta-openbao"
+        "-/var/lib/vakhta-pki"
+        "-/run/vakhta-pki"
+        "-/var/lib/vakhtad"
+        "-/run/vakhta-relay"
+      ];
+      ExecStart = "${pkgs.dev.johnrinehart.fsend}/bin/fsend server";
+      Restart = "on-failure";
+      RestartSec = "2s";
+    };
+  };
+
+  # Caddy terminates public HTTPS for vakhta.johnrinehart.dev, ntfy.johnrinehart.dev, and fsend.johnrinehart.dev.
+  # Disable the admin API and HTTP/3 so fsend-server owns UDP 443 exclusively.
+  # Bind Caddy only to the public IPv4 address so nebula-registry keeps 10.77.0.1:443.
   services.caddy = {
     enable = true;
     globalConfig = ''
       admin off
       default_bind ${publicAddress}
+      servers {
+        protocols h1 h2
+      }
     '';
     virtualHosts."vakhta.johnrinehart.dev".extraConfig = ''
       encode zstd gzip
@@ -982,6 +1064,13 @@ in
     '';
     virtualHosts."ntfy.johnrinehart.dev".extraConfig = ''
       reverse_proxy http://127.0.0.1:8445 {
+        flush_interval -1
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-Real-IP {remote_host}
+      }
+    '';
+    virtualHosts."fsend.johnrinehart.dev".extraConfig = ''
+      reverse_proxy http://127.0.0.1:8446 {
         flush_interval -1
         header_up X-Forwarded-Proto {scheme}
         header_up X-Real-IP {remote_host}
@@ -1021,7 +1110,6 @@ in
       SocketBindAllow = [
         "tcp:80"
         "tcp:443"
-        "udp:443"
       ];
       IPAddressDeny = [
         "10.77.0.0/24"
@@ -1110,6 +1198,12 @@ in
     group = "nebula-vakhta";
   };
   users.groups."nebula-vakhta".gid = nebulaVakhtaGid;
+  users.users.fsend = {
+    isSystemUser = true;
+    uid = fsendUid;
+    group = "fsend";
+  };
+  users.groups.fsend.gid = fsendGid;
 
   # Kernel-enforced cross-plane loopback and overlay firewalling by socket UID.
   # Combined with per-unit cgroupv2 BPF (IPAddressDeny/SocketBindDeny), this
@@ -1132,14 +1226,17 @@ in
         oifname "lo" ct state new meta skuid ${toString nebulaVakhtaUid} meta l4proto != udp drop
         oifname "lo" ct state new meta skuid ${toString nebulaRegistryUid} tcp dport != 2222 drop
 
-        # Caddy may only connect to vakhta-relay (8444) and ntfy-sh (8445) on lo.
-        oifname "lo" ct state new meta skuid ${toString caddyUid} tcp dport != { 8444, 8445 } drop
+        # fsend-server must never initiate new outbound connections over loopback.
+        oifname "lo" ct state new meta skuid ${toString fsendUid} drop
+
+        # Caddy can connect only to vakhta-relay (8444), ntfy-sh (8445), and fsend-server (8446) on lo.
+        oifname "lo" ct state new meta skuid ${toString caddyUid} tcp dport != { 8444, 8445, 8446 } drop
 
         # DynamicUser services (vakhtad, vakhta-relay, vakhta-openbao, ntfy-sh,
-        # vakhtad-*-proxy) and Caddy/PG must never initiate new connections
+        # vakhtad-*-proxy) and Caddy/PG/fsend must never initiate new connections
         # into either Nebula overlay. Replies to accepted :8443 sockets
         # already matched ct state established,related above.
-        oifname { "nebula.mycelium", "nebula.vakhta" } ct state new meta skuid { ${toString caddyUid}, ${toString postgresUid} } drop
+        oifname { "nebula.mycelium", "nebula.vakhta" } ct state new meta skuid { ${toString caddyUid}, ${toString postgresUid}, ${toString fsendUid} } drop
         oifname { "nebula.mycelium", "nebula.vakhta" } ct state new meta skuid 61184-65519 drop
       }
     '';
