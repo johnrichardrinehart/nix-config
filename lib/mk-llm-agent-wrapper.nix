@@ -3,6 +3,7 @@
   lib,
   nix,
   writeShellApplication,
+  writeText ? null,
 }:
 {
   name,
@@ -10,6 +11,7 @@
   description,
   baseRuntimeInputs ? [ ],
   runtimeEnv ? { },
+  patches ? [ ],
   pluginSet ? { },
   pluginFlag,
   pluginPath,
@@ -22,6 +24,44 @@ let
       [ ]
     else
       lib.unique (lib.concatMap (plugin: plugin.${pluginRuntimeInputsAttr} or [ ]) plugins);
+
+  # Evaluates the current llm-agents.nix package at start-up and applies each
+  # patch only when it applies cleanly, so a newer release that already ships
+  # or conflicts with a patch still starts instead of failing in patchPhase.
+  pkgExpr =
+    assert writeText != null;
+    writeText "${name}-llm-agent.nix" ''
+      let
+        pkg = (builtins.getFlake "github:numtide/llm-agents.nix").packages.''${builtins.currentSystem}.${flakeAttr};
+        patches = [
+          ${lib.concatMapStringsSep "\n          " (
+            p:
+            ''{ name = ${
+              builtins.toJSON (p.name or (baseNameOf (toString p)))
+            }; path = builtins.storePath "${p}"; }''
+          ) patches}
+        ];
+      in
+      pkg.overrideAttrs (old: {
+        prePatch =
+          (old.prePatch or "")
+          + builtins.concatStringsSep "\n" (
+            map (p: '''
+              if patch -p1 --batch --forward --dry-run --silent < ''${p.path}; then
+                patch -p1 --batch --forward < ''${p.path}
+              else
+                echo "warning: patch ''${p.name} does not apply to ${name} $version; skipping" >&2
+              fi
+            ''') patches
+          );
+      })
+    '';
+
+  runTarget =
+    if patches == [ ] then
+      "github:numtide/llm-agents.nix#${flakeAttr}"
+    else
+      ''--impure --file ${pkgExpr} ""'';
 
   makeWrapper =
     plugins:
@@ -37,7 +77,7 @@ let
       inherit name runtimeEnv runtimeInputs;
       # Runs the current llm-agents.nix package, resolved at start-up.
       text = ''
-        exec nix --tarball-ttl 86400 run github:numtide/llm-agents.nix#${flakeAttr} --${escapedPluginArgs} "$@"
+        exec nix --tarball-ttl 86400 run ${runTarget} --${escapedPluginArgs} "$@"
       '';
 
       meta = {
@@ -50,7 +90,7 @@ let
     }).overrideAttrs
       (old: {
         passthru = (old.passthru or { }) // {
-          inherit plugins runtimeInputs;
+          inherit patches plugins runtimeInputs;
           pluginRuntimeInputs = pluginRuntimeInputs plugins;
           withPlugins = select: makeWrapper (lib.unique (plugins ++ select pluginSet));
         };
