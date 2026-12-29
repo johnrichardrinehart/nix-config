@@ -186,6 +186,7 @@ let
     inherit (cfg)
       hibernateLevel
       emergencyLevel
+      reserveGuardCells
       notificationLevels
       profileStateFile
       repeatSeconds
@@ -241,6 +242,7 @@ let
     ${pkgs.coreutils}/bin/rm -f \
       /run/auto-suspend/discharge-samples \
       /run/auto-suspend/power-samples \
+      /run/auto-suspend/reserve.json \
       /run/auto-suspend/countdown.json \
       /run/auto-suspend/next-poll-seconds
     ${dismissNotificationsScript}
@@ -307,6 +309,18 @@ in
       '';
     };
 
+    reserveGuardCells = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      description = ''
+        Set the number of series cells to enable the Li-ion reserve guard.
+        It checks sustained low voltage and remaining charge against design capacity.
+        It does not change the displayed percentage.
+        After 30 seconds of low reserve, the guard gives a one-minute warning.
+        If the risk persists, it overrides inhibitors and the normal countdown.
+        On AC, the battery must also lose charge.
+      '';
+    };
     profileStateFile = lib.mkOption {
       type = lib.types.str;
       default = "/run/battery-profile/state.json";

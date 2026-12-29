@@ -217,6 +217,8 @@ class AutoSuspendController:
         self.countdown_file = self.runtime_dir / "countdown.json"
         self.next_poll_file = self.runtime_dir / "next-poll-seconds"
         self.mains_state_file = self.runtime_dir / "mains-online"
+        self.reserve_file = self.runtime_dir / "reserve.json"
+        self.reserve_cells = config.get("reserveGuardCells")
 
         self.upower_bin = str(config["bins"]["upower"])
         self.systemctl_bin = str(config["bins"]["systemctl"])
@@ -601,6 +603,7 @@ class AutoSuspendController:
         for path in (
             self.samples_file,
             self.power_samples_file,
+            self.reserve_file,
             self.countdown_file,
             self.next_poll_file,
         ):
@@ -669,6 +672,102 @@ class AutoSuspendController:
                     return True
         return False
 
+    def _reserve_remaining(self, reading: BatteryReading, now: float) -> float | None:
+        """Return seconds to the independent safety deadline, or None after recovery."""
+        if not self.reserve_cells or not reading.native_path:
+            return None
+
+        # Read the pack directly. The gauge can revise charge_full by a factor
+        # of two across sleep. The calibrated percentage can also lag a collapse.
+        pack = self.sysfs_dir / reading.native_path
+        voltage = _read_float_file(pack / "voltage_now")
+        charge = _read_float_file(pack / "charge_now")
+        design = _read_float_file(pack / "charge_full_design")
+        if charge is None or design is None:
+            charge = _read_float_file(pack / "energy_now")
+            design = _read_float_file(pack / "energy_full_design")
+
+        watch = json.loads(_read_text_file(self.reserve_file) or "{}")
+        if watch and (
+            watch["ac"] != reading.mains_online
+            or not 0 <= now - watch["last"] <= 2 * self.poll_normal
+        ):
+            watch = {}
+
+        cell_v = (voltage or 0) / (1e6 * self.reserve_cells)
+        if charge is None or not design:
+            self.reserve_file.unlink(missing_ok=True)
+            return None
+        fraction = charge / design
+        # At moderate charge require deeper sag. Near empty, leave more
+        # voltage for the write. Allow 50 mV/cell of recovery noise.
+        threshold = 3.55 if fraction <= 0.15 else 3.40
+        if watch:
+            threshold += 0.05
+        if not (0 <= fraction <= 0.20 and 2.0 <= cell_v <= threshold):
+            if watch.get("warned"):
+                self.dismiss_notifications()
+            self.reserve_file.unlink(missing_ok=True)
+            return None
+
+        if not watch:
+            watch = {
+                "start": now,
+                "ac": reading.mains_online,
+                "charge": charge,
+                "drop": now,
+            }
+        elif reading.mains_online:
+            # Hybrid power can report discharge without any net loss.
+            if charge < watch["charge"]:
+                watch.update(charge=charge, drop=now)
+            elif charge > watch["charge"] or now - watch["drop"] >= 30:
+                if watch.get("warned"):
+                    self.dismiss_notifications()
+                self.reserve_file.unlink(missing_ok=True)
+                return None
+
+        remaining = watch["start"] + 90 - now
+        if 0 < remaining <= 60 and not watch.get("warned"):
+            self.send_notification(
+                "Battery voltage low under load",
+                f"Battery at {reading.percentage_int}%. "
+                "Connect power or reduce load. "
+                f"Emergency hibernation in {remaining:.0f}s if voltage stays low.",
+                "critical",
+                timeout_ms=int(remaining * 1000),
+            )
+            watch["warned"] = True
+        watch["last"] = now
+        _atomic_write(self.reserve_file, json.dumps(watch))
+        return remaining
+
+    def _sleep_failed(self, verb: str, since_us: int) -> bool:
+        # logind accepts the request before systemd-sleep writes the image.
+        # Only an exit from this attempt can justify another sleep request.
+        unit = f"systemd-{verb}.service"
+        while True:
+            result = self._run(
+                [
+                    self.systemctl_bin,
+                    "show",
+                    "--property=Result,ExecMainExitTimestampMonotonic,Job,ActiveState",
+                    unit,
+                ]
+            )
+            fields = dict(
+                line.split("=", 1) for line in result.stdout.splitlines() if "=" in line
+            )
+            if not fields:
+                return False
+            if int(fields.get("ExecMainExitTimestampMonotonic") or 0) >= since_us:
+                return fields.get("Result") != "success"
+            # Delay inhibitors can postpone the start of the job by five seconds.
+            if not fields.get("Job") and fields.get("ActiveState") != "activating":
+                if time.monotonic_ns() // 1000 - since_us >= 6_000_000:
+                    return False
+            time.sleep(1)
+
     def _request_sleep(
         self, verb: str, *, ignore_inhibitors: bool = False
     ) -> tuple[bool, bool]:
@@ -676,8 +775,14 @@ class AutoSuspendController:
         if ignore_inhibitors:
             cmd.append("--check-inhibitors=no")
         cmd.append(verb)
+        since_us = time.monotonic_ns() // 1000
         proc = self._run(cmd)
         if proc.returncode == 0:
+            if ignore_inhibitors and self._sleep_failed(verb, since_us):
+                print(
+                    f"systemd-{verb}.service failed after accepting sleep", flush=True
+                )
+                return (False, False)
             print(f"Successfully initiated {verb}", flush=True)
             return (True, False)
         output = (proc.stdout + "\n" + proc.stderr).strip()
@@ -689,10 +794,27 @@ class AutoSuspendController:
         return (False, "block inhibitor" in output.lower())
 
     def _do_sleep(
-        self, verbs: list[str], *, ignore_inhibitors: bool = False
+        self, reading: BatteryReading, *, ignore_inhibitors: bool = False
     ) -> tuple[bool, bool]:
         any_inhibited = False
-        for verb in verbs:
+        verbs = ["hibernate", "suspend-then-hibernate", "suspend"]
+        if ignore_inhibitors:
+            verbs.insert(0, "hibernate")
+        for idx, verb in enumerate(verbs):
+            if ignore_inhibitors and idx:
+                if idx == 1:
+                    time.sleep(2)
+                if self.current_state(reading) != "discharging" or (
+                    not reading.mains_online and self.current_mains_online(reading)
+                ):
+                    return (False, False)
+                if verb == "suspend-then-hibernate":
+                    self.send_notification(
+                        "Hibernation failed twice",
+                        "Trying sleep instead. Connect power now to protect the session in RAM.",
+                        "critical",
+                        timeout_ms=0,
+                    )
             ok, inhibited = self._request_sleep(
                 verb, ignore_inhibitors=ignore_inhibitors
             )
@@ -1017,7 +1139,15 @@ class AutoSuspendController:
                 return CheckOutcome(
                     state=None, poll_interval_seconds=self.read_next_poll()
                 )
-            return self._check_locked()
+            outcome = self._check_locked()
+            if (
+                self.reserve_file.exists()
+                and outcome.poll_interval_seconds
+                and outcome.poll_interval_seconds > self.poll_elevated
+            ):
+                outcome.poll_interval_seconds = self.poll_elevated
+                self.write_next_poll(self.poll_elevated)
+            return outcome
 
     def _check_locked(self) -> CheckOutcome:
         check_started = self.now()
@@ -1230,7 +1360,7 @@ class AutoSuspendController:
                     for level in newly_marked:
                         nf.write(f"{level}\n")
 
-        # Determine active hibernate triggers (percentage-only).
+        # Determine active hibernate triggers.
         # While AC mains is online, transient hybrid-power dips do not trigger
         # unplugged level warnings; sustained net discharge on an undersized
         # adapter still acts via predictive drain or confirmed emergency drain.
@@ -1252,6 +1382,11 @@ class AutoSuspendController:
             if not reading.mains_online or on_ac_confirmed:
                 emergency_triggered = True
                 emergency_reason = f"charge {reading.percentage_int}% <= emergency {self.emergency_level}%"
+
+        reserve = self._reserve_remaining(reading, now)
+        if reserve is not None and reserve <= 0:
+            emergency_triggered = True
+            emergency_reason = "sustained low voltage and low charge under load"
 
         # Project seconds until preemptive hibernate using sustained & instantaneous rates.
         effective_watts: float | None = None
@@ -1374,8 +1509,7 @@ class AutoSuspendController:
             if ignore_inhibitors or not prior_deferred:
                 self.play_tone()
             slept, blocked_by_inhibitor = self._do_sleep(
-                ["hibernate", "suspend-then-hibernate", "suspend"],
-                ignore_inhibitors=ignore_inhibitors,
+                reading, ignore_inhibitors=ignore_inhibitors
             )
             self.clear_countdown()
             if slept:
@@ -1405,6 +1539,15 @@ class AutoSuspendController:
                 poll_interval_seconds=self.poll_normal,
                 acted=True,
             )
+
+        if reserve is not None and 0 < reserve <= 60 and not emergency_triggered:
+            # Do not replace the critical warning with a longer normal countdown.
+            cd = self.load_countdown()
+            if not cd or cd.deadline is None or cd.deadline > now + reserve:
+                self.write_next_poll(self.poll_elevated)
+                return CheckOutcome(
+                    state=reading.state, poll_interval_seconds=self.poll_elevated
+                )
 
         # ---- Branch 1: Hibernate triggered ----
         if hibernate_triggered or emergency_triggered:

@@ -2,6 +2,7 @@
   pkgs,
   hibernateLevel,
   emergencyLevel ? 4,
+  reserveGuardCells ? null,
   notificationLevels,
   profileStateFile ? "/run/battery-profile/state.json",
   # After a preemptive hibernate, how long a resumed system may run below
@@ -115,6 +116,7 @@ let
         powerStateFile
         hibernateLevel
         emergencyLevel
+        reserveGuardCells
         notificationLevels
         profileStateFile
         repeatSeconds

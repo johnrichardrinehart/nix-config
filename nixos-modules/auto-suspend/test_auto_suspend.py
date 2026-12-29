@@ -111,6 +111,10 @@ class FakeAutoSuspendController(battery_monitor.AutoSuspendController):
 
     def _run(self, args: list[str], *, check: bool = False, capture: bool = True):
         del check, capture
+        if args[1] == "show":
+            return mock.Mock(
+                stdout="Result=success\nExecMainExitTimestampMonotonic=999999999999999\n"
+            )
         self.systemctl_calls.append(args)
         ignore_inhibitors = "--check-inhibitors=no" in args
         verb = args[-1] if args else ""
@@ -550,11 +554,13 @@ class BatteryMonitorTests(unittest.TestCase):
             ctrl.fake_reading = _reading(
                 percentage=3.5, energy_wh=1.4, energy_rate_w=20.0, voltage_v=13.5
             )
-            out = ctrl.check_once()
+            with mock.patch("battery_monitor.time.sleep"):
+                out = ctrl.check_once()
             self.assertTrue(out.acted)
             self.assertEqual(
                 ctrl.systemctl_calls,
                 [
+                    ["/bin/systemctl", "--check-inhibitors=no", "hibernate"],
                     ["/bin/systemctl", "--check-inhibitors=no", "hibernate"],
                     [
                         "/bin/systemctl",
@@ -563,6 +569,35 @@ class BatteryMonitorTests(unittest.TestCase):
                     ],
                 ],
             )
+
+    def test_emergency_retry_after_kernel_abort_and_no_retry_after_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = FakeAutoSuspendController(
+                _base_config(Path(tmp)), reading=_reading(energy_wh=1.0), now_ts=1000
+            )
+            run = ctrl._run
+            exits = iter(["exit-code", "success", "exit-code"])
+
+            def sleep_result(args):
+                result = run(args)
+                if args[1] == "show":
+                    result.stdout = result.stdout.replace("success", next(exits))
+                return result
+
+            with (
+                mock.patch.object(ctrl, "_run", sleep_result),
+                mock.patch("battery_monitor.time.sleep"),
+            ):
+                ctrl.check_once()
+                self.assertEqual(
+                    [c[-1] for c in ctrl.systemctl_calls], ["hibernate"] * 2
+                )
+                ctrl.systemctl_calls.clear()
+                with mock.patch.object(
+                    ctrl, "current_state", side_effect=["discharging", "charging"]
+                ):
+                    ctrl.check_once()
+                self.assertEqual([c[-1] for c in ctrl.systemctl_calls], ["hibernate"])
 
     def test_load_drop_cancels_countdown_after_confirm_window(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -893,6 +928,106 @@ class BatteryMonitorTests(unittest.TestCase):
                 ["/bin/systemctl", "--check-inhibitors=no", "hibernate"],
                 ctrl.systemctl_calls,
             )
+
+
+class ReserveGuardTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = _base_config(Path(tmp.name))
+        cfg["reserveGuardCells"] = 4
+        self.pack = Path(cfg["sysfsDir"]) / "BAT1"
+        self.pack.mkdir(parents=True)
+        (self.pack / "charge_full_design").write_text("3572000")
+        reading = _reading(percentage=31, energy_wh=4.91, energy_rate_w=28.4)
+        reading.source = "profiler"
+        self.ctrl = FakeAutoSuspendController(cfg, reading=reading, now_ts=1000)
+        self.ctrl.block_inhibitor_active = True
+
+    def sample(self, elapsed, voltage, charge):
+        (self.pack / "voltage_now").write_text(str(round(voltage * 1e6)))
+        (self.pack / "charge_now").write_text(str(charge))
+        self.ctrl.fake_now = 1000 + elapsed
+        return self.ctrl.check_once()
+
+    def test_loss_traces_override_cooldown_and_inhibitors_before_last_sample(self):
+        # Seconds before the last persisted sample, pack voltage and raw Wh.
+        for trace in (
+            [
+                (310, 13.70, 9.70),
+                (278, 13.49, 9.50),
+                (246, 13.63, 9.29),
+                (214, 13.51, 9.06),
+                (182, 13.58, 8.82),
+            ],
+            [
+                (305, 14.24, 8.30),
+                (289, 14.16, 8.24),
+                (257, 14.11, 8.13),
+                (225, 13.99, 8.02),
+                (193, 13.72, 7.90),
+            ],
+        ):
+            with self.subTest(trace=trace):
+                self.ctrl.reset_discharge_cycle()
+                self.ctrl.systemctl_calls.clear()
+                self.ctrl.notifications.clear()
+                self.ctrl.state_dir.mkdir(exist_ok=True)
+                self.ctrl.state_file.write_text("hibernate 1000\n")
+                for lead, voltage, wh in trace:
+                    if self.sample(
+                        trace[0][0] - lead, voltage, round(wh * 1e6 / 15.4)
+                    ).acted:
+                        break
+                self.assertGreaterEqual(lead, 120)
+                self.assertEqual(
+                    self.ctrl.systemctl_calls,
+                    [["/bin/systemctl", "--check-inhibitors=no", "hibernate"]],
+                )
+                self.assertTrue(
+                    any(
+                        "Battery voltage low" in n["title"]
+                        for n in self.ctrl.notifications
+                    )
+                )
+
+    def test_charge_or_voltage_alone_and_transient_sag_do_not_trip(self):
+        for t in range(0, 150, 15):
+            self.sample(t, 13.3, 1600000)
+        for t in range(150, 300, 15):
+            self.sample(t, 14.7, 280000)
+        self.sample(300, 13.8, 280000)
+        self.sample(330, 13.9, 280000)
+        self.sample(360, 14.6, 280000)
+        self.sample(390, 13.9, 280000)
+        self.assertEqual(self.ctrl.systemctl_calls, [])
+        self.assertGreater(self.ctrl.dismiss_count, 0)
+
+    def test_ac_requires_continuous_charge_loss_and_resets_on_recovery(self):
+        self.ctrl.fake_reading.mains_online = True
+        for t in range(0, 150, 5):
+            self.sample(t, 13.8, 500000)
+        self.assertFalse(self.ctrl.notifications)
+        for t in range(150, 215, 5):
+            self.sample(t, 13.8, 500000 - 100 * t)
+        self.ctrl.fake_reading.state = "charging"
+        self.sample(215, 17.1, 485000)
+        self.assertFalse(self.ctrl.systemctl_calls)
+        self.ctrl.fake_reading.state = "discharging"
+        for t in range(220, 310, 5):
+            self.assertFalse(self.sample(t, 13.8, 500000 - 100 * t).acted)
+        self.assertTrue(self.sample(310, 13.8, 469000).acted)
+
+    def test_failure_falls_back_to_ram_only_after_both_hibernate_attempts(self):
+        self.ctrl.failing_verbs.update(["hibernate", "suspend-then-hibernate"])
+        with mock.patch("battery_monitor.time.sleep"):
+            for t in range(0, 91, 15):
+                self.sample(t, 13.8, 500000)
+        self.assertEqual(
+            [c[-1] for c in self.ctrl.systemctl_calls],
+            ["hibernate", "hibernate", "suspend-then-hibernate", "suspend"],
+        )
+        self.assertTrue(any("RAM" in n["message"] for n in self.ctrl.notifications))
 
 
 if __name__ == "__main__":

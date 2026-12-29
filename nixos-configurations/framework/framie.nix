@@ -2,6 +2,8 @@
 {
   # iwd configures Wi-Fi. dhcpcd configures wired interfaces.
   networking.hostName = "framie";
+  # The pack can lose power while its gauge still reports 40% charge.
+  dev.johnrinehart.auto-suspend.reserveGuardCells = 4;
   networking.useDHCP = true;
   networking.interfaces.wlp170s0.useDHCP = false;
   networking.dhcpcd.allowInterfaces = [
