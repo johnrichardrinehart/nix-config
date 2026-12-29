@@ -35,9 +35,8 @@ in
       80
       443
     ];
-    # UDP 443 serves the fsend STUN and UDP relay. UDP 4243 serves the vakhta Nebula VPN. Mycelium uses UDP 4242.
+    # UDP 4243 serves the vakhta Nebula VPN. Mycelium uses UDP 4242.
     firewall.allowedUDPPorts = [
-      443
       4243
     ];
     firewall.interfaces."nebula.vakhta".allowedTCPPorts = [
