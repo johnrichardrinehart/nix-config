@@ -354,14 +354,19 @@
       pendingHashCode = cand;
       return;
     }
-    applyIncomingCodeToReceive(cand);
+    applyIncomingCodeToReceive(cand, true);
   });
 
-  function applyIncomingCodeToReceive(code) {
+  function applyIncomingCodeToReceive(code, autoSubmit = false) {
     cancelAndClearSendCode();
     cancelAndClearReceiveState(false);
-    receiveCodeInput.value = formatHyphenatedCode(code);
+    const formatted = formatHyphenatedCode(code);
+    receiveCodeInput.value = formatted;
     setTab("receive");
+    if (autoSubmit && formatted.length === 12) {
+      receiveForm.requestSubmit();
+      return;
+    }
     receiveCodeInput.focus();
   }
 
@@ -397,7 +402,7 @@
     if (pendingHashCode) {
       const code = pendingHashCode;
       pendingHashCode = "";
-      applyIncomingCodeToReceive(code);
+      applyIncomingCodeToReceive(code, true);
     }
   }
 
@@ -1153,8 +1158,7 @@
               const { parsed } = await callWorker("parseQR", { raw: found.rawValue });
               if (parsed && parsed.ok && parsed.code) {
                 stopQrCamera();
-                applyIncomingCodeToReceive(parsed.code);
-                receiveForm.requestSubmit();
+                applyIncomingCodeToReceive(parsed.code, true);
                 return;
               }
             }

@@ -45,7 +45,8 @@ stdenvNoCC.mkDerivation (finalAttrs: {
       ./cmd/fsend-wasm
 
     cp ${go_1_27}/share/go/lib/wasm/wasm_exec.js dist/wasm_exec.js
-    cp -r ${./web}/* dist/
+    cp -r ${./web}/. dist/
+    chmod -R u+w dist
 
     runHook postBuild
   '';
@@ -72,9 +73,9 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     runHook preInstall
 
     mkdir -p "$out"
-    cp -r dist/* "$out/"
+    cp -r dist/. "$out/"
 
-    for asset in "$out"/*.wasm "$out"/*.js "$out"/*.css "$out"/*.html "$out"/*.svg; do
+    for asset in "$out"/*.wasm "$out"/*.js "$out"/*.css "$out"/*.html "$out"/*.svg "$out/.well-known"/*.json; do
       zstd -q -19 -k "$asset"
       brotli -q 11 -k "$asset"
       gzip -9 -n -k "$asset"

@@ -1,0 +1,14 @@
+[
+  {
+    "relation": [
+      "delegate_permission/common.handle_all_urls"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "dev.johnrinehart.fsend",
+      "sha256_cert_fingerprints": [
+        "D0:1D:98:A0:F8:D3:D2:E4:1E:B5:5D:37:53:04:66:57:97:2E:EB:68:41:A3:AF:6F:94:EF:86:95:81:22:04:AF"
+      ]
+    }
+  }
+]
