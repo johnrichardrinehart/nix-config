@@ -907,9 +907,13 @@ body {
   padding: 20px;
 }
 
+.qr-modal-card {
+  max-width: 560px;
+}
+
 .qr-video-wrap {
   width: 100%;
-  aspect-ratio: 1 / 1;
+  aspect-ratio: 4 / 3;
   background-color: #000000;
   border: 1px solid var(--border);
   border-radius: 9px;

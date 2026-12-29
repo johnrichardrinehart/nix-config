@@ -124,6 +124,7 @@
   const forgetPasswordBtn = el("forget-password-btn");
 
   const qrModal = el("qr-modal");
+  const switchCameraBtn = el("switch-camera-btn");
   const closeQrModalBtn = el("close-qr-modal-btn");
   const qrVideo = el("qr-video");
   const qrScanStatus = el("qr-scan-status");
@@ -158,13 +159,17 @@
     return `${formatBytes(bytes / elapsedSec)}/s`;
   }
 
-  function revokeReceivedUrls() {
+  function revokeReceivedUrls(clearWorkerRecv = false) {
+    const hadUrls = activeObjectUrls.length > 0;
     for (const u of activeObjectUrls) {
       try {
         URL.revokeObjectURL(u);
       } catch (_e) {}
     }
     activeObjectUrls = [];
+    if (clearWorkerRecv && hadUrls) {
+      callWorker("clearRecv").catch(() => {});
+    }
   }
 
   // 3-4-3 Auto-hyphenation ("abc-defg-jkm")
@@ -297,7 +302,7 @@
         history.replaceState(null, "", window.location.pathname);
       }
     }
-    revokeReceivedUrls();
+    revokeReceivedUrls(true);
     receiveError.hidden = true;
     offerBox.hidden = true;
     passphrasePromptBox.hidden = true;
@@ -998,9 +1003,13 @@
     const a = document.createElement("a");
     a.href = url;
     a.download = filename || "download";
+    a.rel = "noopener";
+    a.style.display = "none";
     document.body.appendChild(a);
     a.click();
-    a.remove();
+    setTimeout(() => {
+      a.remove();
+    }, 1000);
   }
 
   function handleRecvEvent(ev) {
@@ -1113,9 +1122,72 @@
     showToast("Copied received text");
   });
 
-  // Camera QR Scanner (BarcodeDetector API)
-  function stopQrCamera() {
-    qrScanActive = false;
+  // Webcam & Mobile Camera QR Scanner (quirc.wasm universal decoder + optional BarcodeDetector)
+  let quircInstancePromise = null;
+  let qrScanTimer = null;
+  let videoDevices = [];
+  let activeDeviceIndex = -1;
+  const qrCanvas = document.createElement("canvas");
+  const qrCtx = qrCanvas.getContext("2d", { willReadFrequently: true });
+  const utf8Decoder = new TextDecoder("utf-8");
+
+  function loadQuircWasm() {
+    if (!quircInstancePromise) {
+      const wasiStub = {
+        proc_exit: () => 0,
+        fd_close: () => 0,
+        fd_write: () => 0,
+        fd_seek: () => 0,
+        fd_read: () => 0,
+        environ_sizes_get: () => 0,
+        environ_get: () => 0,
+        args_sizes_get: () => 0,
+        args_get: () => 0,
+        clock_time_get: () => 0,
+        random_get: () => 0,
+      };
+      quircInstancePromise = (async () => {
+        const resp = await fetch("/quirc.wasm");
+        if (!resp.ok) {
+          throw new Error(`Failed to load QR decoder (${resp.status})`);
+        }
+        const bytes = await resp.arrayBuffer();
+        const { instance } = await WebAssembly.instantiate(bytes, {
+          wasi_snapshot_preview1: wasiStub,
+        });
+        if (typeof instance.exports._initialize === "function") {
+          instance.exports._initialize();
+        }
+        return instance.exports;
+      })().catch((err) => {
+        quircInstancePromise = null;
+        throw err;
+      });
+    }
+    return quircInstancePromise;
+  }
+
+  function decodeFrameWithQuirc(quirc, imgData) {
+    const byteLen = imgData.data.byteLength;
+    const ptr = quirc.quirc_wasm_alloc(byteLen);
+    if (!ptr) return "";
+    try {
+      new Uint8Array(quirc.memory.buffer, ptr, byteLen).set(imgData.data);
+      const len = quirc.quirc_wasm_decode_rgba(ptr, imgData.width, imgData.height);
+      if (!len) return "";
+      const resPtr = quirc.quirc_wasm_result_ptr();
+      const slice = new Uint8Array(quirc.memory.buffer, resPtr, len);
+      return utf8Decoder.decode(slice);
+    } finally {
+      quirc.quirc_wasm_free(ptr);
+    }
+  }
+
+  function stopStreamTracks() {
+    if (qrScanTimer) {
+      clearTimeout(qrScanTimer);
+      qrScanTimer = null;
+    }
     if (qrStream) {
       for (const track of qrStream.getTracks()) {
         track.stop();
@@ -1123,39 +1195,149 @@
       qrStream = null;
     }
     qrVideo.srcObject = null;
+  }
+
+  function stopQrCamera() {
+    qrScanActive = false;
+    stopStreamTracks();
     qrModal.hidden = true;
   }
 
   closeQrModalBtn.addEventListener("click", stopQrCamera);
-
-  scanQrBtn.addEventListener("click", async () => {
-    if (typeof window.BarcodeDetector !== "function") {
-      showToast("Use your phone camera app to scan the QR link directly");
-      return;
+  qrModal.addEventListener("click", (ev) => {
+    if (ev.target === qrModal) {
+      stopQrCamera();
     }
+  });
+
+  async function openCameraStream(preferredDeviceId = "") {
+    stopStreamTracks();
+    const candidates = preferredDeviceId
+      ? [
+          {
+            video: {
+              deviceId: { exact: preferredDeviceId },
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+            },
+            audio: false,
+          },
+          { video: { deviceId: { exact: preferredDeviceId } }, audio: false },
+        ]
+      : [
+          {
+            video: {
+              facingMode: { ideal: "environment" },
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+            },
+            audio: false,
+          },
+          { video: true, audio: false },
+        ];
+
+    let lastErr = null;
+    for (const constraints of candidates) {
+      try {
+        qrStream = await navigator.mediaDevices.getUserMedia(constraints);
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (err && (err.name === "NotAllowedError" || err.name === "SecurityError")) {
+          throw err;
+        }
+      }
+    }
+    if (!qrStream) {
+      throw lastErr || new Error("No camera found");
+    }
+
+    qrVideo.srcObject = qrStream;
+    await qrVideo.play().catch(() => {});
+
+    if (typeof navigator.mediaDevices.enumerateDevices === "function") {
+      const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+      videoDevices = devices.filter((d) => d.kind === "videoinput");
+      if (switchCameraBtn) {
+        switchCameraBtn.hidden = videoDevices.length < 2;
+      }
+      const activeTrack = qrStream.getVideoTracks()[0];
+      const activeId = activeTrack && activeTrack.getSettings ? activeTrack.getSettings().deviceId : "";
+      const idx = videoDevices.findIndex((d) => d.deviceId && d.deviceId === activeId);
+      if (idx >= 0) {
+        activeDeviceIndex = idx;
+      } else if (activeDeviceIndex < 0) {
+        activeDeviceIndex = 0;
+      }
+    }
+  }
+
+  function describeCameraError(err) {
+    const name = (err && err.name) || "";
+    if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+      return "Camera permission was blocked. Allow camera access in your browser address bar.";
+    }
+    if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+      return "No camera was detected on this device.";
+    }
+    if (name === "NotReadableError" || name === "TrackStartError") {
+      return "Camera is currently in use by another application.";
+    }
+    return (err && err.message) || "Unable to access camera.";
+  }
+
+  async function startQrScanSession(preferredDeviceId = "") {
     if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
-      showToast("Camera access is not available in this browser");
+      showToast("Camera access requires HTTPS or localhost in this browser");
       return;
     }
-    try {
-      const detector = new window.BarcodeDetector({ formats: ["qr_code"] });
-      qrStream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: "environment" } },
-        audio: false,
-      });
-      qrVideo.srcObject = qrStream;
-      qrModal.hidden = false;
-      qrScanStatus.textContent = "Point your camera at an fsend QR code.";
-      qrScanActive = true;
 
-      const scanLoop = async () => {
+    qrModal.hidden = false;
+    qrScanStatus.textContent = "Starting camera…";
+    qrScanActive = true;
+
+    try {
+      const [quirc] = await Promise.all([
+        loadQuircWasm(),
+        openCameraStream(preferredDeviceId),
+      ]);
+      if (!qrScanActive) {
+        stopStreamTracks();
+        return;
+      }
+      const nativeDetector =
+        typeof window.BarcodeDetector === "function"
+          ? new window.BarcodeDetector({ formats: ["qr_code"] })
+          : null;
+      qrScanStatus.textContent = "Hold an fsend QR code in front of the camera.";
+
+      const tick = async () => {
         if (!qrScanActive) return;
         try {
-          if (qrVideo.readyState >= 2) {
-            const codes = await detector.detect(qrVideo);
-            for (const found of codes) {
-              if (!found.rawValue) continue;
-              const { parsed } = await callWorker("parseQR", { raw: found.rawValue });
+          const vw = qrVideo.videoWidth || 0;
+          const vh = qrVideo.videoHeight || 0;
+          if (qrVideo.readyState >= 2 && vw > 0 && vh > 0 && qrCtx) {
+            const maxDim = 800;
+            const scale = vw > maxDim ? maxDim / vw : 1;
+            const cw = Math.max(1, Math.round(vw * scale));
+            const ch = Math.max(1, Math.round(vh * scale));
+            if (qrCanvas.width !== cw || qrCanvas.height !== ch) {
+              qrCanvas.width = cw;
+              qrCanvas.height = ch;
+            }
+            qrCtx.drawImage(qrVideo, 0, 0, cw, ch);
+            const imgData = qrCtx.getImageData(0, 0, cw, ch);
+            const candidates = [];
+            const quircRaw = decodeFrameWithQuirc(quirc, imgData);
+            if (quircRaw) candidates.push(quircRaw);
+            if (candidates.length === 0 && nativeDetector) {
+              const found = await nativeDetector.detect(qrCanvas).catch(() => []);
+              for (const item of found) {
+                if (item && item.rawValue) candidates.push(item.rawValue);
+              }
+            }
+            for (const rawValue of candidates) {
+              const { parsed } = await callWorker("parseQR", { raw: rawValue });
               if (parsed && parsed.ok && parsed.code) {
                 stopQrCamera();
                 applyIncomingCodeToReceive(parsed.code, true);
@@ -1165,15 +1347,31 @@
           }
         } catch (_e) {}
         if (qrScanActive) {
-          requestAnimationFrame(scanLoop);
+          qrScanTimer = setTimeout(tick, 70);
         }
       };
-      requestAnimationFrame(scanLoop);
-    } catch (_err) {
-      stopQrCamera();
-      showToast("Camera permission denied");
+      qrScanTimer = setTimeout(tick, 70);
+    } catch (err) {
+      stopStreamTracks();
+      qrScanActive = false;
+      qrScanStatus.textContent = describeCameraError(err);
     }
+  }
+
+  scanQrBtn.addEventListener("click", () => {
+    startQrScanSession();
   });
+
+  if (switchCameraBtn) {
+    switchCameraBtn.addEventListener("click", () => {
+      if (videoDevices.length < 2) return;
+      activeDeviceIndex = (activeDeviceIndex + 1) % videoDevices.length;
+      const next = videoDevices[activeDeviceIndex];
+      if (next && next.deviceId) {
+        startQrScanSession(next.deviceId);
+      }
+    });
+  }
 
   // Bootstrap
   (async () => {

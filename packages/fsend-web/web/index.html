@@ -475,15 +475,20 @@
 
       <!-- Camera QR Scanner Modal -->
       <div id="qr-modal" class="modal-backdrop" hidden>
-        <div class="modal-card stack-md" role="dialog" aria-modal="true" aria-labelledby="qr-modal-title">
+        <div class="modal-card qr-modal-card stack-md" role="dialog" aria-modal="true" aria-labelledby="qr-modal-title">
           <div class="staged-header">
             <h3 id="qr-modal-title" class="card-title">Scan QR code</h3>
-            <button id="close-qr-modal-btn" type="button" class="link-btn">Close</button>
+            <div class="cli-command-actions">
+              <button id="switch-camera-btn" type="button" class="inline-btn" hidden>
+                Switch camera
+              </button>
+              <button id="close-qr-modal-btn" type="button" class="link-btn">Close</button>
+            </div>
           </div>
           <div class="qr-video-wrap">
             <video id="qr-video" autoplay playsinline muted></video>
           </div>
-          <p id="qr-scan-status" class="status-sub">Point your camera at an fsend QR code.</p>
+          <p id="qr-scan-status" class="status-sub">Hold an fsend QR code in front of the camera.</p>
         </div>
       </div>
 

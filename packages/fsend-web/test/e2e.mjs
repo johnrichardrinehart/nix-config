@@ -9,11 +9,13 @@ import vm from "node:vm";
 
 const fsendBin = process.env.FSEND_BIN;
 const wasmPath = process.env.FSEND_WASM;
+const quircWasmPath = process.env.QUIRC_WASM;
 const wasmExecPath = process.env.WASM_EXEC_JS;
 const vfsPath = process.env.VFS_JS;
 
 assert.ok(fsendBin && fs.existsSync(fsendBin), `Missing FSEND_BIN: ${fsendBin}`);
 assert.ok(wasmPath && fs.existsSync(wasmPath), `Missing FSEND_WASM: ${wasmPath}`);
+assert.ok(quircWasmPath && fs.existsSync(quircWasmPath), `Missing QUIRC_WASM: ${quircWasmPath}`);
 assert.ok(wasmExecPath && fs.existsSync(wasmExecPath), `Missing WASM_EXEC_JS: ${wasmExecPath}`);
 assert.ok(vfsPath && fs.existsSync(vfsPath), `Missing VFS_JS: ${vfsPath}`);
 
@@ -158,6 +160,9 @@ try {
   const recvOutDir = path.join(tmpRoot, "cli-recv");
   fs.mkdirSync(recvOutDir, { recursive: true });
 
+  let capturedQrSvg = "";
+  let capturedShareUrl = "";
+
   await new Promise((resolve, reject) => {
     api.startSend(
       101,
@@ -174,6 +179,8 @@ try {
           assert.ok(ev.qrSvg.includes('stroke="none"'), "Expected stroke=none on QR SVG paths");
           assert.ok(ev.qrSvg.includes("M3 3h7v1h-7z"), "Expected top-left 7-module QR finder pattern");
           assert.equal(ev.shareUrl, `${baseURL}/#${ev.code}`);
+          capturedQrSvg = ev.qrSvg;
+          capturedShareUrl = ev.shareUrl;
           // Also verify CLI accepts the full https/http web share URL!
           const cli = spawn(
             fsendBin,
@@ -425,7 +432,67 @@ try {
   assert.equal(textDoneEv.isText, true);
   assert.equal(textDoneEv.text, cliText);
 
-  console.log("ALL 5 E2E TESTS PASSED!");
+  console.log("[6/6] Verifying quirc.wasm desktop webcam QR decoder (normal + mirrored)...");
+  const quircBytes = fs.readFileSync(quircWasmPath);
+  const { instance: quircInst } = await WebAssembly.instantiate(quircBytes, {
+    wasi_snapshot_preview1: {
+      proc_exit: () => 0,
+      fd_close: () => 0,
+      fd_write: () => 0,
+      fd_seek: () => 0,
+      fd_read: () => 0,
+      environ_sizes_get: () => 0,
+      environ_get: () => 0,
+      args_sizes_get: () => 0,
+      args_get: () => 0,
+      clock_time_get: () => 0,
+      random_get: () => 0,
+    },
+  });
+  if (typeof quircInst.exports._initialize === "function") {
+    quircInst.exports._initialize();
+  }
+  const qExp = quircInst.exports;
+  const vbMatch = capturedQrSvg.match(/viewBox="0 0 (\d+) (\d+)"/);
+  assert.ok(vbMatch, "Missing viewBox on QR SVG");
+  const modDim = Number(vbMatch[1]);
+  const scale = 6;
+  const imgDim = modDim * scale;
+  const darkRuns = [...capturedQrSvg.matchAll(/M(\d+) (\d+)h(\d+)v1h-\d+z/g)];
+  assert.ok(darkRuns.length > 20, "Expected QR SVG path runs");
+
+  for (const mirrored of [false, true]) {
+    const rgba = new Uint8Array(imgDim * imgDim * 4);
+    rgba.fill(255);
+    for (const m of darkRuns) {
+      const mx = Number(m[1]);
+      const my = Number(m[2]);
+      const run = Number(m[3]);
+      for (let r = 0; r < run; r++) {
+        const cellX = mirrored ? modDim - 1 - (mx + r) : mx + r;
+        for (let dy = 0; dy < scale; dy++) {
+          for (let dx = 0; dx < scale; dx++) {
+            const px = ((my * scale + dy) * imgDim + (cellX * scale + dx)) * 4;
+            rgba[px] = 0;
+            rgba[px + 1] = 0;
+            rgba[px + 2] = 0;
+            rgba[px + 3] = 255;
+          }
+        }
+      }
+    }
+    const ptr = qExp.quirc_wasm_alloc(rgba.byteLength);
+    assert.ok(ptr > 0);
+    new Uint8Array(qExp.memory.buffer, ptr, rgba.byteLength).set(rgba);
+    const len = qExp.quirc_wasm_decode_rgba(ptr, imgDim, imgDim);
+    qExp.quirc_wasm_free(ptr);
+    assert.ok(len > 0, `quirc.wasm failed decoding QR (mirrored=${mirrored})`);
+    const resPtr = qExp.quirc_wasm_result_ptr();
+    const decoded = new TextDecoder().decode(new Uint8Array(qExp.memory.buffer, resPtr, len));
+    assert.equal(decoded, capturedShareUrl);
+  }
+
+  console.log("ALL 6 E2E TESTS PASSED!");
 } catch (err) {
   console.error("E2E FAILURE:", err);
   console.error("fsend-server logs:\n" + serverLogs);

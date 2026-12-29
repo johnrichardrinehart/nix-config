@@ -341,6 +341,17 @@
           node.syncHandle = null;
         }
         const diskFile = await node.fileHandle.getFile();
+        // Detach files <= 64 MiB into immutable memory Blobs so browser download
+        // managers never hit ERR_FILE_NOT_FOUND on OPFS handle lifecycle transitions;
+        // larger files keep streaming directly from the retained OPFS file on disk.
+        if (diskFile.size <= 64 * 1024 * 1024) {
+          const buf = await diskFile.arrayBuffer();
+          return {
+            name: relName,
+            size: buf.byteLength,
+            blob: new Blob([buf], { type: "application/octet-stream" }),
+          };
+        }
         return {
           name: relName,
           size: diskFile.size,

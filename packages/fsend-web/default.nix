@@ -6,9 +6,14 @@
   go_1_27,
   gzip,
   nodejs,
+  pkgsCross,
+  quirc,
   zstd,
 }:
 
+let
+  wasiCC = pkgsCross.wasi32.stdenv.cc;
+in
 stdenvNoCC.mkDerivation (finalAttrs: {
   pname = "fsend-web";
   inherit (fsend) version src patches;
@@ -18,6 +23,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     go_1_27
     gzip
     nodejs
+    wasiCC
     zstd
   ];
 
@@ -44,6 +50,19 @@ stdenvNoCC.mkDerivation (finalAttrs: {
       -o dist/fsend.wasm \
       ./cmd/fsend-wasm
 
+    ${wasiCC}/bin/${wasiCC.targetPrefix}clang \
+      -O3 \
+      -mexec-model=reactor \
+      -I${quirc.src}/lib \
+      ${quirc.src}/lib/decode.c \
+      ${quirc.src}/lib/identify.c \
+      ${quirc.src}/lib/quirc.c \
+      ${quirc.src}/lib/version_db.c \
+      ${./quirc_wasm/quirc_wasm.c} \
+      -lm \
+      -Wl,--strip-all \
+      -o dist/quirc.wasm
+
     cp ${go_1_27}/share/go/lib/wasm/wasm_exec.js dist/wasm_exec.js
     cp -r ${./web}/. dist/
     chmod -R u+w dist
@@ -62,6 +81,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
 
     FSEND_BIN="${fsend}/bin/fsend" \
     FSEND_WASM="$PWD/dist/fsend.wasm" \
+    QUIRC_WASM="$PWD/dist/quirc.wasm" \
     WASM_EXEC_JS="$PWD/dist/wasm_exec.js" \
     VFS_JS="$PWD/dist/vfs.js" \
       node ${./test/e2e.mjs}

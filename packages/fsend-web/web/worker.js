@@ -143,6 +143,12 @@ self.onmessage = async (ev) => {
         break;
       }
 
+      case "clearRecv": {
+        vfs.clearSubtree("/recv");
+        self.postMessage({ id, ok: true });
+        break;
+      }
+
       case "startSend": {
         const sessionID = Number(msg.sessionID);
         let paths = [];
@@ -251,7 +257,8 @@ self.onmessage = async (ev) => {
             },
           });
         }
-        vfs.clearSubtree("/recv");
+        // Keep /recv OPFS backing files alive while Save download links are active;
+        // /recv is cleaned when the user clears results or starts the next receive.
         self.postMessage({ id, ok: true });
         break;
       }
