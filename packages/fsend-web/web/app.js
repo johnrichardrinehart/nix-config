@@ -265,6 +265,24 @@
   tabSend.addEventListener("click", () => setTab("send"));
   tabReceive.addEventListener("click", () => setTab("receive"));
 
+  function clearSendPairingCode() {
+    currentShareCode = "";
+    currentShareUrl = "";
+    sendCodeValue.textContent = "";
+    sendQrFrame.innerHTML = "";
+    sendCliCmd.textContent = "";
+    sendPairingBox.hidden = true;
+  }
+
+  function resetSendComposerInputs() {
+    stagedFiles = [];
+    fileInput.value = "";
+    folderInput.value = "";
+    sendTextInput.value = "";
+    sendPassInput.value = "";
+    renderStagedFiles();
+  }
+
   // Mutual exclusion: never allow both Send share code and Receive share code to coexist.
   function cancelAndClearSendCode() {
     if (activeSendSessionId !== 0) {
@@ -275,11 +293,7 @@
       }
     }
     sendFinished = false;
-    currentShareCode = "";
-    currentShareUrl = "";
-    sendCodeValue.textContent = "";
-    sendQrFrame.innerHTML = "";
-    sendCliCmd.textContent = "";
+    clearSendPairingCode();
     sendDoneBanner.hidden = true;
     sendProgressWrap.hidden = true;
     sendActive.hidden = true;
@@ -715,6 +729,7 @@
       if (err.message !== "Transfer cancelled.") {
         sendError.textContent = err.message;
         sendError.hidden = false;
+        resetSendComposerInputs();
       }
       cancelAndClearSendCode();
     }
@@ -739,6 +754,8 @@
       }
 
       case "status": {
+        // Once paired, the one-time share code is claimed and can no longer be used.
+        clearSendPairingCode();
         if (ev.phase === "paired") {
           sendStatusLine.textContent = "Receiver connected · verifying post-quantum PAKE…";
           sendPhaseChip.textContent = "Paired";
@@ -746,7 +763,6 @@
           sendStatusLine.textContent = `Waiting for ${ev.peer || "receiver"} to accept…`;
           sendPhaseChip.textContent = "Awaiting consent";
         } else if (ev.phase === "transferring") {
-          sendPairingBox.hidden = true;
           sendProgressWrap.hidden = false;
           if (!sendStartedAt) sendStartedAt = Date.now();
           sendStatusLine.textContent = `Sending to ${ev.peer || "receiver"}`;
@@ -759,7 +775,7 @@
       }
 
       case "progress": {
-        sendPairingBox.hidden = true;
+        clearSendPairingCode();
         sendProgressWrap.hidden = false;
         if (!sendStartedAt) sendStartedAt = Date.now();
         const pct = ev.totalBytes > 0 ? Math.min(100, (ev.bytes / ev.totalBytes) * 100) : 100;
@@ -775,33 +791,22 @@
       case "done": {
         sendFinished = true;
         activeSendSessionId = 0;
-        sendPairingBox.hidden = true;
-        sendProgressWrap.hidden = false;
-        sendProgressFill.style.width = "100%";
-        sendProgressBytes.textContent = formatBytes(ev.totalBytes);
-        sendPhaseChip.textContent = "Completed";
-        sendStatusLine.textContent = ev.peer ? `Delivered to ${ev.peer}` : "Delivered";
         const verifiedNote =
           ev.verifiedFiles > 0
             ? ` · ${ev.verifiedFiles} ${ev.verifiedFiles === 1 ? "file" : "files"} verified (BLAKE3)`
             : " · BLAKE3 verified";
-        sendDoneBanner.textContent = `Transfer complete (${formatBytes(ev.totalBytes)}${verifiedNote}).`;
-        sendDoneBanner.hidden = false;
-        cancelSendBtn.textContent = "Send Another";
+        const peerNote = ev.peer ? ` to ${ev.peer}` : "";
+        resetSendComposerInputs();
+        cancelAndClearSendCode();
+        sendError.hidden = true;
+        showToast(`Sent ${formatBytes(ev.totalBytes)}${peerNote}${verifiedNote}`);
         break;
       }
     }
   }
 
   cancelSendBtn.addEventListener("click", () => {
-    const wasFinished = sendFinished;
     cancelAndClearSendCode();
-    if (wasFinished) {
-      stagedFiles = [];
-      sendTextInput.value = "";
-      sendPassInput.value = "";
-      renderStagedFiles();
-    }
   });
 
   copyCodeBtn.addEventListener("click", async () => {
