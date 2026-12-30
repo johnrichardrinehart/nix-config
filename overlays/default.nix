@@ -174,6 +174,7 @@ inputs: {
         tuigreet.tuigreet = prev.tuigreet;
         wl-gammarelay-rs.wl-gammarelay-rs = prev.wl-gammarelay-rs;
         wl-kbptr.wl-kbptr = prev.wl-kbptr;
+        wl-kbptr-region.wl-kbptr = johnPkgs.wl-kbptr;
         util-linux.util-linux = prev.util-linux;
       };
       johnPkgs = lib.mapAttrs (

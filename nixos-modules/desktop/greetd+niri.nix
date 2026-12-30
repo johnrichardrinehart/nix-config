@@ -756,6 +756,7 @@ in
             monitor_power_notify = lib.getExe monitor-power-notify;
             suspend = "${lib.getExe' pkgs.systemd "systemctl"} ${config.dev.johnrinehart.system.suspendVerb}";
             wl-kbptr = lib.getExe pkgs.dev.johnrinehart.wl-kbptr;
+            wl_kbptr_region = lib.getExe pkgs.dev.johnrinehart.wl-kbptr-region;
             brightness_notify = lib.getExe brightness-notify;
             display_layout_editor = lib.getExe display-layout;
             niri_cycle_display_mode = lib.getExe niri-cycle-display-mode;
