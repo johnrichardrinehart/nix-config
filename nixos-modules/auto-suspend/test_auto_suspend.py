@@ -704,6 +704,24 @@ class BatteryMonitorTests(unittest.TestCase):
             self.assertEqual(ctrl.notifications[-1]["title"], "Hibernating in 10s")
             self.assertEqual(ctrl.notifications[-1]["urgency"], "critical")
 
+    def test_safety_forecast_starts_countdown_but_displays_profiler_eta(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            reading = _reading(percentage=50.0, energy_wh=20.0, energy_rate_w=10.0)
+            reading.source = "profiler"
+            reading.time_to_empty_s = 1800
+            ctrl = FakeAutoSuspendController(
+                _base_config(Path(tmp)), reading=reading, now_ts=1000
+            )
+            ctrl.check_once()
+            ctrl.fake_now += 120
+            reading.percentage = 22.0
+            reading.energy_wh = 8.8
+            reading.time_to_empty_s = 390
+            ctrl.check_once()
+            # A 14 percentage-point/min drop gives a 1.6 min safety projection.
+            self.assertIsNotNone(ctrl.load_countdown().deadline)
+            self.assertIn("6.5 min to empty", ctrl.notifications[-1]["message"])
+
     def test_reads_fresh_profiler_state_and_ignores_stale(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -990,6 +1008,15 @@ class ReserveGuardTests(unittest.TestCase):
                         for n in self.ctrl.notifications
                     )
                 )
+
+    def test_ordinary_level_reminder_does_not_interrupt_reserve_warning(self):
+        for t in range(0, 61, 15):
+            self.sample(t, 13.0, 500000)
+        self.ctrl.fake_reading.percentage = 15.0
+        self.sample(75, 13.0, 490000)
+        self.assertEqual(
+            self.ctrl.notifications[-1]["title"], "Battery voltage low under load"
+        )
 
     def test_charge_or_voltage_alone_and_transient_sag_do_not_trip(self):
         for t in range(0, 150, 15):

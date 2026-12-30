@@ -1187,7 +1187,7 @@ class AutoSuspendController:
         # Predictive drain model (calibrated % drain rate, sustained power, and profiler ETA).
         predicted_hibernate = False
         drain_per_min: float | None = None
-        minutes_left: float | None = None
+        safety_minutes: float | None = None
         instant_w: float | None = None
         sustained_w: float | None = None
         sample_rate_pm: float | None = None
@@ -1229,19 +1229,28 @@ class AutoSuspendController:
                     candidates.append((prof_min, prof_rate))
 
             if candidates:
-                minutes_left, drain_per_min = min(candidates, key=lambda c: c[0])
-                if drain_per_min is not None:
-                    print(
-                        f"Draining {drain_per_min:.2f}%/min: about {minutes_left:.1f} min until 0%",
-                        flush=True,
-                    )
-                else:
-                    print(
-                        f"Projected about {minutes_left:.1f} min until 0%",
-                        flush=True,
-                    )
-                if minutes_left <= self.predictive_hibernate_minutes:
-                    predicted_hibernate = True
+                safety_minutes, drain_per_min = min(candidates, key=lambda c: c[0])
+                predicted_hibernate = (
+                    safety_minutes <= self.predictive_hibernate_minutes
+                )
+
+        # Keep the shortest projection for safety. Show the same depletion ETA as Waybar.
+        minutes_left = (
+            reading.time_to_empty_s / 60.0
+            if reading.time_to_empty_s is not None
+            else safety_minutes
+        )
+        if safety_minutes is not None:
+            rate = (
+                f"Draining {drain_per_min:.2f}%/min. "
+                if drain_per_min is not None
+                else ""
+            )
+            print(
+                f"{rate}Safety projection: {safety_minutes:.1f} min; "
+                f"estimated time to empty: {minutes_left:.1f} min",
+                flush=True,
+            )
 
         last_action, last_action_time = self._read_last_action()
         prior_hibernate = last_action in ("hibernate", "critical")
@@ -1282,6 +1291,7 @@ class AutoSuspendController:
             flush=True,
         )
 
+        reserve = self._reserve_remaining(reading, now)
         # Standard percentage-level reminders (one per check, most urgent uncrossed level).
         notified_levels: set[int] = set()
         if self.notified_file.is_file():
@@ -1295,7 +1305,7 @@ class AutoSuspendController:
                 if reading.percentage_int <= level and level not in notified_levels:
                     notify_level = level
 
-        if notify_level is not None:
+        if notify_level is not None and (reserve is None or reserve > 60):
             latest_state = self.current_state(reading)
             if latest_state != "discharging":
                 print(
@@ -1383,7 +1393,6 @@ class AutoSuspendController:
                 emergency_triggered = True
                 emergency_reason = f"charge {reading.percentage_int}% <= emergency {self.emergency_level}%"
 
-        reserve = self._reserve_remaining(reading, now)
         if reserve is not None and reserve <= 0:
             emergency_triggered = True
             emergency_reason = "sustained low voltage and low charge under load"
@@ -1439,7 +1448,7 @@ class AutoSuspendController:
             return min(candidates) if candidates else None
 
         seconds_to_hibernate = project_seconds(
-            watts=effective_watts, pred_min_left=minutes_left
+            watts=effective_watts, pred_min_left=safety_minutes
         )
         instant_seconds_to_hibernate = project_seconds(
             watts=instant_w, pred_min_left=None
@@ -1501,8 +1510,8 @@ class AutoSuspendController:
             ):
                 self.send_notification(
                     "Low Battery",
-                    f"Battery draining at {drain_per_min:.2f}%/min ({reading.percentage_int}%, "
-                    f"about {minutes_left:.1f} min left). Hibernating now.",
+                    f"Battery at {reading.percentage_int}%, about {minutes_left:.1f} min to empty. "
+                    "Hibernating now due to rapid discharge.",
                     "critical",
                 )
 
@@ -1616,18 +1625,6 @@ class AutoSuspendController:
                     fast_drain_notice=False,
                 )
 
-            if hibernate_by_level:
-                reason_log = (
-                    f"Battery critical (capacity-level={reading.capacity_level} or "
-                    f"{reading.percentage_int}% <= {self.hibernate_level}%), hibernating"
-                )
-                short_reason = "low battery"
-            else:
-                reason_log = (
-                    f"Battery draining at {drain_per_min or 0.0:.2f}%/min, "
-                    f"about {minutes_left or 0.0:.1f} min left, hibernating"
-                )
-                short_reason = "rapid battery drain"
             if emergency_triggered:
                 cd = self.load_countdown()
                 replace_id = (
@@ -1648,6 +1645,19 @@ class AutoSuspendController:
                     fast_drain_notice=False,
                     ignore_inhibitors=True,
                 )
+
+            if hibernate_by_level:
+                reason_log = (
+                    f"Battery critical (capacity-level={reading.capacity_level} or "
+                    f"{reading.percentage_int}% <= {self.hibernate_level}%), hibernating"
+                )
+                short_reason = "low battery"
+            else:
+                reason_log = (
+                    f"Battery draining at {drain_per_min or 0.0:.2f}%/min, "
+                    f"safety projection {safety_minutes:.1f} min, hibernating"
+                )
+                short_reason = "rapid battery drain"
 
             if not self.countdown_enable or not self.countdown_steps:
                 return execute_hibernate(

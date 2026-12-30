@@ -1638,6 +1638,10 @@ class BatteryStateEvaluator:
         self._i_slow: float | None = None
         self._p_slow: float | None = None
         self._p_eta: float | None = None
+        # Pair gauge readings with the integral of measured battery power (Wh).
+        self._discharge_window: collections.deque[tuple[RawBatterySample, float]] = (
+            collections.deque()
+        )
         self._last_pct: float | None = None
         self._last_status: str | None = None
         self._last_ts: float | None = None
@@ -1697,6 +1701,46 @@ class BatteryStateEvaluator:
         self._p_slow = None
         self._p_eta = None
         self._cv_history.clear()
+        self._discharge_window.clear()
+
+    def _recent_discharge_scale(self, sample: RawBatterySample) -> float | None:
+        """Measure electrical Wh per gauge Wh during continuous unplugged use."""
+        window = self._discharge_window
+        if (
+            sample.mains_online
+            or sample.power_w is None
+            or sample.power_w <= MIN_RATE_WATTS
+        ):
+            window.clear()
+            return None
+
+        total_wh = 0.0
+        if window:
+            prev, total_wh = window[-1]
+            dt = sample.ts - prev.ts
+            assert prev.power_w is not None
+            delivered = (prev.power_w + sample.power_w) * 0.5 * dt / 3600.0
+            drop = prev.energy_wh - sample.energy_wh
+            # Reject gauge recalibration steps, not ordinary charge-counter ticks.
+            if (
+                not 0 < dt <= 60
+                or sample.battery_id != prev.battery_id
+                or abs(sample.full_wh - prev.full_wh) > 0.5
+                or not 0 <= drop <= max(0.1, 3 * delivered)
+            ):
+                window.clear()
+                total_wh = 0.0
+            else:
+                total_wh += delivered
+
+        window.append((sample, total_wh))
+        while sample.ts - window[0][0].ts > 120:
+            window.popleft()
+        first, start_wh = window[0]
+        gauge_wh = first.energy_wh - sample.energy_wh
+        if sample.ts - first.ts < 60 or gauge_wh < 0.25:
+            return None
+        return max(0.5, (total_wh - start_wh) / gauge_wh)
 
     def evaluate(
         self, sample: RawBatterySample, model: LearnedBatteryModel
@@ -1895,6 +1939,11 @@ class BatteryStateEvaluator:
             rem_electrical_wh = estimate_discharge_remaining_wh(
                 q_cut, q_eff, eff_full_wh, model.discharge_wh_scale_bins
             )
+            # A worn pack can lose gauge charge faster than its historical curve
+            # predicts. Both estimates convert the same usable Wh, so never stack them.
+            recent_scale = self._recent_discharge_scale(sample)
+            if recent_scale is not None:
+                rem_electrical_wh = min(rem_electrical_wh, usable_wh * recent_scale)
             if p_eta is not None and p_eta > MIN_RATE_WATTS:
                 time_to_empty_s = max(0.0, (rem_electrical_wh / p_eta) * 3600.0)
         else:

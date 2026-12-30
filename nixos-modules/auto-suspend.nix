@@ -346,8 +346,8 @@ in
         type = lib.types.bool;
         default = true;
         description = ''
-          Also act on calibrated drain rate and sustained power draw. Projects
-          minutes remaining until 0% (expected hardware cutoff).
+          Use the shortest forecast from charge loss, sustained power draw and the battery profiler for safety.
+          Notifications show the profiler's time to empty when available.
         '';
       };
 

@@ -407,8 +407,7 @@ pkgs.runCommand "auto-suspend-module" { } ''
     ${handlePowerStateScript}
     test ! -s "$TEST_LOG"
 
-    # Fast drain above hibernateLevel: 40% -> 29% in 60 s is 11%/min,
-    # about 2.2 min until 5%, under hibernateMinutes (3) -> hibernates.
+    # Without the profiler, the 11% per minute drain gives 2.6 minutes to empty.
     reset_test
     export TEST_POWER_MODE=discharging
     mkdir -p "$AUTO_SUSPEND_RUNTIME_DIR"
@@ -417,7 +416,7 @@ pkgs.runCommand "auto-suspend-module" { } ''
     echo "$((now - 60)) 40" > "$AUTO_SUSPEND_RUNTIME_DIR/discharge-samples"
     ${checkBatteryScript} | grep -F 'Draining 11.0'
     grep -Fx 'systemctl hibernate' "$TEST_LOG"
-    grep -q '^notify Low Battery Battery draining at' "$TEST_LOG"
+    grep -F 'about 2.6 min to empty. Hibernating now due to rapid discharge.' "$TEST_LOG"
     grep -q '^hibernate [0-9]\+$' "$AUTO_SUSPEND_STATE_DIR/last-action"
 
     # Samples under 45 s old, or older than a sleep gap, give no estimate.

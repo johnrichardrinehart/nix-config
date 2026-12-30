@@ -568,6 +568,66 @@ class BatteryProfilerModelTest(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_fast_gauge_loss_limits_eta_without_changing_charge_or_power(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = mod.BatteryHistoryStore(pathlib.Path(tmp) / "history.db")
+            self.addCleanup(store.close)
+            model = mod.fit_battery_model(store, make_sample())
+
+            # The pack supplies 36 W but reports 1.8 gauge Wh lost per electrical Wh.
+            def discharge(ev):
+                for t in range(0, 121, 2):
+                    sample = make_sample(
+                        ts=1000 + t,
+                        energy_wh=14.3 - 0.018 * t,
+                        power_w=36.0,
+                        voltage_v=13.2,
+                    )
+                    state = ev.evaluate(sample, model)
+                return sample, state
+
+            ev = mod.BatteryStateEvaluator()
+            sample, state = discharge(ev)
+            cold = mod.BatteryStateEvaluator().evaluate(sample, model)
+            self.assertEqual(state["effective_percent"], cold["effective_percent"])
+            self.assertEqual(state["eta_power_w"], 36.0)
+            self.assertAlmostEqual(
+                state["time_to_empty_s"], state["usable_energy_wh"] / 0.018, delta=1
+            )
+            self.assertLess(state["time_to_empty_s"], cold["time_to_empty_s"] * 0.6)
+
+            for t in range(2, 125, 2):
+                normal = ev.evaluate(
+                    make_sample(
+                        ts=1120 + t,
+                        energy_wh=12.14 - 0.01 * t,
+                        power_w=36.0,
+                        voltage_v=13.2,
+                    ),
+                    model,
+                )
+            self.assertAlmostEqual(
+                normal["time_to_empty_s"], normal["usable_energy_wh"] * 100, delta=1
+            )
+
+            # Old drain must not follow the battery across sleep, AC, or a gauge reset.
+            for change in (
+                {"ts": 1300},
+                {"mains_online": True},
+                {"full_wh": 32.0},
+                {"energy_wh": 10.0},
+            ):
+                with self.subTest(change=change):
+                    ev = mod.BatteryStateEvaluator()
+                    discharge(ev)
+                    inputs = dict(ts=1122, energy_wh=12.1, power_w=36.0, voltage_v=13.2)
+                    after = ev.evaluate(make_sample(**(inputs | change)), model)
+                    self.assertAlmostEqual(
+                        after["time_to_empty_s"],
+                        after["usable_energy_wh"] * 100,
+                        delta=1,
+                    )
+
     def test_learned_discharge_wh_scale_and_180s_eta_smoothing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = mod.BatteryHistoryStore(pathlib.Path(tmp) / "history.db")
