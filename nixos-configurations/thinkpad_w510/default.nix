@@ -121,6 +121,10 @@
   # Keep the journal from eating the small SSD.
   services.journald.settings.Journal.SystemMaxUse = "500M";
 
+  # Fetch cached outputs of derivations that set allowSubstitutes = false,
+  # such as the bun2nix packages of omp.
+  nix.settings.always-allow-substitutes = true;
+
   # Keep the store trimmed, one core at a time: a full-speed
   # `nix-store --optimise` overheated the W510 into a critical thermal
   # shutdown (97 C). nixpkgs already runs nix-optimise at idle priority.

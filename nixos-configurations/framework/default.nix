@@ -35,6 +35,10 @@
 
   dev.johnrinehart.profiles.framework.enable = true;
 
+  # Fetch cached outputs of derivations that set allowSubstitutes = false,
+  # such as the bun2nix packages of omp.
+  nix.settings.always-allow-substitutes = true;
+
   dev.johnrinehart.firmware.framework-ec.features = [ "F9-display-toggle" ];
   dev.johnrinehart.firmware.framework-ec.flashService.enable = true;
 

@@ -131,6 +131,12 @@ in
 
   config = lib.mkMerge [
     (lib.mkIf cfg.substitute.enable {
+      # The setting is global, so each host decides.
+      warnings = lib.optional ((config.nix.settings.always-allow-substitutes or null) != true) ''
+        dev.johnrinehart.neocache.substitute is enabled, but nix.settings.always-allow-substitutes is not true.
+        Nix builds derivations that set allowSubstitutes = false locally, even when neocache has their outputs.
+      '';
+
       # Private caches authenticate the daemon with the token as the netrc
       # password for the server's host.
       sops.templates.nix-netrc.content = ''
