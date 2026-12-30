@@ -173,6 +173,7 @@ inputs: {
         tmux.tmux = prev.tmux;
         tuigreet.tuigreet = prev.tuigreet;
         wl-gammarelay-rs.wl-gammarelay-rs = prev.wl-gammarelay-rs;
+        wl-kbptr.wl-kbptr = prev.wl-kbptr;
         util-linux.util-linux = prev.util-linux;
       };
       johnPkgs = lib.mapAttrs (
