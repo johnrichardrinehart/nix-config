@@ -810,6 +810,12 @@ binds {
     Mod+Alt+C {
         spawn-sh "@wl-kbptr@"
     }
+    Mod+Alt+H hotkey-overlay-title="Click a Detected Target" {
+        spawn-sh "@wl-kbptr@ -o modes=floating,click -o mode_floating.source=detect"
+    }
+    Mod+Alt+D hotkey-overlay-title="Drag Between Two Points" {
+        spawn-sh "@wl-kbptr@ --drag -o modes=tile,bisect"
+    }
 }
 recent-windows {
     // off
