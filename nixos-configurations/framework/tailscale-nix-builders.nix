@@ -100,10 +100,11 @@ in
     unitConfig.ConditionUser = primaryUser;
     wantedBy = [ "timers.target" ];
     timerConfig = {
-      OnBootSec = "10s";
+      # The user manager can start more than 10 seconds after boot. An
+      # OnBootSec trigger is then already in the past and can never fire.
+      OnActiveSec = "10s";
       OnUnitActiveSec = "60s";
       AccuracySec = "1s";
-      Persistent = true;
       Unit = "tailscale-nix-builders.service";
     };
   };
