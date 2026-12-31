@@ -109,6 +109,10 @@ class FakeAutoSuspendController(battery_monitor.AutoSuspendController):
         if self.tone_enable and self.tone_volume > 0:
             self.tones.append((self.tone_sound_file, self.tone_volume))
 
+    def play_tone_async(self):
+        self.play_tone()
+        return None
+
     def _run(self, args: list[str], *, check: bool = False, capture: bool = True):
         del check, capture
         if args[1] == "show":
@@ -1055,6 +1059,116 @@ class ReserveGuardTests(unittest.TestCase):
             ["hibernate", "hibernate", "suspend-then-hibernate", "suspend"],
         )
         self.assertTrue(any("RAM" in n["message"] for n in self.ctrl.notifications))
+
+    def test_dec31_ac_heavy_discharge_and_severe_voltage_sag_hibernates_early(self):
+        # Dec 31 cutoff trace: AC mains reported online while pack discharged at
+        # 33-45 W and voltage plunged to 12.30 -> 12.15 V even though raw charge
+        # stayed at 30-33% of design capacity until the instant of BMS cutoff.
+        self.ctrl.fake_reading.mains_online = True
+        self.ctrl.fake_reading.energy_rate_w = 35.5
+        self.ctrl.fake_reading.percentage = 6.0
+        self.ctrl.fake_reading.energy_wh = 1.92
+        trace = [
+            (46, 12.296, 17.83),
+            (41, 12.270, 17.55),
+            (36, 12.245, 17.28),
+            (30, 12.224, 17.00),
+            (15, 12.149, 16.22),
+        ]
+        acted_lead = None
+        for lead, voltage, wh in trace:
+            out = self.sample(trace[0][0] - lead, voltage, round(wh * 1e6 / 15.4))
+            if out.acted:
+                acted_lead = lead
+                break
+            self.assertEqual(out.poll_interval_seconds, 5)
+        self.assertIsNotNone(acted_lead)
+        self.assertGreaterEqual(acted_lead, 30)
+        self.assertEqual(
+            self.ctrl.systemctl_calls,
+            [["/bin/systemctl", "--check-inhibitors=no", "hibernate"]],
+        )
+        self.assertEqual(self.ctrl.tones, [("/nix/store/fake-tone.ogg", 0.85)])
+
+    def test_severe_voltage_sag_on_ac_without_charge_loss_does_not_trip(self):
+        self.ctrl.fake_reading.mains_online = True
+        self.ctrl.fake_reading.energy_rate_w = 20.0
+        for t in (0, 5, 10, 15, 20, 25):
+            out = self.sample(t, 12.3, 1200000)
+            self.assertFalse(out.acted)
+        self.assertEqual(self.ctrl.systemctl_calls, [])
+
+    def test_ac_heavy_discharge_confirms_emergency_floor_before_45s_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _base_config(Path(tmp))
+            ctrl = FakeAutoSuspendController(
+                cfg,
+                reading=_reading(
+                    state="discharging",
+                    percentage=4.0,
+                    energy_wh=1.6,
+                    energy_rate_w=35.0,
+                    mains_online=True,
+                ),
+                now_ts=40000,
+            )
+            ctrl.block_inhibitor_active = True
+            # First sample starts power window; stays at elevated 5s polling.
+            out = ctrl.check_once()
+            self.assertFalse(out.acted)
+            self.assertEqual(out.poll_interval_seconds, 5)
+
+            # After 15s of sustained >=15W draw at <=4% emergency floor, hibernates
+            # immediately without waiting 45s for discharge-samples.
+            ctrl.fake_now = 40015
+            ctrl.fake_reading = _reading(
+                state="discharging",
+                percentage=3.5,
+                energy_wh=1.4,
+                energy_rate_w=38.0,
+                mains_online=True,
+            )
+            out = ctrl.check_once()
+            self.assertTrue(out.acted)
+            self.assertEqual(
+                ctrl.systemctl_calls,
+                [["/bin/systemctl", "--check-inhibitors=no", "hibernate"]],
+            )
+            self.assertEqual(ctrl.tones, [("/nix/store/fake-tone.ogg", 0.85)])
+
+    def test_emergency_hibernate_starts_tone_asynchronously(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _base_config(Path(tmp))
+            ctrl = FakeAutoSuspendController(
+                cfg,
+                reading=_reading(
+                    percentage=3.0, energy_wh=1.2, energy_rate_w=35.0, voltage_v=12.1
+                ),
+                now_ts=50000,
+            )
+            events: list[str] = []
+
+            class FakeProc:
+                def wait(self, timeout=None):
+                    events.append(f"wait:{timeout}")
+                    return 0
+
+            def fake_async():
+                events.append("tone_async")
+                return FakeProc()
+
+            def fake_sleep(reading, *, ignore_inhibitors=False):
+                del reading, ignore_inhibitors
+                events.append("do_sleep")
+                return (True, False)
+
+            with (
+                mock.patch.object(ctrl, "play_tone_async", side_effect=fake_async),
+                mock.patch.object(ctrl, "_do_sleep", side_effect=fake_sleep),
+            ):
+                out = ctrl.check_once()
+            self.assertTrue(out.acted)
+            self.assertEqual(events, ["tone_async", "do_sleep", "wait:1"])
 
 
 if __name__ == "__main__":

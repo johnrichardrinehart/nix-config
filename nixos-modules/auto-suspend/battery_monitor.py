@@ -588,16 +588,37 @@ class AutoSuspendController:
     def dismiss_notifications(self) -> None:
         self._run([self.dismiss_notifications_bin])
 
-    def play_tone(self) -> None:
+    def _tone_cmd(self) -> list[str] | None:
         if not self.tone_enable or not self.play_tone_bin or self.tone_volume <= 0:
-            return
+            return None
         cmd = [self.play_tone_bin]
         if self.tone_sound_file:
             cmd.append(self.tone_sound_file)
             cmd.append(f"{self.tone_volume:.3f}")
+        return cmd
+
+    def play_tone(self) -> None:
+        cmd = self._tone_cmd()
+        if not cmd:
+            return
         proc = self._run(cmd)
         if proc.returncode != 0 and proc.stderr.strip():
             print(f"Tone playback warning: {proc.stderr.strip()}", flush=True)
+
+    def play_tone_async(self) -> subprocess.Popen[str] | None:
+        cmd = self._tone_cmd()
+        if not cmd:
+            return None
+        try:
+            return subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+        except OSError as exc:
+            print(f"Tone playback warning: {exc}", flush=True)
+            return None
 
     def _clear_runtime_tracking(self) -> None:
         for path in (
@@ -699,12 +720,17 @@ class AutoSuspendController:
             self.reserve_file.unlink(missing_ok=True)
             return None
         fraction = charge / design
+        # Severe cell-voltage sag near BMS cutoff must arm even when a degraded
+        # pack's fuel gauge still reports >20% of design capacity.
+        severe_threshold = 3.15 + (0.05 if watch.get("severe") else 0.0)
+        severe = 2.0 <= cell_v <= severe_threshold
         # At moderate charge require deeper sag. Near empty, leave more
         # voltage for the write. Allow 50 mV/cell of recovery noise.
         threshold = 3.55 if fraction <= 0.15 else 3.40
         if watch:
             threshold += 0.05
-        if not (0 <= fraction <= 0.20 and 2.0 <= cell_v <= threshold):
+        low_reserve = 0 <= fraction <= 0.20 and 2.0 <= cell_v <= threshold
+        if not (severe or low_reserve):
             if watch.get("warned"):
                 self.dismiss_notifications()
             self.reserve_file.unlink(missing_ok=True)
@@ -716,18 +742,37 @@ class AutoSuspendController:
                 "ac": reading.mains_online,
                 "charge": charge,
                 "drop": now,
+                "lost_charge": False,
+                "severe": severe,
+                "severe_start": now if severe else None,
             }
-        elif reading.mains_online:
-            # Hybrid power can report discharge without any net loss.
-            if charge < watch["charge"]:
-                watch.update(charge=charge, drop=now)
-            elif charge > watch["charge"] or now - watch["drop"] >= 30:
-                if watch.get("warned"):
-                    self.dismiss_notifications()
-                self.reserve_file.unlink(missing_ok=True)
-                return None
+        else:
+            if severe:
+                if not watch.get("severe"):
+                    watch["severe"] = True
+                    watch["severe_start"] = now
+            else:
+                watch["severe"] = False
+                watch["severe_start"] = None
+            if reading.mains_online:
+                # Hybrid power can report discharge without any net loss.
+                if charge < watch["charge"]:
+                    watch.update(charge=charge, drop=now, lost_charge=True)
+                elif charge > watch["charge"] or now - watch["drop"] >= 30:
+                    if watch.get("warned"):
+                        self.dismiss_notifications()
+                    self.reserve_file.unlink(missing_ok=True)
+                    return None
 
-        remaining = watch["start"] + 90 - now
+        deadlines: list[float] = []
+        if low_reserve:
+            deadlines.append(watch["start"] + 90)
+        if severe and watch.get("severe_start") is not None:
+            deadlines.append(watch["severe_start"] + 10)
+        remaining = min(deadlines) - now
+        if reading.mains_online and not watch.get("lost_charge", False):
+            # On AC, wait for confirmed charge loss before triggering.
+            remaining = max(remaining, 1.0)
         if 0 < remaining <= 60 and not watch.get("warned"):
             self.send_notification(
                 "Battery voltage low under load",
@@ -1121,9 +1166,11 @@ class AutoSuspendController:
             return self.poll_elevated
 
         if (
-            not reading.mains_online
-            and (reading.percent_exact - self.hibernate_level)
-            <= self.poll_percent_margin
+            reading.percent_exact - self.hibernate_level
+        ) <= self.poll_percent_margin or (
+            reading.mains_online
+            and reading.energy_rate_w is not None
+            and reading.energy_rate_w >= 15.0
         ):
             return self.poll_elevated
 
@@ -1386,8 +1433,10 @@ class AutoSuspendController:
             self.emergency_level is not None
             and reading.percent_exact <= self.emergency_level
         ):
-            on_ac_confirmed = reading.percent_exact <= 1.0 or (
-                sample_rate_pm is not None and sample_rate_pm > 0
+            on_ac_confirmed = (
+                reading.percent_exact <= 1.0
+                or (sample_rate_pm is not None and sample_rate_pm > 0)
+                or (sustained_w is not None and sustained_w >= 15.0)
             )
             if not reading.mains_online or on_ac_confirmed:
                 emergency_triggered = True
@@ -1515,11 +1564,19 @@ class AutoSuspendController:
                     "critical",
                 )
 
-            if ignore_inhibitors or not prior_deferred:
+            tone_proc: subprocess.Popen[str] | None = None
+            if ignore_inhibitors:
+                tone_proc = self.play_tone_async()
+            elif not prior_deferred:
                 self.play_tone()
             slept, blocked_by_inhibitor = self._do_sleep(
                 reading, ignore_inhibitors=ignore_inhibitors
             )
+            if tone_proc is not None:
+                try:
+                    tone_proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
             self.clear_countdown()
             if slept:
                 _atomic_write(self.state_file, f"hibernate {int(now)}\n")

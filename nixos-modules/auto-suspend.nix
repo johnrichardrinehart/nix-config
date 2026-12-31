@@ -315,6 +315,8 @@ in
       description = ''
         Set the number of series cells to enable the Li-ion reserve guard.
         It checks sustained low voltage and remaining charge against design capacity.
+        Severe voltage sag (<= 3.15 V/cell) arms regardless of reported charge and
+        hibernates after 10 seconds to stay ahead of BMS cutoff.
         It does not change the displayed percentage.
         After 30 seconds of low reserve, the guard gives a one-minute warning.
         If the risk persists, it overrides inhibitors and the normal countdown.
